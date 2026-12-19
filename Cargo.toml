@@ -1,0 +1,23 @@
+[workspace]
+members = ["apps/server", "apps/desktop", "crates/protocol", "crates/client-core", "crates/audio"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytes = "1.12"
+hex = "0.4"
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1.52", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+pigeon-protocol = { path = "crates/protocol" }
+pigeon-client = { path = "crates/client-core" }
+pigeon-audio = { path = "crates/audio" }

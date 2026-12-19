@@ -1,0 +1,24 @@
+[package]
+name = "pigeon-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+dirs = "6"
+hex.workspace = true
+pigeon-protocol.workspace = true
+quinn.workspace = true
+ring.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }

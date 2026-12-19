@@ -1,0 +1,1020 @@
+use crate::password::ServerPassword;
+use anyhow::{Context, Result, bail, ensure};
+use pigeon_protocol::{
+    Access, Avatar, Ban, Channel, ChannelId, ChannelLifetime, ChatPolicy, HISTORY_PAGE, Message,
+    Role,
+};
+use ring::{digest, rand};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub name: String,
+    pub history_days: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            name: "PigeonChat 社区".into(),
+            history_days: 7,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(directory: &Path) -> Result<Self> {
+        let path = directory.join("server.json");
+        let settings: Self = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).context("读取 server.json")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let defaults = Self::default();
+                fs::write(path, serde_json::to_vec_pretty(&defaults)?)?;
+                defaults
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            (1..=80).contains(&settings.name.trim().chars().count()),
+            "服务器名称须为 1–80 字"
+        );
+        Ok(settings)
+    }
+}
+
+pub struct Store {
+    db: Connection,
+    history_days: u16,
+}
+
+pub struct StoredMember {
+    pub role: Role,
+    pub muted: bool,
+    pub description: String,
+    pub avatar: Option<Avatar>,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+impl Store {
+    pub fn open(path: &Path, history_days: u16) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA secure_delete=ON;
+             PRAGMA busy_timeout=5000;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS users(
+                 id TEXT PRIMARY KEY, key BLOB NOT NULL, name TEXT NOT NULL,
+                 role INTEGER NOT NULL, muted INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS user_profiles(
+                 id TEXT PRIMARY KEY REFERENCES users(id), description TEXT NOT NULL DEFAULT '', avatar TEXT
+             );
+             CREATE TABLE IF NOT EXISTS channels(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER REFERENCES channels(id),
+                 name TEXT NOT NULL, topic TEXT NOT NULL, capacity INTEGER NOT NULL,
+                 access TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS channel_details(
+                 id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+                 lifetime TEXT NOT NULL, description TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS channel_passwords(
+                 id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+                 verifier BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS channel_layout(
+                 id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+                 position INTEGER NOT NULL, category INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS text_channels(
+                 id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS read_text(
+                 member TEXT NOT NULL REFERENCES users(id),
+                 channel INTEGER NOT NULL REFERENCES text_channels(id) ON DELETE CASCADE,
+                 through INTEGER NOT NULL, PRIMARY KEY(member,channel)
+             );
+             CREATE INDEX IF NOT EXISTS read_text_cursor ON read_text(through);
+             CREATE TABLE IF NOT EXISTS messages(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, client_id TEXT NOT NULL,
+                 channel INTEGER NOT NULL, name TEXT NOT NULL, text TEXT, sent_at INTEGER NOT NULL,
+                 UNIQUE(sender, client_id)
+             );
+             CREATE INDEX IF NOT EXISTS messages_room ON messages(channel, id);
+             CREATE INDEX IF NOT EXISTS messages_expiry ON messages(sent_at);
+             CREATE TABLE IF NOT EXISTS mailbox(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 recipient TEXT NOT NULL REFERENCES users(id),
+                 sender TEXT NOT NULL REFERENCES users(id),
+                 name TEXT NOT NULL, text TEXT NOT NULL, client_id TEXT NOT NULL,
+                 sent_at INTEGER NOT NULL, opened INTEGER NOT NULL DEFAULT 0,
+                 UNIQUE(sender, client_id)
+             );
+             CREATE INDEX IF NOT EXISTS mailbox_recipient ON mailbox(recipient, sent_at);
+             CREATE TABLE IF NOT EXISTS bans(
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, reason TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS audit(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                 actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL
+             );
+             BEGIN IMMEDIATE;
+             INSERT INTO channels SELECT 1, NULL, '大厅', '欢迎来到社区', 0, '{}'
+                 WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
+             INSERT INTO channel_layout SELECT 1, 0, 0
+                 WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
+             INSERT INTO text_channels SELECT 1
+                 WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
+             INSERT INTO channels SELECT 2, NULL, '语音频道', '自由语音频道', 0, '{}'
+                 WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
+             INSERT INTO channel_layout SELECT 2, 1, 0
+                 WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
+             INSERT OR IGNORE INTO meta VALUES('seeded', X'01');
+             COMMIT;",
+        )?;
+        // Ensure existing pre-upgrade servers also have at least one permanent text channel as entry.
+        let text_count: i64 =
+            db.query_row("SELECT COUNT(*) FROM text_channels", [], |row| row.get(0))?;
+        if text_count == 0 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO channels(parent,name,topic,capacity,access) VALUES(NULL,'大厅','欢迎来到社区',0,'{}')",
+                [],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO channel_layout(id,position,category) VALUES(?1,-1,0)",
+                [id],
+            )?;
+            tx.execute("INSERT INTO text_channels VALUES(?1)", [id])?;
+            tx.commit()?;
+        }
+        // Apply the seed only once, including when an administrator later deletes default voice channel 2.
+        let store = Self { db, history_days };
+        store.prune()?;
+        Ok(store)
+    }
+
+    pub fn bootstrap(&self) -> Result<Option<String>> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'owner_token')
+                 OR EXISTS(SELECT 1 FROM users WHERE role = 3)",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(None);
+        }
+        self.reset_owner_token().map(Some)
+    }
+
+    pub fn reset_owner_token(&self) -> Result<String> {
+        let mut secret = [0; 24];
+        rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut secret)
+            .map_err(|_| anyhow::anyhow!("无法生成服主令牌"))?;
+        let token = hex::encode(secret);
+        let hash = digest::digest(&digest::SHA256, token.as_bytes());
+        let changed = self.db.execute(
+            "INSERT OR REPLACE INTO meta(key,value)
+             SELECT 'owner_token', ?1 WHERE NOT EXISTS(SELECT 1 FROM users WHERE role = 3)",
+            [hash.as_ref()],
+        )?;
+        ensure!(changed == 1, "服主权限已经绑定");
+        Ok(token)
+    }
+
+    pub fn claim(&self, actor: &str, token: &str) -> Result<()> {
+        ensure!(token.len() == 48, "服主令牌无效或已使用");
+        let tx = self.db.unchecked_transaction()?;
+        let hash = digest::digest(&digest::SHA256, token.as_bytes());
+        let changed = tx.execute(
+            "DELETE FROM meta WHERE key='owner_token' AND value=?1",
+            [hash.as_ref()],
+        )?;
+        ensure!(changed == 1, "服主令牌无效或已使用");
+        tx.execute("UPDATE users SET role=3 WHERE id=?1", [actor])?;
+        audit(&tx, actor, "claim_owner", actor)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn channels(&self) -> Result<Vec<Channel>> {
+        let mut query = self.db.prepare(
+            "SELECT channels.id,parent,name,topic,capacity,access,lifetime,description,
+                    COALESCE(position,channels.id),COALESCE(category,0),text_channels.id IS NOT NULL
+             FROM channels LEFT JOIN channel_details USING(id)
+                           LEFT JOIN channel_layout USING(id) LEFT JOIN text_channels USING(id) ORDER BY channels.id",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                Channel {
+                    id: row.get(0)?,
+                    parent: row.get(1)?,
+                    name: row.get(2)?,
+                    topic: row.get(3)?,
+                    capacity: row.get(4)?,
+                    access: Access::default(),
+                    lifetime: ChannelLifetime::default(),
+                    description: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    position: row.get(8)?,
+                    category: row.get(9)?,
+                    text_only: row.get(10)?,
+                },
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mut channel, access, lifetime) = row?;
+            channel.access = serde_json::from_str(&access)?;
+            if let Some(lifetime) = lifetime {
+                channel.lifetime = serde_json::from_str(&lifetime)?;
+            }
+            Ok(channel)
+        })
+        .collect()
+    }
+
+    pub fn save_channel(
+        &self,
+        actor: &str,
+        channel: &Channel,
+        new: bool,
+        password: Option<&ServerPassword>,
+    ) -> Result<ChannelId> {
+        let tx = self.db.unchecked_transaction()?;
+        let json = serde_json::to_string(&channel.access)?;
+        let id = if new {
+            tx.execute(
+                "INSERT INTO channels(parent,name,topic,capacity,access) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    channel.parent,
+                    channel.name,
+                    channel.topic,
+                    channel.capacity,
+                    json
+                ],
+            )?;
+            tx.last_insert_rowid()
+        } else {
+            tx.execute(
+                "UPDATE channels SET parent=?1,name=?2,topic=?3,capacity=?4,access=?5 WHERE id=?6",
+                params![
+                    channel.parent,
+                    channel.name,
+                    channel.topic,
+                    channel.capacity,
+                    json,
+                    channel.id
+                ],
+            )?;
+            channel.id
+        };
+        tx.execute(
+            "INSERT INTO channel_details(id,lifetime,description) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET lifetime=excluded.lifetime,description=excluded.description",
+            params![id, serde_json::to_string(&channel.lifetime)?, channel.description],
+        )?;
+        tx.execute(
+            "INSERT INTO channel_layout(id,position,category) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET position=excluded.position,category=excluded.category",
+            params![id, channel.position, channel.category],
+        )?;
+        if channel.text_only {
+            tx.execute("INSERT OR IGNORE INTO text_channels VALUES(?1)", [id])?;
+        }
+        if let Some(password) = password {
+            tx.execute(
+                "INSERT INTO channel_passwords VALUES(?1,?2)
+                ON CONFLICT(id) DO UPDATE SET verifier=excluded.verifier",
+                params![id, password.record()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM channel_passwords WHERE id=?1", [id])?;
+        }
+        audit(
+            &tx,
+            actor,
+            if new {
+                "create_channel"
+            } else {
+                "edit_channel"
+            },
+            &id.to_string(),
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn order_channels(
+        &self,
+        actor: &str,
+        channel: ChannelId,
+        siblings: &[ChannelId],
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (position, id) in siblings.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO channel_layout(id,position) VALUES(?1,?2)
+                 ON CONFLICT(id) DO UPDATE SET position=excluded.position",
+                params![id, position as i64],
+            )?;
+        }
+        audit(&tx, actor, "order_channel", &channel.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn place_channel(
+        &self,
+        actor: &str,
+        channel: ChannelId,
+        parent: Option<ChannelId>,
+        old_siblings: Option<&[ChannelId]>,
+        new_siblings: &[ChannelId],
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE channels SET parent=?1 WHERE id=?2",
+            params![parent, channel],
+        )?;
+        if let Some(old) = old_siblings {
+            for (position, id) in old.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO channel_layout(id,position) VALUES(?1,?2)
+                     ON CONFLICT(id) DO UPDATE SET position=excluded.position",
+                    params![id, position as i64],
+                )?;
+            }
+        }
+        for (position, id) in new_siblings.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO channel_layout(id,position) VALUES(?1,?2)
+                 ON CONFLICT(id) DO UPDATE SET position=excluded.position",
+                params![id, position as i64],
+            )?;
+        }
+        audit(&tx, actor, "order_channel", &channel.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_channel_branch(&self, actor: &str, ids: &[ChannelId]) -> Result<()> {
+        self.delete_channels(ids, actor, "delete_channel")
+    }
+
+    pub fn expire_channels(&self, channels: &[ChannelId]) -> Result<()> {
+        self.delete_channels(channels, "server", "expire_channel")
+    }
+
+    fn delete_channels(&self, channels: &[ChannelId], actor: &str, action: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        // A batch can contain both a parent and its descendants.
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
+        for id in channels {
+            tx.execute("DELETE FROM channels WHERE id=?1", [id])?;
+            tx.execute("DELETE FROM messages WHERE channel=?1", [id])?;
+            audit(&tx, actor, action, &id.to_string())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn channel_passwords(
+        &self,
+    ) -> Result<std::collections::HashMap<ChannelId, ServerPassword>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id,verifier FROM channel_passwords")?;
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .map(|row| {
+                let (id, record) = row?;
+                Ok((id, ServerPassword::from_record(record)?))
+            })
+            .collect()
+    }
+
+    pub fn announcement(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM meta WHERE key='announcement'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_announcement(&self, actor: &str, text: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('announcement',?1)",
+            [text],
+        )?;
+        audit(&tx, actor, "set_announcement", "server")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn server_password(&self) -> Result<Option<ServerPassword>> {
+        self.db
+            .query_row(
+                "SELECT value FROM meta WHERE key='server_password'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(ServerPassword::from_record)
+            .transpose()
+    }
+
+    pub fn set_server_password(
+        &self,
+        actor: &str,
+        password: Option<&ServerPassword>,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if let Some(password) = password {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('server_password',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [password.record()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key='server_password'", [])?;
+        }
+        audit(&tx, actor, "set_server_password", "server")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn enter(&self, id: &str, key: &[u8], name: &str) -> Result<StoredMember> {
+        let banned = self
+            .db
+            .query_row("SELECT reason FROM bans WHERE id=?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        if let Some(reason) = banned {
+            bail!("此身份已被封禁。{reason}");
+        }
+        self.db.execute(
+            "INSERT INTO users(id,key,name,role) VALUES(?1,?2,?3,0)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            params![id, key, name],
+        )?;
+        let (role, muted, description, avatar) = self.db.query_row(
+            "SELECT role,muted,COALESCE(description,''),avatar FROM users
+             LEFT JOIN user_profiles USING(id) WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
+        let avatar = avatar
+            .map(|encoded| serde_json::from_str(&encoded))
+            .transpose()?;
+        Ok(StoredMember {
+            role: Role::from_level(role)?,
+            muted,
+            description,
+            avatar,
+        })
+    }
+
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE users SET name=?1 WHERE id=?2", params![name, id])?;
+        Ok(())
+    }
+
+    pub fn describe(&self, id: &str, description: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO user_profiles(id,description) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET description=excluded.description",
+            params![id, description],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_avatar(&self, id: &str, avatar: Option<&Avatar>) -> Result<()> {
+        let encoded = avatar.map(serde_json::to_string).transpose()?;
+        self.db.execute(
+            "INSERT INTO user_profiles(id,avatar) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET avatar=excluded.avatar",
+            params![id, encoded],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_role(&self, actor: &str, target: &str, role: Role) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE users SET role=?1 WHERE id=?2",
+            params![role as u8, target],
+        )?;
+        audit(&tx, actor, "set_role", target)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mute(&self, actor: &str, target: &str, muted: bool) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE users SET muted=?1 WHERE id=?2",
+            params![muted, target],
+        )?;
+        audit(&tx, actor, if muted { "mute" } else { "unmute" }, target)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn ban(&self, actor: &str, target: &str, name: &str, reason: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO bans(id,name,reason) VALUES(?1,?2,?3)",
+            params![target, name, reason],
+        )?;
+        audit(&tx, actor, "ban", target)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn unban(&self, actor: &str, role: Role, target: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let target_role = tx
+            .query_row("SELECT role FROM users WHERE id=?1", [target], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?;
+        if let Some(target_role) = target_role {
+            ensure!(
+                Role::from_level(target_role)? < role,
+                "不能管理同级或更高角色"
+            );
+        }
+        ensure!(
+            tx.execute("DELETE FROM bans WHERE id=?1", [target])? == 1,
+            "封禁记录不存在"
+        );
+        audit(&tx, actor, "unban", target)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn bans(&self) -> Result<Vec<Ban>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id,name,reason FROM bans ORDER BY name,id LIMIT 128")?;
+        Ok(query
+            .query_map([], |row| {
+                Ok(Ban {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    reason: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn mail_days(&self) -> u16 {
+        self.history_days.min(7)
+    }
+
+    fn mail_cutoff(&self) -> i64 {
+        now() - i64::from(self.mail_days()) * 86_400
+    }
+
+    pub(crate) fn mailbox(&self, member: &str) -> Result<Vec<pigeon_protocol::Letter>> {
+        if self.mail_days() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut query = self.db.prepare(
+            "SELECT id,sender,name,text,sent_at,opened FROM mailbox
+             WHERE recipient=?1 AND sent_at>=?2 ORDER BY id DESC LIMIT 32",
+        )?;
+        Ok(query
+            .query_map(params![member, self.mail_cutoff()], |row| {
+                Ok(pigeon_protocol::Letter {
+                    id: row.get(0)?,
+                    sender: row.get(1)?,
+                    name: row.get(2)?,
+                    text: row.get(3)?,
+                    sent_at: row.get(4)?,
+                    read: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn send_mail(
+        &self,
+        sender: &str,
+        name: &str,
+        recipient: &str,
+        text: &str,
+        request: Uuid,
+    ) -> Result<()> {
+        ensure!(self.mail_days() > 0, "服务器已关闭留言");
+        let (count, from_sender): (usize, usize) = self.db.query_row(
+            "SELECT COUNT(*),COUNT(*) FILTER(WHERE sender=?1) FROM mailbox
+             WHERE recipient=?2 AND sent_at>=?3",
+            params![sender, recipient, self.mail_cutoff()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            count < 32 && from_sender < 5,
+            "收件箱已满或已达单人留言上限"
+        );
+        self.db.execute(
+            "INSERT OR IGNORE INTO mailbox(sender,name,recipient,text,client_id,sent_at)
+            VALUES(?1,?2,?3,?4,?5,?6)",
+            params![sender, name, recipient, text, request.to_string(), now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn change_mail(&self, actor: &str, id: i64, delete: bool) -> Result<()> {
+        let sql = if delete {
+            "DELETE FROM mailbox WHERE recipient=?1 AND id=?2"
+        } else {
+            "UPDATE mailbox SET opened=1 WHERE recipient=?1 AND id=?2"
+        };
+        ensure!(
+            self.db.execute(sql, params![actor, id])? == 1,
+            "找不到这条留言"
+        );
+        Ok(())
+    }
+
+    pub fn note(&self, actor: &str, action: &str, target: &str) -> Result<()> {
+        audit(&self.db, actor, action, target)
+    }
+
+    pub(crate) fn retention(&self) -> u16 {
+        self.history_days
+    }
+    pub(crate) fn chat_policy(&self) -> Result<ChatPolicy> {
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='chat_policy'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let policy: ChatPolicy = bytes
+            .map(|b| serde_json::from_slice(&b))
+            .transpose()?
+            .unwrap_or_default();
+        policy.validate()?;
+        Ok(policy)
+    }
+    pub(crate) fn configure_chat(&self, actor: &str, p: ChatPolicy) -> Result<()> {
+        p.validate()?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('chat_policy',?1)",
+            [serde_json::to_vec(&p)?],
+        )?;
+        audit(&tx, actor, "chat_policy", &p.revision.to_string())?;
+        self.trim(p)?;
+        // The row cap is enforced on insert. Re-scan all channels only on policy changes.
+        self.db.execute("DELETE FROM messages WHERE id IN (SELECT id FROM
+            (SELECT id,row_number() OVER (PARTITION BY channel ORDER BY id DESC) AS n FROM messages WHERE channel IN (SELECT id FROM text_channels)) WHERE n>?1)",[p.per_channel])?;
+        self.trim_cursors()?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn trim(&self, p: ChatPolicy) -> Result<()> {
+        // Unclassified v1 messages are never exposed as text channel history.
+        self.db.execute(
+            "DELETE FROM messages WHERE text IS NULL OR sent_at<?1",
+            [self.cutoff(p)],
+        )?;
+        Ok(())
+    }
+
+    fn trim_cursors(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM read_text WHERE through NOT IN (SELECT id FROM messages)",
+            [],
+        )?;
+        Ok(())
+    }
+    fn cutoff(&self, p: ChatPolicy) -> i64 {
+        if self.history_days == 0 {
+            now() + 1
+        } else {
+            now() - i64::from(self.history_days.min(p.days)) * 86400
+        }
+    }
+    pub(crate) fn text_index(&self) -> Result<super::community::TextIndex> {
+        let mut index = super::community::TextIndex::new();
+        let mut query=self.db.prepare("SELECT channel,id,sent_at FROM messages WHERE channel IN (SELECT id FROM text_channels) ORDER BY id")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            index
+                .entry(row.get(0)?)
+                .or_default()
+                .push_back((row.get(1)?, row.get(2)?));
+        }
+        Ok(index)
+    }
+    pub(crate) fn reads(&self, member: &str) -> Result<std::collections::HashMap<i64, i64>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT channel,through FROM read_text WHERE member=?1")?;
+        Ok(stmt
+            .query_map([member], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn mark_read(&self, member: &str, channel: i64, through: i64) -> Result<()> {
+        self.db.execute("INSERT INTO read_text VALUES(?1,?2,?3) ON CONFLICT(member,channel) DO UPDATE SET through=max(through,excluded.through)",params![member,channel,through])?;
+        Ok(())
+    }
+
+    pub(crate) fn say(
+        &self,
+        sender: &str,
+        name: &str,
+        id: Uuid,
+        channel: ChannelId,
+        text: &str,
+    ) -> Result<Option<Message>> {
+        let timestamp = now();
+        let policy = self.chat_policy()?;
+        ensure!(
+            policy.text
+                && self.history_days > 0
+                && self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM text_channels WHERE id=?1)",
+                    [channel],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "仅文字频道可保存消息"
+        );
+        let tx = self.db.unchecked_transaction()?;
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO messages(sender,client_id,channel,name,text,sent_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![sender,id.to_string(),channel,name,text,timestamp],
+        )?;
+        let sequence = tx.last_insert_rowid();
+        if changed == 1 {
+            tx.execute("DELETE FROM messages WHERE channel=?1 AND id<=(SELECT id FROM messages WHERE channel=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",params![channel,policy.per_channel])?;
+        }
+        tx.commit()?;
+        Ok((changed == 1).then(|| Message {
+            id: sequence,
+            client_id: id,
+            channel,
+            sender: sender.into(),
+            name: name.into(),
+            text: text.into(),
+            sent_at: timestamp,
+        }))
+    }
+
+    pub(crate) fn reader(&self) -> Result<Self> {
+        let path = self.db.path().context("无法打开历史记录")?;
+        Ok(Self {
+            db: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            history_days: self.history_days,
+        })
+    }
+
+    pub fn history(&self, channel: ChannelId, before: Option<i64>) -> Result<(Vec<Message>, bool)> {
+        self.search(channel, before, "")
+    }
+
+    pub fn search(
+        &self,
+        channel: ChannelId,
+        before: Option<i64>,
+        text: &str,
+    ) -> Result<(Vec<Message>, bool)> {
+        let policy = self.chat_policy()?;
+        if self.history_days == 0 || !policy.text || (!text.is_empty() && !policy.search) {
+            return Ok((Vec::new(), false));
+        }
+        let cutoff = self.cutoff(policy);
+        let mut query = self.db.prepare(
+            "SELECT id,client_id,sender,name,text,sent_at FROM messages
+             WHERE channel=?1 AND channel IN (SELECT id FROM text_channels) AND id<?2 AND text IS NOT NULL AND sent_at>=?3
+             AND (?5='' OR instr(lower(text),lower(?5))>0 OR instr(lower(name),lower(?5))>0)
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let mut rows = query.query(params![
+            channel,
+            before.unwrap_or(i64::MAX),
+            cutoff,
+            HISTORY_PAGE + 1,
+            text
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(Message {
+                id: row.get(0)?,
+                client_id: row.get::<_, String>(1)?.parse()?,
+                channel,
+                sender: row.get(2)?,
+                name: row.get(3)?,
+                text: row.get(4)?,
+                sent_at: row.get(5)?,
+            });
+        }
+        let more = items.len() > HISTORY_PAGE;
+        items.truncate(HISTORY_PAGE);
+        items.reverse();
+        Ok((items, more))
+    }
+
+    pub fn prune(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM mailbox WHERE sent_at<?1 OR ?2=0",
+            params![self.mail_cutoff(), self.mail_days()],
+        )?;
+        self.trim(self.chat_policy()?)?;
+        self.trim_cursors()
+    }
+
+    pub fn backup(source: &Path, destination: &Path) -> Result<()> {
+        ensure!(source.is_file(), "数据库不存在");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(destination)
+            .context("备份目标必须为尚不存在的文件")?;
+        let result =
+            Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|db| db.backup(rusqlite::DatabaseName::Main, destination, None));
+        if let Err(error) = result {
+            let _ = fs::remove_file(destination);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+fn audit(db: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO audit(at,actor,action,target) VALUES (?1,?2,?3,?4)",
+        params![now(), actor, action, target],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pigeon_protocol::{DEFAULT_TEXT, DEFAULT_VOICE};
+
+    #[test]
+    fn chat_policy_bounds_and_retention() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("chat.sqlite3"), 7)?;
+        assert_eq!(db.chat_policy()?, ChatPolicy::default());
+        db.db.execute("INSERT INTO text_channels VALUES (2)", [])?;
+        db.enter("a", &[1; 32], "Alice")?;
+        let mut policy = ChatPolicy {
+            text: true,
+            days: 90,
+            per_channel: 3,
+            ..Default::default()
+        };
+        db.configure_chat("a", policy)?;
+        for i in 0..5 {
+            db.say("a", "Alice", Uuid::new_v4(), 2, &i.to_string())?;
+        }
+        let log = db.history(2, None)?.0;
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].text, "2");
+        db.mark_read("a", 2, log[0].id)?;
+        for invalid in [
+            ChatPolicy {
+                per_channel: 0,
+                ..policy
+            },
+            ChatPolicy { days: 91, ..policy },
+            ChatPolicy {
+                characters: 2001,
+                ..policy
+            },
+            ChatPolicy {
+                burst: 31,
+                ..policy
+            },
+            ChatPolicy {
+                out_kbps: 31,
+                ..policy
+            },
+        ] {
+            assert!(db.configure_chat("a", invalid).is_err());
+            assert_eq!(db.chat_policy()?, policy);
+        }
+        policy.per_channel = 1;
+        db.configure_chat("a", policy)?;
+        assert!(db.reads("a")?.is_empty());
+        assert_eq!(db.history(2, None)?.0[0].text, "4");
+        db.db
+            .execute("UPDATE messages SET sent_at=?1", [now() - 8 * 86400])?;
+        assert!(db.history(2, None)?.0.is_empty());
+        db.prune()?;
+        assert!(db.text_index()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_retention_quota_and_history_search_pages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("mail-test.sqlite3");
+        let db = Store::open(&path, 30)?;
+        db.enter("a", &[1; 32], "Alice")?;
+        db.enter("b", &[2; 32], "Bob")?;
+        assert_eq!(db.mail_days(), 7);
+        for _ in 0..5 {
+            db.send_mail("a", "Alice", "b", "hi", Uuid::new_v4())?;
+        }
+        assert!(
+            db.send_mail("a", "Alice", "b", "hi", Uuid::new_v4())
+                .is_err()
+        );
+        assert!(db.mailbox("a")?.is_empty());
+        db.db
+            .execute("UPDATE mailbox SET sent_at=0 WHERE id=1", [])?;
+        assert_eq!(db.mailbox("b")?.len(), 4);
+        db.send_mail("a", "Alice", "b", "ok", Uuid::new_v4())?;
+        db.configure_chat(
+            "a",
+            ChatPolicy {
+                text: true,
+                search: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_VOICE, "voice")
+                .is_err()
+        );
+        for _ in 0..=HISTORY_PAGE {
+            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_TEXT, "abc")?;
+        }
+        let (page, more) = db.search(DEFAULT_TEXT, None, "aLiCe")?;
+        assert!(more);
+        assert_eq!(page.len(), HISTORY_PAGE);
+        let (last, more) = db.search(DEFAULT_TEXT, Some(page[0].id), "abc")?;
+        assert!(!more);
+        assert_eq!(last.len(), 1);
+        assert!(last[0].id < page[0].id);
+        drop(db);
+        let db = Store::open(&path, 0)?;
+        assert!(db.mailbox("b")?.is_empty());
+        assert!(
+            db.send_mail("a", "Alice", "b", "hi", Uuid::new_v4())
+                .is_err()
+        );
+        assert!(db.search(DEFAULT_TEXT, None, "abc")?.0.is_empty());
+        drop(db);
+        let db = Store::open(&path, 30)?;
+        assert!(db.mailbox("b")?.is_empty());
+        assert!(db.history(DEFAULT_TEXT, None)?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_store_seeds_one_text_and_one_voice_channel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("seed-test.sqlite3");
+        let db = Store::open(&path, 7)?;
+        let channels = db.channels()?;
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].id, DEFAULT_TEXT);
+        assert!(channels[0].text_only);
+        assert!(!channels[0].category);
+        assert_eq!(channels[1].id, DEFAULT_VOICE);
+        assert!(!channels[1].text_only);
+        assert!(!channels[1].category);
+        Ok(())
+    }
+}

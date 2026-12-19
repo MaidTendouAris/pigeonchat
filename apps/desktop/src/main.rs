@@ -1,0 +1,83 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[macro_use]
+mod i18n;
+mod avatars;
+mod community;
+mod details;
+mod files;
+mod menus;
+mod messaging;
+#[cfg(windows)]
+mod overlay;
+mod settings;
+mod subwindows;
+#[cfg(test)]
+mod ui_tests;
+mod view;
+mod workspace;
+
+use anyhow::Result;
+use gpui_kit::*;
+use pigeon_audio::Audio;
+use pigeon_client::ProfileStore;
+use workspace::Workspace;
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let store = ProfileStore::desktop()?;
+    let profile = store.profile()?;
+    let identity = store.identity()?;
+    let audio = Audio::start(
+        profile.input_device.clone(),
+        profile.output_device.clone(),
+        profile.ptt_key.unwrap_or(workspace::DEFAULT_PTT),
+        settings::voice_options(&profile.preferences),
+    )?;
+    let handle = runtime.handle().clone();
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            i18n::apply(profile.preferences.language);
+            view::configure_theme(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(690.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(790.), px(510.))),
+                app_id: Some("PigeonChat".into()),
+                ..Default::default()
+            };
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("PigeonChat");
+                cx.new(|cx| Workspace::new(window, cx, handle, store, profile, identity, audio))
+            });
+            cx.spawn(async move |cx| match opening.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        localized!(
+                            "无法打开 PigeonChat：{error}",
+                            "Cannot open PigeonChat · {error}"
+                        )
+                    );
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+    Ok(())
+}

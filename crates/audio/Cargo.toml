@@ -1,0 +1,24 @@
+[package]
+name = "pigeon-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+cpal = "0.18.1"
+opus = "0.3.1"
+pigeon-protocol.workspace = true
+rtrb = "0.3"
+sonora = "0.3.0"
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Media_Audio", "Win32_Security",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading",
+] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops", "Win32_Foundation"] }

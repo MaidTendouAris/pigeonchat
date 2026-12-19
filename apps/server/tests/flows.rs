@@ -1,0 +1,2454 @@
+use anyhow::Result;
+use pigeon_client::{ConnectError, Identity, Link, LinkEvent, Peer, SessionOptions};
+use pigeon_protocol::*;
+use pigeon_server::{Server, Store};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+async fn start(directory: &Path, bind: SocketAddr) -> Result<(Arc<Server>, JoinHandle<()>)> {
+    let server = Arc::new(Server::open(directory, bind)?);
+    let worker = server.clone();
+    Ok((server, tokio::spawn(async move { worker.serve().await })))
+}
+
+fn enable_chat() -> Command {
+    Command::ConfigureChat {
+        policy: ChatPolicy {
+            voice: true,
+            direct: true,
+            mail: true,
+            text: true,
+            search: true,
+            burst: 30,
+            ..Default::default()
+        },
+    }
+}
+fn text_channel(name: &str, role: Role) -> Command {
+    Command::SaveChannel {
+        channel: None,
+        password: None,
+        parent: None,
+        name: name.into(),
+        topic: String::new(),
+        capacity: 0,
+        access: Access {
+            join: Some(role),
+            ..Default::default()
+        },
+        lifetime: None,
+        description: None,
+        category: None,
+        text_only: Some(true),
+    }
+}
+fn open_text(channel: i64) -> Command {
+    Command::History {
+        channel,
+        before: None,
+    }
+}
+struct Client {
+    peer: Peer,
+    state: Snapshot,
+    frames: Vec<ServerFrame>,
+}
+
+impl Client {
+    async fn open(
+        address: &str,
+        nickname: &str,
+        identity: &Identity,
+        fingerprint: &str,
+    ) -> Result<Self> {
+        let (peer, state) = Peer::connect(address, nickname, identity, Some(fingerprint)).await?;
+        Ok(Self {
+            peer,
+            state,
+            frames: Vec::new(),
+        })
+    }
+
+    async fn read(&mut self) -> Result<ServerFrame> {
+        let frame = self.peer.receive().await?;
+        if let ServerFrame::Snapshot { state } = &frame {
+            self.state = state.clone();
+        }
+        self.frames.push(frame.clone());
+        Ok(frame)
+    }
+
+    async fn command(&mut self, command: Command) -> Result<()> {
+        if let Some(error) = self.result(Uuid::new_v4(), command).await? {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
+    async fn result(&mut self, request: Uuid, command: Command) -> Result<Option<String>> {
+        self.peer.request(request, command).await?;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let ServerFrame::Result { id, error } = self.read().await?
+                    && id == request
+                {
+                    return Ok(error);
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn update(&mut self, predicate: impl Fn(&Snapshot) -> bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !predicate(&self.state) {
+                self.read().await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn expect(&mut self, predicate: impl Fn(&ServerFrame) -> bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if predicate(&self.read().await?) {
+                    return Ok(());
+                }
+            }
+        })
+        .await?
+    }
+
+    fn voice(&self, epoch: u64, sequence: u32) -> Result<()> {
+        self.peer.connection.send_datagram(
+            Voice {
+                epoch,
+                speaker: 0,
+                sequence,
+                opus: vec![0xf8, 0xff, 0xfe].into(),
+            }
+            .encode(),
+        )?;
+        Ok(())
+    }
+
+    async fn hear(&self) -> Result<Voice> {
+        let frame =
+            tokio::time::timeout(Duration::from_secs(2), self.peer.connection.read_datagram())
+                .await??;
+        Voice::decode(frame).ok_or_else(|| anyhow::anyhow!("invalid voice frame"))
+    }
+
+    async fn silent(&self) {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(130),
+                self.peer.connection.read_datagram()
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    fn role(&self) -> Role {
+        self.state
+            .members
+            .iter()
+            .find(|member| member.id == self.state.me)
+            .unwrap()
+            .role
+    }
+}
+
+#[tokio::test]
+async fn pins_membership_text_voice_moderation_and_restore() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let live = test.path().join("live");
+    let (server, task) = start(&live, "127.0.0.1:0".parse()?).await?;
+    let address = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let alice = Identity::generate()?;
+    let bob = Identity::generate()?;
+    let eve = Identity::generate()?;
+    match Peer::connect(&address, "Alice", &alice, None).await {
+        Err(ConnectError::TrustRequired { fingerprint }) => assert_eq!(fingerprint, pin),
+        Err(error) => return Err(error.into()),
+        Ok(_) => anyhow::bail!("首次连接跳过了指纹确认"),
+    }
+    assert!(
+        matches!(Peer::connect(&address, "Alice", &alice, Some(&"0".repeat(64))).await,
+        Err(ConnectError::PinMismatch { received, .. }) if received == pin)
+    );
+
+    let mut a = Client::open(&address, "Alice", &alice, &pin).await?;
+    let mut b = Client::open(&address, "Bob", &bob, &pin).await?;
+    let mut c = Client::open(&address, "Eve", &eve, &pin).await?;
+    a.update(|state| state.members.len() == 3).await?;
+    let token = server.owner_token.clone().expect("new server token");
+    assert!(
+        c.result(
+            Uuid::new_v4(),
+            Command::ClaimOwner {
+                token: "x".repeat(48)
+            }
+        )
+        .await?
+        .is_some()
+    );
+    a.command(Command::ClaimOwner {
+        token: token.clone(),
+    })
+    .await?;
+    assert_eq!(a.role(), Role::Owner);
+    assert!(
+        b.result(Uuid::new_v4(), Command::ClaimOwner { token })
+            .await?
+            .is_some()
+    );
+    a.command(Command::SetRole {
+        member: b.state.me.clone(),
+        role: Role::Member,
+    })
+    .await?;
+    b.update(|state| {
+        state
+            .members
+            .iter()
+            .any(|member| member.id == state.me && member.role == Role::Member)
+    })
+    .await?;
+
+    a.command(Command::SaveChannel {
+        password: None,
+        channel: None,
+        parent: Some(2),
+        name: "小队".into(),
+        topic: "频道隔离".into(),
+        capacity: 2,
+        lifetime: None,
+        description: None,
+        category: None,
+        text_only: None,
+        access: Access {
+            view: Some(Role::Member),
+            ..Default::default()
+        },
+    })
+    .await?;
+    let room = a
+        .state
+        .channels
+        .iter()
+        .find(|view| view.channel.name == "小队")
+        .unwrap()
+        .channel
+        .id;
+    let old_epoch = a.state.epoch;
+    assert!(
+        c.result(Uuid::new_v4(), Command::Join { channel: room })
+            .await?
+            .is_some()
+    );
+    assert!(c.state.channels.iter().all(|view| view.channel.id != room));
+    assert!(
+        c.result(
+            Uuid::new_v4(),
+            Command::History {
+                channel: room,
+                before: None
+            }
+        )
+        .await?
+        .is_some()
+    );
+    a.command(Command::Join { channel: room }).await?;
+    b.command(Command::Join { channel: room }).await?;
+
+    a.command(enable_chat()).await?;
+    let text_id = Uuid::new_v4();
+    let say = Command::Say {
+        channel: room,
+        text: "PigeonChat 联调消息".into(),
+    };
+    assert!(a.result(text_id, say.clone()).await?.is_none());
+    assert!(a.result(text_id, say).await?.is_none());
+    assert!(b.result(Uuid::new_v4(), open_text(room)).await?.is_some());
+    assert_eq!(b.frames.iter().filter(|frame| matches!(frame, ServerFrame::Message { message } if message.client_id == text_id)).count(), 1);
+    assert!(!b.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::History { messages, .. }
+        if messages.len() == 1 && messages[0].client_id == text_id)
+    ));
+    assert!(
+        c.result(Uuid::new_v4(), open_text(DEFAULT_VOICE))
+            .await?
+            .is_some()
+    );
+    assert!(!c.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::Message { message } if message.client_id == text_id)
+    ));
+    assert!(
+        c.state
+            .members
+            .iter()
+            .all(|member| member.room != Some(room))
+    );
+
+    a.voice(old_epoch, 1)?;
+    b.silent().await;
+    a.voice(a.state.epoch, 2)?;
+    let voice = b.hear().await?;
+    assert_eq!(voice.epoch, b.state.epoch);
+    assert_eq!(voice.sequence, 2);
+    c.silent().await;
+    b.voice(b.state.epoch, 3)?;
+    assert_eq!(a.hear().await?.sequence, 3);
+
+    let b_id = b.state.me.clone();
+    let a_id = a.state.me.clone();
+    let dm = Uuid::new_v4();
+    assert!(
+        a.result(
+            dm,
+            Command::Whisper {
+                member: b_id.clone(),
+                text: "私聊正文".into()
+            }
+        )
+        .await?
+        .is_none()
+    );
+    b.command(Command::ConfirmDirect {
+        sender: a_id.clone(),
+        message: dm,
+    })
+    .await?;
+    assert!(
+        b.frames
+            .iter()
+            .any(|frame| matches!(frame, ServerFrame::Direct { message } if message.id == dm))
+    );
+    assert!(a.result(Uuid::new_v4(), open_text(room)).await?.is_some());
+    assert!(
+        a.frames
+            .iter()
+            .any(|frame| matches!(frame, ServerFrame::DirectDelivered { id } if *id == dm))
+    );
+    assert!(
+        c.result(Uuid::new_v4(), open_text(DEFAULT_VOICE))
+            .await?
+            .is_some()
+    );
+    assert!(
+        !c.frames
+            .iter()
+            .any(|frame| matches!(frame, ServerFrame::Direct { .. }))
+    );
+
+    a.command(Command::Mute {
+        member: b_id.clone(),
+        muted: true,
+    })
+    .await?;
+    b.update(|state| {
+        state
+            .members
+            .iter()
+            .any(|member| member.id == b_id && member.server_muted)
+    })
+    .await?;
+    b.voice(b.state.epoch, 4)?;
+    a.silent().await;
+    let prior = b.state.epoch;
+    a.command(Command::Move {
+        member: b_id.clone(),
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    b.update(|state| state.room == Some(DEFAULT_VOICE)).await?;
+    assert_ne!(prior, b.state.epoch);
+    a.voice(a.state.epoch, 5)?;
+    b.silent().await;
+
+    let c_id = c.state.me.clone();
+    a.command(Command::Ban {
+        member: c_id.clone(),
+        reason: "测试".into(),
+    })
+    .await?;
+    assert!(
+        matches!(Peer::connect(&address, "Eve", &eve, Some(&pin)).await,
+        Err(ConnectError::Rejected(reason)) if reason.contains("封禁"))
+    );
+    a.command(Command::ListBans).await?;
+    assert!(a.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::Bans { bans } if bans.iter().any(|ban| ban.id == c_id))
+    ));
+    a.command(Command::Unban { member: c_id }).await?;
+    let _ = Client::open(&address, "Eve", &eve, &pin).await?;
+
+    let restored = test.path().join("restored");
+    std::fs::create_dir(&restored)?;
+    Store::backup(
+        &live.join("community.sqlite3"),
+        &restored.join("community.sqlite3"),
+    )?;
+    std::fs::copy(live.join("tls.json"), restored.join("tls.json"))?;
+    std::fs::copy(live.join("server.json"), restored.join("server.json"))?;
+    drop((a, b, c));
+    server.shutdown().await;
+    task.await?;
+    let (copy, copy_task) = start(&restored, "127.0.0.1:0".parse()?).await?;
+    assert_eq!(copy.fingerprint, pin);
+    assert!(copy.owner_token.is_none());
+    let mut recovered =
+        Client::open(&copy.local_addr()?.to_string(), "Alice", &alice, &pin).await?;
+    assert_eq!(recovered.role(), Role::Owner);
+    assert!(
+        recovered
+            .state
+            .channels
+            .iter()
+            .any(|channel| channel.channel.id == room)
+    );
+    recovered.command(Command::Join { channel: room }).await?;
+    assert!(
+        recovered
+            .result(Uuid::new_v4(), open_text(room))
+            .await?
+            .is_some()
+    );
+    assert!(!recovered.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::History { messages, .. }
+        if messages.len() == 1 && messages[0].client_id == text_id)
+    ));
+    copy.shutdown().await;
+    copy_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_restores_room_and_stable_identity() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (first, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let address = first.local_addr()?;
+    let id = Identity::generate()?;
+    let pin = first.fingerprint.clone();
+    let mut link = Link::start(
+        &tokio::runtime::Handle::current(),
+        address.to_string(),
+        "重连测试".into(),
+        id.clone(),
+        Some(pin),
+        true,
+        Default::default(),
+    );
+    let first_state = next_online(&mut link).await?;
+    assert_eq!(first_state.me, id.fingerprint());
+    assert_eq!(first_state.room, None);
+    assert!(link.request(
+        Uuid::new_v4(),
+        Command::Join {
+            channel: DEFAULT_VOICE
+        }
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = link.events.recv().await {
+            if matches!(event, LinkEvent::Control(ServerFrame::Snapshot { state }) if state.room == Some(DEFAULT_VOICE)) { return; }
+        }
+        panic!("client exited");
+    }).await?;
+    assert!(link.request(
+        Uuid::new_v4(),
+        Command::Rename {
+            name: "重连后的昵称".into()
+        }
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = link.events.recv().await {
+            if matches!(event, LinkEvent::Control(ServerFrame::Snapshot { state })
+                if state.members.iter().any(|member| member.id == state.me && member.name == "重连后的昵称"))
+            { return; }
+        }
+        panic!("client exited");
+    }).await?;
+    first.shutdown().await;
+    task.await?;
+    drop(first);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (second, task) = loop {
+        match start(test.path(), address).await {
+            Ok(server) => break server,
+            Err(error)
+                if tokio::time::Instant::now() < deadline
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let state = next_online(&mut link).await?;
+    assert_eq!(state.me, first_state.me);
+    assert_eq!(state.room, Some(DEFAULT_VOICE));
+    assert!(
+        state
+            .members
+            .iter()
+            .any(|member| member.id == state.me && member.name == "重连后的昵称")
+    );
+    link.set_auto_reconnect(false);
+    second.shutdown().await;
+    task.await?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(event) = link.events.recv().await {
+            match event {
+                LinkEvent::Closed(_) => return Ok(()),
+                LinkEvent::Reconnecting(_) => anyhow::bail!("reconnect was disabled"),
+                _ => {}
+            }
+        }
+        anyhow::bail!("missing closed event")
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_profiles_and_temporary_voice_permissions() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let mut owner = Client::open(&addr, "Owner", &Identity::generate()?, &pin).await?;
+    let identity = Identity::generate()?;
+    let mut guest = Client::open(&addr, "Guest", &identity, &pin).await?;
+    let guest_id = guest.state.me.clone();
+    assert!(guest.state.member_tools);
+    assert!(matches!(
+        serde_json::from_str::<ClientFrame>(r#"{"type":"hello","version":1}"#)?,
+        ClientFrame::Hello {
+            member_tools: false,
+            activity: false,
+            ..
+        }
+    ));
+
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: Some(2),
+            parent: None,
+            name: "受控频道".into(),
+            topic: "需要申请发言".into(),
+            capacity: 0,
+            lifetime: None,
+            description: None,
+            category: None,
+            text_only: None,
+            access: Access {
+                speak: Some(Role::Member),
+                ..Default::default()
+            },
+        })
+        .await?;
+    owner.command(Command::Join { channel: 2 }).await?;
+    guest.command(Command::Join { channel: 2 }).await?;
+
+    assert!(
+        guest
+            .result(
+                Uuid::new_v4(),
+                Command::Rename {
+                    name: "A\nB".into()
+                }
+            )
+            .await?
+            .is_some()
+    );
+    guest
+        .command(Command::Rename {
+            name: "新昵称".into(),
+        })
+        .await?;
+    guest
+        .command(Command::SetDescription {
+            description: "这是公开简介".into(),
+        })
+        .await?;
+    let avatar = Avatar::from_rgb(&vec![128; (AVATAR_EDGE * AVATAR_EDGE * 3) as usize]).unwrap();
+    guest
+        .command(Command::SetAvatar {
+            avatar: Some(avatar.clone()),
+        })
+        .await?;
+    let invalid: Avatar = serde_json::from_str(r#""bad""#)?;
+    assert!(
+        guest
+            .result(
+                Uuid::new_v4(),
+                Command::SetAvatar {
+                    avatar: Some(invalid)
+                }
+            )
+            .await?
+            .is_some()
+    );
+    owner
+        .update(|state| {
+            state.members.iter().any(|member| {
+                member.id == guest_id
+                    && member.name == "新昵称"
+                    && member.description == "这是公开简介"
+                    && member.avatar.as_ref() == Some(&avatar)
+            })
+        })
+        .await?;
+
+    let blocked = guest.state.epoch;
+    guest.voice(blocked, 10)?;
+    owner.silent().await;
+    assert!(
+        guest
+            .result(Uuid::new_v4(), Command::RequestVoice { channel: 1 })
+            .await?
+            .is_some()
+    );
+    guest.command(Command::RequestVoice { channel: 2 }).await?;
+    assert!(
+        guest
+            .result(Uuid::new_v4(), Command::RequestVoice { channel: 2 })
+            .await?
+            .is_some()
+    );
+    assert!(owner.result(Uuid::new_v4(), open_text(2)).await?.is_some());
+    assert!(owner.frames.iter().any(|frame| matches!(frame, ServerFrame::VoiceRequested { member, channel: 2 } if member == &guest_id)));
+
+    assert!(
+        guest
+            .result(
+                Uuid::new_v4(),
+                Command::GrantVoice {
+                    member: guest_id.clone(),
+                    channel: 2,
+                    granted: true
+                }
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::GrantVoice {
+                    member: guest_id.clone(),
+                    channel: 1,
+                    granted: true
+                }
+            )
+            .await?
+            .is_some()
+    );
+    owner
+        .command(Command::GrantVoice {
+            member: guest_id.clone(),
+            channel: 2,
+            granted: true,
+        })
+        .await?;
+    guest
+        .update(|state| {
+            state
+                .channels
+                .iter()
+                .any(|view| view.channel.id == 2 && view.can_speak)
+        })
+        .await?;
+    assert_ne!(guest.state.epoch, blocked);
+    guest.voice(blocked, 11)?;
+    owner.silent().await;
+    let granted_epoch = guest.state.epoch;
+    owner
+        .command(new_room("旁支", ChannelLifetime::Permanent, None))
+        .await?;
+    guest
+        .update(|s| s.channels.iter().any(|v| v.channel.name == "旁支"))
+        .await?;
+    assert_eq!(guest.state.epoch, granted_epoch);
+    assert!(
+        guest
+            .state
+            .members
+            .iter()
+            .any(|m| m.id == guest_id && m.voice_granted)
+    );
+    guest.voice(guest.state.epoch, 12)?;
+    assert_eq!(owner.hear().await?.sequence, 12);
+
+    owner
+        .command(Command::GrantVoice {
+            member: guest_id.clone(),
+            channel: 2,
+            granted: false,
+        })
+        .await?;
+    guest
+        .update(|state| {
+            state
+                .channels
+                .iter()
+                .any(|view| view.channel.id == 2 && !view.can_speak)
+        })
+        .await?;
+    guest.voice(guest.state.epoch, 13)?;
+    owner.silent().await;
+    owner
+        .command(Command::GrantVoice {
+            member: guest_id.clone(),
+            channel: 2,
+            granted: true,
+        })
+        .await?;
+    guest.command(Command::LeaveVoice).await?;
+    guest.command(Command::Join { channel: 2 }).await?;
+    assert!(
+        guest
+            .state
+            .members
+            .iter()
+            .any(|member| member.id == guest_id && !member.voice_granted)
+    );
+
+    drop(guest);
+    let mut restored = Client::open(&addr, "新昵称", &identity, &pin).await?;
+    assert!(
+        restored
+            .state
+            .members
+            .iter()
+            .any(|member| member.id == guest_id
+                && member.description == "这是公开简介"
+                && member.avatar.as_ref() == Some(&avatar))
+    );
+    restored
+        .command(Command::SetAvatar { avatar: None })
+        .await?;
+    assert!(
+        restored
+            .state
+            .members
+            .iter()
+            .any(|member| member.id == guest_id
+                && member.description == "这是公开简介"
+                && member.avatar.is_none())
+    );
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let address = server.local_addr()?.to_string();
+    let pin = &server.fingerprint;
+    let mut owner = Client::open(&address, "Owner", &Identity::generate()?, pin).await?;
+    let mut guest = Client::open(&address, "Guest", &Identity::generate()?, pin).await?;
+    let mut observer = Client::open(&address, "Observer", &Identity::generate()?, pin).await?;
+    let guest_id = guest.state.me.clone();
+    let owner_id = owner.state.me.clone();
+    assert!(owner.state.activity && guest.state.activity);
+    owner
+        .expect(|frame| {
+            matches!(
+                frame,
+                ServerFrame::Presence {
+                    event: Presence::ServerJoined,
+                    in_channel: false
+                }
+            )
+        })
+        .await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    guest
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    owner
+        .expect(|frame| {
+            matches!(
+                frame,
+                ServerFrame::Presence {
+                    event: Presence::ChannelJoined,
+                    in_channel: true
+                }
+            )
+        })
+        .await?;
+    guest.command(Command::LeaveVoice).await?;
+    owner
+        .expect(|frame| {
+            matches!(
+                frame,
+                ServerFrame::Presence {
+                    event: Presence::ChannelLeft,
+                    in_channel: true
+                }
+            )
+        })
+        .await?;
+    guest
+        .command(Command::SetAway {
+            message: Some("  稍后回来  ".into()),
+        })
+        .await?;
+    owner
+        .update(|state| {
+            state
+                .members
+                .iter()
+                .any(|member| member.id == guest_id && member.away.as_deref() == Some("稍后回来"))
+        })
+        .await?;
+    guest.command(Command::SetAway { message: None }).await?;
+    owner
+        .update(|state| {
+            state
+                .members
+                .iter()
+                .any(|member| member.id == guest_id && member.away.is_none())
+        })
+        .await?;
+
+    owner
+        .command(Command::Poke {
+            member: guest_id.clone(),
+            text: "开局了".into(),
+        })
+        .await?;
+    guest.expect(|frame| matches!(frame, ServerFrame::Poked { name, text } if name == "Owner" && text == "开局了")).await?;
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::Poke {
+                    member: guest_id,
+                    text: String::new()
+                }
+            )
+            .await?
+            .is_some()
+    );
+    observer
+        .command(Command::SetAudio {
+            mic_muted: true,
+            deafened: false,
+        })
+        .await?;
+    assert!(
+        !observer
+            .frames
+            .iter()
+            .any(|frame| matches!(frame, ServerFrame::Poked { .. }))
+    );
+
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: Some(2),
+            parent: None,
+            name: "管理员房间".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access {
+                view: Some(Role::Admin),
+                ..Access::default()
+            },
+            lifetime: None,
+            description: None,
+            category: None,
+            text_only: None,
+        })
+        .await?;
+    owner.command(Command::Join { channel: 2 }).await?;
+    guest
+        .update(|state| !state.members.iter().any(|member| member.id == owner_id))
+        .await?;
+    assert!(
+        guest
+            .result(
+                Uuid::new_v4(),
+                Command::Poke {
+                    member: owner_id,
+                    text: String::new()
+                }
+            )
+            .await?
+            .is_some()
+    );
+    guest.frames.clear();
+    owner.peer.connection.close(0u8.into(), b"test disconnect");
+    guest
+        .expect(|frame| matches!(frame, ServerFrame::Snapshot { .. }))
+        .await?;
+    assert!(!guest.frames.iter().any(|frame| matches!(
+        frame,
+        ServerFrame::Presence {
+            event: Presence::ServerLeft,
+            ..
+        }
+    )));
+
+    observer
+        .peer
+        .connection
+        .close(0u8.into(), b"test disconnect");
+    guest
+        .expect(|frame| {
+            matches!(
+                frame,
+                ServerFrame::Presence {
+                    event: Presence::ServerLeft,
+                    in_channel: false
+                }
+            )
+        })
+        .await?;
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+fn new_room(name: &str, lifetime: ChannelLifetime, parent: Option<ChannelId>) -> Command {
+    Command::SaveChannel {
+        password: None,
+        channel: None,
+        parent,
+        name: name.into(),
+        topic: String::new(),
+        capacity: 0,
+        access: Access::default(),
+        lifetime: Some(lifetime),
+        description: Some("第一行\n第二行".into()),
+        category: None,
+        text_only: None,
+    }
+}
+
+#[tokio::test]
+async fn temporary_branches_expire_and_semi_permanent_rooms_stop_at_restart() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let address = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let identity = Identity::generate()?;
+    let mut owner = Client::open(&address, "Owner", &identity, &pin).await?;
+    let mut guest = Client::open(&address, "Guest", &Identity::generate()?, &pin).await?;
+    assert!(
+        guest
+            .result(
+                Uuid::new_v4(),
+                new_room("访客", ChannelLifetime::Temporary, None)
+            )
+            .await?
+            .is_some()
+    );
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+
+    owner
+        .command(new_room("临时分支", ChannelLifetime::Temporary, None))
+        .await?;
+    let branch = owner.state.room.expect("creator joins temporary branch");
+    assert_ne!(branch, DEFAULT_VOICE);
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                new_room("不能长期保留", ChannelLifetime::Permanent, Some(branch))
+            )
+            .await?
+            .is_some()
+    );
+    owner
+        .command(new_room(
+            "临时子频道",
+            ChannelLifetime::Temporary,
+            Some(branch),
+        ))
+        .await?;
+    let child = owner.state.room.expect("creator joins temporary child");
+    assert_ne!(child, branch);
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .any(|room| room.channel.id == branch)
+    );
+    guest.command(Command::Join { channel: child }).await?;
+    owner.command(enable_chat()).await?;
+    owner
+        .command(Command::Say {
+            channel: child,
+            text: "临时频道消息".into(),
+        })
+        .await?;
+    owner
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .any(|room| room.channel.id == child)
+    );
+    guest
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    assert!(
+        !guest
+            .state
+            .channels
+            .iter()
+            .any(|room| [branch, child].contains(&room.channel.id))
+    );
+
+    owner
+        .command(new_room("半永久分支", ChannelLifetime::SemiPermanent, None))
+        .await?;
+    let semi = owner
+        .state
+        .channels
+        .iter()
+        .find(|room| room.channel.name == "半永久分支")
+        .unwrap()
+        .channel
+        .id;
+    owner
+        .command(new_room(
+            "半永久子频道",
+            ChannelLifetime::SemiPermanent,
+            Some(semi),
+        ))
+        .await?;
+    assert_eq!(owner.state.room, Some(DEFAULT_VOICE));
+    owner
+        .command(new_room("保留详情", ChannelLifetime::Permanent, None))
+        .await?;
+    let permanent = owner
+        .state
+        .channels
+        .iter()
+        .find(|room| room.channel.name == "保留详情")
+        .unwrap()
+        .channel
+        .id;
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: Some(permanent),
+            parent: None,
+            name: "旧客户端改名".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access::default(),
+            lifetime: None,
+            description: None,
+            category: None,
+            text_only: None,
+        })
+        .await?;
+    owner.command(Command::Join { channel: semi }).await?;
+    owner
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .any(|room| room.channel.id == semi)
+    );
+    drop((owner, guest));
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let owner = Client::open(&server.local_addr()?.to_string(), "Owner", &identity, &pin).await?;
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .all(|room| room.channel.lifetime == ChannelLifetime::Permanent)
+    );
+    let details = owner
+        .state
+        .channels
+        .iter()
+        .find(|room| room.channel.id == permanent)
+        .unwrap();
+    assert_eq!(details.channel.name, "旧客户端改名");
+    assert_eq!(details.channel.description, "第一行\n第二行");
+    assert!(
+        Store::open(&test.path().join("community.sqlite3"), 7)?
+            .history(child, None)?
+            .0
+            .is_empty()
+    );
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn channels_are_grouped_sorted_deleted_and_selected_on_admission() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner_identity = Identity::generate()?;
+    let mut owner = Client::open(&addr, "Owner", &owner_identity, &pin).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: None,
+            parent: None,
+            name: "小队分组".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access::default(),
+            lifetime: None,
+            description: None,
+            category: Some(true),
+            text_only: None,
+        })
+        .await?;
+    let group = owner
+        .state
+        .channels
+        .iter()
+        .find(|item| item.channel.category)
+        .unwrap();
+    assert!(!group.can_join && !group.can_speak && !group.can_chat);
+    let group = group.channel.id;
+    for name in ["频道 A", "频道 B", "频道 C"] {
+        owner
+            .command(new_room(name, ChannelLifetime::Permanent, Some(group)))
+            .await?;
+    }
+    let children = |state: &Snapshot| {
+        state
+            .channels
+            .iter()
+            .filter(|view| view.channel.parent == Some(group))
+            .map(|view| view.channel.id)
+            .collect::<Vec<_>>()
+    };
+    let [a, b, c]: [ChannelId; 3] = children(&owner.state).try_into().unwrap();
+    owner
+        .command(Command::OrderChannel {
+            channel: c,
+            direction: ChannelOrder::First,
+        })
+        .await?;
+    owner
+        .command(Command::OrderChannel {
+            channel: b,
+            direction: ChannelOrder::Up,
+        })
+        .await?;
+    assert_eq!(children(&owner.state), [c, b, a]);
+    owner
+        .command(Command::OrderChannel {
+            channel: group,
+            direction: ChannelOrder::First,
+        })
+        .await?;
+    assert_eq!(
+        owner
+            .state
+            .channels
+            .iter()
+            .find(|view| view.channel.parent.is_none())
+            .unwrap()
+            .channel
+            .id,
+        group
+    );
+
+    drop(owner);
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let mut owner = Client::open(&addr, "Owner", &owner_identity, &pin).await?;
+    assert_eq!(children(&owner.state), [c, b, a]);
+    let guest_identity = Identity::generate()?;
+    let mut guest = Link::start(
+        &tokio::runtime::Handle::current(),
+        addr.clone(),
+        "Guest".into(),
+        guest_identity,
+        Some(pin.clone()),
+        false,
+        SessionOptions {
+            initial_channel: Some(a),
+            password: None,
+        },
+    );
+    assert_eq!(next_online(&mut guest).await?.room, Some(a));
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::DeleteChannel {
+                    channel: group,
+                    recursive: false
+                }
+            )
+            .await?
+            .is_some()
+    );
+    owner
+        .command(Command::DeleteChannel {
+            channel: group,
+            recursive: true,
+        })
+        .await?;
+    assert!(
+        !owner
+            .state
+            .channels
+            .iter()
+            .any(|view| [group, a, b, c].contains(&view.channel.id))
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(event) = guest.events.recv().await {
+            if let LinkEvent::Control(ServerFrame::Snapshot { state }) = event
+                && state.room.is_none()
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("client event stream closed while checking fallback")
+    })
+    .await??;
+    let mut fallback = Link::start(
+        &tokio::runtime::Handle::current(),
+        addr,
+        "Fallback".into(),
+        Identity::generate()?,
+        Some(pin),
+        false,
+        SessionOptions {
+            initial_channel: Some(a),
+            password: None,
+        },
+    );
+    assert_eq!(next_online(&mut fallback).await?.room, None);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(4), fallback.events.recv()).await?,
+        Some(LinkEvent::ChannelUnavailable)
+    ));
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_password_requires_owner_persists_and_can_be_recovered_locally() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner_id = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+    let mut owner = Client::open(&addr, "Owner", &owner_id, &pin).await?;
+    let mut guest = Client::open(&addr, "Guest", &guest_id, &pin).await?;
+    let password = "测试密码 for loopback";
+    let change = Command::SetServerPassword {
+        password: Some(password.into()),
+    };
+    assert!(
+        guest
+            .result(Uuid::new_v4(), change.clone())
+            .await?
+            .is_some()
+    );
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner.command(change).await?;
+    assert!(owner.state.password_required);
+    assert!(Server::clear_password(test.path()).is_err());
+    assert!(
+        matches!(Peer::connect(&addr, "Guest", &guest_id, Some(&pin)).await,
+        Err(ConnectError::Rejected(ref reason)) if reason.contains("需要密码"))
+    );
+    assert!(
+        matches!(Peer::connect_with_session(&addr, "Guest", &guest_id, Some(&pin), Some("wrong"), None).await,
+        Err(ConnectError::Rejected(ref reason)) if reason.contains("不正确"))
+    );
+    let (_, connected) = Peer::connect_with_session(
+        &addr,
+        "Guest",
+        &guest_id,
+        Some(&pin),
+        Some(password),
+        Some(2),
+    )
+    .await?;
+    assert_eq!(connected.room, Some(2));
+    drop((guest, owner));
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let (_, state) =
+        Peer::connect_with_session(&addr, "Owner", &owner_id, Some(&pin), Some(password), None)
+            .await?;
+    assert!(state.password_required);
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    Server::clear_password(test.path())?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let guest = Client::open(&server.local_addr()?.to_string(), "Guest", &guest_id, &pin).await?;
+    assert!(!guest.state.password_required);
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+async fn next_online(link: &mut Link) -> Result<Snapshot> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while let Some(event) = link.events.recv().await {
+            match event {
+                LinkEvent::Online(state) => return Ok(state),
+                LinkEvent::Closed(reason) => anyhow::bail!("{reason}"),
+                _ => {}
+            }
+        }
+        anyhow::bail!("client event stream closed")
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn locked_channel_announcement_search_and_reorder_survive_restart() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let alice = Identity::generate()?;
+    let bob = Identity::generate()?;
+    let mut a = Client::open(&addr, "Alice", &alice, &pin).await?;
+    let mut b = Client::open(&addr, "Bob", &bob, &pin).await?;
+    a.command(Command::ClaimOwner {
+        token: server.owner_token.clone().unwrap(),
+    })
+    .await?;
+    let save = |channel, password: Option<&str>| Command::SaveChannel {
+        channel,
+        parent: None,
+        name: "战术".into(),
+        topic: "".into(),
+        capacity: 1,
+        lifetime: None,
+        category: None,
+        text_only: None,
+        description: None,
+        access: Access::default(),
+        password: password.map(str::to_owned),
+    };
+    let secret = "room-secret";
+    let announcement = Command::SetAnnouncement {
+        text: "今晚八点集合".into(),
+    };
+    assert!(
+        b.result(Uuid::new_v4(), announcement.clone())
+            .await?
+            .is_some()
+    );
+    assert!(
+        b.result(Uuid::new_v4(), save(None, Some(secret)))
+            .await?
+            .is_some()
+    );
+    a.command(announcement).await?;
+    a.command(save(None, Some(secret))).await?;
+    let room = a.state.tools.as_ref().unwrap().locked[0];
+    assert!(!serde_json::to_string(&a.state)?.contains(secret));
+    a.command(save(Some(room), None)).await?;
+    a.command(Command::OrderChannel {
+        channel: room,
+        direction: ChannelOrder::At(DEFAULT_TEXT),
+    })
+    .await?;
+    assert_eq!(a.state.channels[0].channel.id, room);
+    let join = |pw: &str| Command::JoinLocked {
+        channel: room,
+        password: pw.into(),
+    };
+    assert!(
+        b.result(Uuid::new_v4(), Command::Join { channel: room })
+            .await?
+            .is_some()
+    );
+    assert!(b.result(Uuid::new_v4(), join("wrong")).await?.is_some());
+    assert!(
+        a.result(
+            Uuid::new_v4(),
+            Command::Move {
+                member: b.state.me.clone(),
+                channel: room
+            }
+        )
+        .await?
+        .is_some()
+    );
+    b.command(join(secret)).await?;
+    assert_eq!(b.state.room, Some(room));
+    assert!(a.result(Uuid::new_v4(), join(secret)).await?.is_some());
+    a.command(enable_chat()).await?;
+    a.command(text_channel("Search", Role::Guest)).await?;
+    let text_id = a
+        .state
+        .channels
+        .iter()
+        .find(|v| v.channel.name == "Search")
+        .unwrap()
+        .channel
+        .id;
+    b.command(open_text(text_id)).await?;
+    for text in ["普通文字", "第1组 %_ Ready", "第2组 ready"] {
+        b.command(Command::Say {
+            channel: text_id,
+            text: text.into(),
+        })
+        .await?;
+    }
+    let search = |q: &str| Command::SearchHistory {
+        channel: text_id,
+        query: q.into(),
+        before: None,
+    };
+    assert!(a.result(Uuid::new_v4(), search("ready")).await?.is_some());
+    b.command(search("READY")).await?;
+    assert!(b.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::SearchResults {messages, ..} if messages.len()==2)
+    ));
+    b.command(search("%_")).await?;
+    assert!(b.frames.iter().any(
+        |frame| matches!(frame, ServerFrame::SearchResults {messages, ..} if messages.len()==1)
+    ));
+    server.shutdown().await;
+    task.await?;
+    drop((server, a, b));
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let mut a = Client::open(&addr, "Alice", &alice, &pin).await?;
+    assert_eq!(a.state.channels[0].channel.id, room);
+    let tools = a.state.tools.as_ref().unwrap();
+    assert_eq!(tools.announcement, "今晚八点集合");
+    assert_eq!(tools.locked, vec![room]);
+    let (peer, state) =
+        Peer::connect_with_session(&addr, "Bob", &bob, Some(&pin), None, Some(room)).await?;
+    assert_eq!(state.room, None);
+    drop(peer);
+    a.command(join(secret)).await?;
+    a.command(save(Some(room), Some(""))).await?;
+    assert!(a.state.tools.as_ref().unwrap().locked.is_empty());
+    a.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    a.command(Command::Join { channel: room }).await?;
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn directed_voice_isolated_from_room_and_rechecked_on_every_packet() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = &server.fingerprint;
+    let mut a = Client::open(&addr, "A", &Identity::generate()?, pin).await?;
+    let mut b = Client::open(&addr, "B", &Identity::generate()?, pin).await?;
+    let mut c = Client::open(&addr, "C", &Identity::generate()?, pin).await?;
+    let bid = b.state.me.clone();
+    let commander = Command::SetCommander { enabled: true };
+    let priority = Command::SetPriority {
+        member: bid.clone(),
+        enabled: true,
+    };
+    let targets = |voices, commanders| Command::SetWhisperTargets {
+        targets: WhisperTargets { voices, commanders },
+    };
+    assert!(b.result(Uuid::new_v4(), commander.clone()).await?.is_some());
+    assert!(b.result(Uuid::new_v4(), priority.clone()).await?.is_some());
+    assert!(
+        b.result(Uuid::new_v4(), targets(vec![], true))
+            .await?
+            .is_some()
+    );
+    a.command(Command::ClaimOwner {
+        token: server.owner_token.clone().unwrap(),
+    })
+    .await?;
+    a.command(new_room("二组语音", ChannelLifetime::Permanent, None))
+        .await?;
+    let room_b = a
+        .state
+        .channels
+        .iter()
+        .find(|v| v.channel.name == "二组语音")
+        .unwrap()
+        .channel
+        .id;
+    a.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    c.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    a.command(Command::SetRole {
+        member: bid.clone(),
+        role: Role::Member,
+    })
+    .await?;
+    a.command(priority).await?;
+    b.command(Command::Join { channel: room_b }).await?;
+    b.command(commander).await?;
+    let voice = |s: &Snapshot| s.members.iter().find(|m| m.id == s.me).unwrap().voice_id;
+    let b_voice = voice(&b.state);
+    a.update(|s| s.tools.as_ref().unwrap().commanders.contains(&b_voice))
+        .await?;
+    assert!(a.state.tools.as_ref().unwrap().priority.contains(&b_voice));
+    let old = a.state.epoch;
+    a.command(targets(vec![b_voice], false)).await?;
+    let whisper = |sender: &Client, epoch| {
+        sender.peer.connection.send_datagram(
+            Voice {
+                epoch,
+                speaker: WHISPER_BIT,
+                sequence: 4,
+                opus: vec![0xf8, 0xff, 0xfe].into(),
+            }
+            .encode(),
+        )
+    };
+    whisper(&a, old)?;
+    b.silent().await;
+    whisper(&a, a.state.epoch)?;
+    assert_eq!(b.hear().await?.speaker, voice(&a.state) | WHISPER_BIT);
+    c.silent().await;
+    a.voice(a.state.epoch, 5)?;
+    assert_eq!(c.hear().await?.speaker, voice(&a.state));
+    b.silent().await;
+    a.command(targets(vec![], true)).await?;
+    whisper(&a, a.state.epoch)?;
+    b.hear().await?;
+    b.command(Command::SetAudio {
+        mic_muted: false,
+        deafened: true,
+    })
+    .await?;
+    whisper(&a, a.state.epoch)?;
+    b.silent().await;
+    b.command(Command::SetAudio {
+        mic_muted: false,
+        deafened: false,
+    })
+    .await?;
+    a.command(Command::SetRole {
+        member: bid,
+        role: Role::Guest,
+    })
+    .await?;
+    assert!(a.state.tools.as_ref().unwrap().commanders.is_empty());
+    whisper(&a, a.state.epoch)?;
+    b.silent().await;
+    c.silent().await;
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_mail_is_scoped_to_recipient_and_survives_reconnect() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = &server.fingerprint;
+    let bob = Identity::generate()?;
+    let mut a = Client::open(&addr, "A", &Identity::generate()?, pin).await?;
+    let mut b = Client::open(&addr, "B", &bob, pin).await?;
+    let bid = b.state.me.clone();
+    let aid = a.state.me.clone();
+    assert!(
+        b.result(
+            Uuid::new_v4(),
+            Command::SendMail {
+                member: aid.clone(),
+                text: "visitor".into()
+            }
+        )
+        .await?
+        .is_some()
+    );
+    a.command(Command::ClaimOwner {
+        token: server.owner_token.clone().unwrap(),
+    })
+    .await?;
+    a.command(enable_chat()).await?;
+    a.command(Command::Whisper {
+        member: bid.clone(),
+        text: "online only".into(),
+    })
+    .await?;
+    b.peer.connection.close(0u8.into(), b"leave");
+    drop(b);
+    a.update(|s| s.members.len() == 1).await?;
+    let mail = Command::SendMail {
+        member: bid,
+        text: "明天见".into(),
+    };
+    let key = Uuid::new_v4();
+    assert!(a.result(key, mail.clone()).await?.is_none());
+    assert!(a.result(key, mail).await?.is_none());
+    assert!(
+        a.result(
+            Uuid::new_v4(),
+            Command::SendMail {
+                member: Identity::generate()?.fingerprint(),
+                text: "x".into()
+            }
+        )
+        .await?
+        .is_some()
+    );
+    let mut b = Client::open(&addr, "Bob", &bob, pin).await?;
+    let ServerFrame::Mailbox { letters } = b.read().await? else {
+        panic!("missing inbox")
+    };
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].text, "明天见");
+    assert!(!letters[0].read);
+    let id = letters[0].id;
+    assert!(
+        a.result(Uuid::new_v4(), Command::DeleteMail { id })
+            .await?
+            .is_some()
+    );
+    b.command(Command::ReadMail { id }).await?;
+    assert!(
+        b.frames.iter().any(
+            |f| matches!(f,ServerFrame::Mailbox{letters} if letters.len()==1 && letters[0].read)
+        )
+    );
+    b.command(Command::DeleteMail { id }).await?;
+    assert!(
+        b.frames
+            .iter()
+            .any(|f| matches!(f,ServerFrame::Mailbox{letters} if letters.is_empty()))
+    );
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+/// Loopback routing load, separate from device latency, codec quality and WAN tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit 32-client QUIC load test"]
+async fn loopback_32_clients_four_speakers() -> Result<()> {
+    use std::collections::HashSet;
+    use tokio::{
+        task::JoinSet,
+        time::{Instant, MissedTickBehavior},
+    };
+    const CLIENTS: usize = 32;
+    const SENDERS: usize = 4;
+    const FRAMES: u32 = 100;
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let mut clients = Vec::with_capacity(CLIENTS);
+    for index in 0..CLIENTS {
+        let mut client = Client::open(
+            &addr,
+            &format!("client-{index}"),
+            &Identity::generate()?,
+            &server.fingerprint,
+        )
+        .await?;
+        client
+            .command(Command::Join {
+                channel: DEFAULT_VOICE,
+            })
+            .await?;
+        clients.push(client);
+    }
+    for client in &mut clients {
+        client.update(|s| s.members.len() == CLIENTS).await?;
+        client.frames.clear();
+    }
+    let voices: Vec<_> = clients
+        .iter()
+        .map(|client| {
+            client
+                .state
+                .members
+                .iter()
+                .find(|m| m.id == client.state.me)
+                .unwrap()
+                .voice_id
+        })
+        .collect();
+    let mut listeners = JoinSet::new();
+    for (index, client) in clients.iter().enumerate() {
+        let connection = client.peer.connection.clone();
+        let epoch = client.state.epoch;
+        let allowed: HashSet<_> = voices[..SENDERS]
+            .iter()
+            .filter(|id| **id != voices[index])
+            .copied()
+            .collect();
+        listeners.spawn(async move {
+            let expected = allowed.len() * FRAMES as usize;
+            let mut received = HashSet::with_capacity(expected);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while received.len() < expected {
+                let Ok(data) = tokio::time::timeout_at(deadline, connection.read_datagram()).await
+                else {
+                    break;
+                };
+                let packet = Voice::decode(data?).expect("decodable voice packet");
+                assert_eq!(packet.epoch, epoch);
+                assert!(allowed.contains(&packet.speaker));
+                assert!(packet.sequence < FRAMES);
+                assert!(received.insert((packet.speaker, packet.sequence)));
+            }
+            Ok::<_, anyhow::Error>((received.len(), expected))
+        });
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Burst);
+    let started = Instant::now();
+    for sequence in 0..FRAMES {
+        tick.tick().await;
+        for client in &clients[..SENDERS] {
+            // Match the payload size of 28 kbit/s at 20 ms per frame.
+            client.peer.connection.send_datagram(
+                Voice {
+                    epoch: client.state.epoch,
+                    speaker: 0,
+                    sequence,
+                    opus: vec![0; 70].into(),
+                }
+                .encode(),
+            )?;
+        }
+    }
+    let mut received = 0;
+    let mut expected = 0;
+    while let Some(result) = listeners.join_next().await {
+        let (arrived, total) = result??;
+        received += arrived;
+        expected += total;
+    }
+    println!(
+        "32 clients / 4 senders: received {received}/{expected} datagrams in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(expected, SENDERS * (CLIENTS - 1) * FRAMES as usize);
+    assert_eq!(
+        received, expected,
+        "loopback delivery under this load was incomplete"
+    );
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+#[tokio::test]
+async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner = Identity::generate()?;
+    let member = Identity::generate()?;
+    let mut a = Client::open(&addr, "Ada", &owner, &pin).await?;
+    let mut b = Client::open(&addr, "Ben", &member, &pin).await?;
+    let mut c = Client::open(&addr, "Cat", &Identity::generate()?, &pin).await?;
+    a.command(Command::ClaimOwner {
+        token: server.owner_token.clone().unwrap(),
+    })
+    .await?;
+    assert_eq!(a.state.chat, ChatPolicy::default());
+    assert!(a.state.chat.text);
+    assert!(a.state.unread.iter().all(|v| v.unread == 0));
+    a.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    let disabled = ChatPolicy {
+        text: false,
+        ..Default::default()
+    };
+    a.command(Command::ConfigureChat { policy: disabled })
+        .await?;
+    for command in [
+        text_channel("Off", Role::Guest),
+        Command::Whisper {
+            member: b.state.me.clone(),
+            text: "disabled".into(),
+        },
+        Command::Say {
+            channel: DEFAULT_VOICE,
+            text: "disabled".into(),
+        },
+    ] {
+        assert!(a.result(Uuid::new_v4(), command).await?.is_some());
+    }
+    assert!(b.result(Uuid::new_v4(), enable_chat()).await?.is_some());
+    let enabled = ChatPolicy {
+        voice: true,
+        direct: true,
+        mail: true,
+        text: true,
+        search: true,
+        burst: 30,
+        ..a.state.chat
+    };
+    a.command(Command::ConfigureChat { policy: enabled })
+        .await?;
+    a.command(Command::SetRole {
+        member: b.state.me.clone(),
+        role: Role::Member,
+    })
+    .await?;
+    a.command(text_channel("Team", Role::Member)).await?;
+    let channel = a
+        .state
+        .channels
+        .iter()
+        .find(|v| v.channel.name == "Team")
+        .unwrap()
+        .channel
+        .id;
+    let epoch = a.state.epoch;
+    assert!(
+        a.result(Uuid::new_v4(), Command::Join { channel })
+            .await?
+            .is_some()
+    );
+    assert!(
+        c.result(Uuid::new_v4(), open_text(channel))
+            .await?
+            .is_some()
+    );
+    assert!(c.state.unread.iter().all(|v| v.channel != channel));
+    a.command(open_text(channel)).await?;
+    assert_eq!((a.state.epoch, a.state.room), (epoch, Some(DEFAULT_VOICE)));
+    a.command(Command::Say {
+        channel: DEFAULT_VOICE,
+        text: "volatile sentinel".into(),
+    })
+    .await?;
+    b.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    for i in 0..23 {
+        a.command(Command::Say {
+            channel,
+            text: format!("hello {i} 🙂"),
+        })
+        .await?;
+    }
+    b.command(Command::CloseText).await?;
+    assert!(
+        b.frames
+            .iter()
+            .any(|f| matches!(f,ServerFrame::TextState{state} if state.unread==23))
+    );
+    assert!(
+        !b.frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::History { .. } | ServerFrame::Message { .. }))
+    );
+    c.command(Command::CloseText).await?;
+    assert!(
+        !c.frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::TextState { .. }))
+    );
+    b.command(open_text(channel)).await?;
+    let page = |frames: &[ServerFrame]| {
+        frames
+            .iter()
+            .rev()
+            .find_map(|f| {
+                if let ServerFrame::History { messages, more, .. } = f {
+                    Some((messages.clone(), *more))
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let (recent, more) = page(&b.frames);
+    assert!(more);
+    assert_eq!(recent.len(), 20);
+    assert_eq!(recent[0].text, "hello 3 🙂");
+    assert_eq!(b.state.room, Some(DEFAULT_VOICE));
+    b.command(Command::History {
+        channel,
+        before: Some(recent[0].id),
+    })
+    .await?;
+    let (earlier, more) = page(&b.frames);
+    assert!(!more);
+    assert_eq!(earlier.len(), 3);
+    assert!(earlier[2].id < recent[0].id);
+    assert!(
+        b.result(
+            Uuid::new_v4(),
+            Command::ReadText {
+                channel,
+                through: i64::MAX
+            }
+        )
+        .await?
+        .is_some()
+    );
+    b.command(Command::ReadText {
+        channel,
+        through: recent[18].id,
+    })
+    .await?;
+    b.command(Command::CloseText).await?;
+    a.command(Command::Say {
+        channel,
+        text: "after close".into(),
+    })
+    .await?;
+    b.command(Command::CloseText).await?;
+    assert!(
+        !b.frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::Message { .. }))
+    );
+    let mut policy = a.state.chat;
+    policy.per_channel = 5;
+    policy.characters = 12;
+    policy.search = false;
+    a.command(Command::ConfigureChat { policy }).await?;
+    assert!(
+        a.result(Uuid::new_v4(), Command::ConfigureChat { policy })
+            .await?
+            .is_some()
+    );
+    assert!(
+        a.result(
+            Uuid::new_v4(),
+            Command::Say {
+                channel,
+                text: "超".repeat(13)
+            }
+        )
+        .await?
+        .is_some()
+    );
+    assert!(
+        a.result(
+            Uuid::new_v4(),
+            Command::SearchHistory {
+                channel,
+                query: "hello".into(),
+                before: None
+            }
+        )
+        .await?
+        .is_some()
+    );
+    server.shutdown().await;
+    task.await?;
+    drop((server, a, b, c));
+    {
+        let db = rusqlite::Connection::open(dir.path().join("community.sqlite3"))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM messages WHERE channel=2 OR text='volatile sentinel'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, u32>(0))?,
+            5
+        );
+    }
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let mut b = Client::open(&addr, "Ben", &member, &pin).await?;
+    assert_eq!(
+        b.state
+            .unread
+            .iter()
+            .find(|v| v.channel == channel)
+            .unwrap()
+            .unread,
+        2
+    );
+    b.command(open_text(channel)).await?;
+    assert_eq!(page(&b.frames).0.len(), 5);
+    let mut a = Client::open(&addr, "Ada", &owner, &pin).await?;
+    a.command(Command::SetRole {
+        member: b.state.me.clone(),
+        role: Role::Guest,
+    })
+    .await?;
+    assert!(
+        b.result(Uuid::new_v4(), open_text(channel))
+            .await?
+            .is_some()
+    );
+    assert!(b.state.unread.iter().all(|v| v.channel != channel));
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_starts_with_text_and_voice_enters_without_voice_and_protects_last_text_channel()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner_id = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+
+    let mut owner = Client::open(&addr, "Owner", &owner_id, &pin).await?;
+    let mut guest = Client::open(&addr, "Guest", &guest_id, &pin).await?;
+
+    // Fresh server seeds exactly one main text channel and one voice channel.
+    assert_eq!(owner.state.channels.len(), 2);
+    let first = &owner.state.channels[0].channel;
+    let second = &owner.state.channels[1].channel;
+    assert_eq!(first.id, DEFAULT_TEXT);
+    assert!(first.text_only && !first.category);
+    assert_eq!(second.id, DEFAULT_VOICE);
+    assert!(!second.text_only && !second.category);
+
+    // Entering the server does not auto-join voice.
+    assert_eq!(owner.state.room, None);
+    assert_eq!(guest.state.room, None);
+    assert!(owner.state.members.iter().all(|m| m.room.is_none()));
+
+    // Users can immediately open and chat in the main text channel without joining voice.
+    owner.command(open_text(DEFAULT_TEXT)).await?;
+    guest.command(open_text(DEFAULT_TEXT)).await?;
+    owner
+        .command(Command::Say {
+            channel: DEFAULT_TEXT,
+            text: "欢迎进入主文字频道".into(),
+        })
+        .await?;
+    guest
+        .expect(|f| matches!(f, ServerFrame::Message { message } if message.channel == DEFAULT_TEXT && message.text == "欢迎进入主文字频道"))
+        .await?;
+    assert_eq!(owner.state.room, None);
+
+    // Users can join voice on demand and leave voice without disconnecting.
+    owner
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    assert_eq!(owner.state.room, Some(DEFAULT_VOICE));
+    owner.command(Command::LeaveVoice).await?;
+    assert_eq!(owner.state.room, None);
+
+    // Deleting the last remaining text channel is refused.
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    let err = owner
+        .result(
+            Uuid::new_v4(),
+            Command::DeleteChannel {
+                channel: DEFAULT_TEXT,
+                recursive: false,
+            },
+        )
+        .await?
+        .expect("must reject deleting last text channel");
+    assert!(err.contains("最后一个文字频道"));
+
+    // Creating a second text channel inside a category allows deleting the original one.
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: None,
+            parent: None,
+            name: "文字分组".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access::default(),
+            lifetime: None,
+            description: None,
+            category: Some(true),
+            text_only: None,
+        })
+        .await?;
+    let cat = owner
+        .state
+        .channels
+        .iter()
+        .find(|v| v.channel.name == "文字分组")
+        .unwrap()
+        .channel
+        .id;
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: None,
+            parent: Some(cat),
+            name: "备用文字".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access::default(),
+            lifetime: None,
+            description: None,
+            category: None,
+            text_only: Some(true),
+        })
+        .await?;
+    let backup_text = owner
+        .state
+        .channels
+        .iter()
+        .find(|v| v.channel.name == "备用文字")
+        .unwrap()
+        .channel
+        .id;
+    owner
+        .command(Command::DeleteChannel {
+            channel: DEFAULT_TEXT,
+            recursive: false,
+        })
+        .await?;
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .all(|v| v.channel.id != DEFAULT_TEXT)
+    );
+
+    // Now backup_text is the last text channel: both direct delete and recursive parent delete fail.
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::DeleteChannel {
+                    channel: backup_text,
+                    recursive: false,
+                },
+            )
+            .await?
+            .is_some()
+    );
+    let rec_err = owner
+        .result(
+            Uuid::new_v4(),
+            Command::DeleteChannel {
+                channel: cat,
+                recursive: true,
+            },
+        )
+        .await?
+        .expect("must reject recursive delete removing last text channel");
+    assert!(rec_err.contains("最后一个文字频道"));
+
+    // Adding another text channel unlocks recursive delete of cat.
+    owner.command(text_channel("新大厅", Role::Guest)).await?;
+    owner
+        .command(Command::DeleteChannel {
+            channel: cat,
+            recursive: true,
+        })
+        .await?;
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .all(|v| ![cat, backup_text].contains(&v.channel.id))
+    );
+
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hierarchical_channel_drag_placement_and_validation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner_id = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+
+    let mut owner = Client::open(&addr, "Owner", &owner_id, &pin).await?;
+    let mut guest = Client::open(&addr, "Guest", &guest_id, &pin).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: None,
+            parent: None,
+            name: "分组A".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access::default(),
+            lifetime: None,
+            description: None,
+            category: Some(true),
+            text_only: None,
+        })
+        .await?;
+    owner
+        .command(Command::SaveChannel {
+            password: None,
+            channel: None,
+            parent: None,
+            name: "机密分组".into(),
+            topic: String::new(),
+            capacity: 0,
+            access: Access {
+                view: Some(Role::Member),
+                ..Default::default()
+            },
+            lifetime: None,
+            description: None,
+            category: Some(true),
+            text_only: None,
+        })
+        .await?;
+    owner
+        .command(new_room("语音1", ChannelLifetime::Permanent, None))
+        .await?;
+    owner
+        .command(new_room("语音2", ChannelLifetime::Permanent, None))
+        .await?;
+    owner.command(text_channel("文字1", Role::Guest)).await?;
+
+    let id_of = |s: &Snapshot, name: &str| {
+        s.channels
+            .iter()
+            .find(|v| v.channel.name == name)
+            .unwrap()
+            .channel
+            .id
+    };
+    let cat = id_of(&owner.state, "分组A");
+    let secret = id_of(&owner.state, "机密分组");
+    let v1 = id_of(&owner.state, "语音1");
+    let v2 = id_of(&owner.state, "语音2");
+    let t1 = id_of(&owner.state, "文字1");
+
+    // Nest v1 into cat, insert v2 before v1, insert t1 after v2 -> [v2, t1, v1].
+    owner
+        .command(Command::OrderChannel {
+            channel: v1,
+            direction: ChannelOrder::Place {
+                parent: Some(cat),
+                anchor: ChannelAnchor::End,
+            },
+        })
+        .await?;
+    owner
+        .command(Command::OrderChannel {
+            channel: v2,
+            direction: ChannelOrder::Place {
+                parent: Some(cat),
+                anchor: ChannelAnchor::Before(v1),
+            },
+        })
+        .await?;
+    owner
+        .command(Command::OrderChannel {
+            channel: t1,
+            direction: ChannelOrder::Place {
+                parent: Some(cat),
+                anchor: ChannelAnchor::After(v2),
+            },
+        })
+        .await?;
+    let children_of = |s: &Snapshot, parent: Option<ChannelId>| -> Vec<ChannelId> {
+        s.channels
+            .iter()
+            .filter(|v| v.channel.parent == parent)
+            .map(|v| v.channel.id)
+            .collect()
+    };
+    assert_eq!(children_of(&owner.state, Some(cat)), vec![v2, t1, v1]);
+
+    // Reject placing parent inside itself or its own descendant (cycle protection).
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::OrderChannel {
+                    channel: cat,
+                    direction: ChannelOrder::Place {
+                        parent: Some(v1),
+                        anchor: ChannelAnchor::End,
+                    },
+                },
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::OrderChannel {
+                    channel: cat,
+                    direction: ChannelOrder::Place {
+                        parent: Some(cat),
+                        anchor: ChannelAnchor::End,
+                    },
+                },
+            )
+            .await?
+            .is_some()
+    );
+
+    // Reject placing permanent channel under a temporary channel.
+    owner
+        .command(new_room("临时房", ChannelLifetime::Temporary, None))
+        .await?;
+    let temp = id_of(&owner.state, "临时房");
+    assert!(
+        owner
+            .result(
+                Uuid::new_v4(),
+                Command::OrderChannel {
+                    channel: v2,
+                    direction: ChannelOrder::Place {
+                        parent: Some(temp),
+                        anchor: ChannelAnchor::End,
+                    },
+                },
+            )
+            .await?
+            .is_some()
+    );
+    owner.command(Command::LeaveVoice).await?;
+
+    // Outdent t1 back to root start.
+    owner
+        .command(Command::OrderChannel {
+            channel: t1,
+            direction: ChannelOrder::Place {
+                parent: None,
+                anchor: ChannelAnchor::Start,
+            },
+        })
+        .await?;
+    assert_eq!(children_of(&owner.state, None)[0], t1);
+    assert_eq!(children_of(&owner.state, Some(cat)), vec![v2, v1]);
+
+    // Reparenting an occupied voice channel under a restricted parent enforces inherited ACLs.
+    guest.command(Command::Join { channel: v1 }).await?;
+    assert_eq!(guest.state.room, Some(v1));
+    owner
+        .command(Command::OrderChannel {
+            channel: v1,
+            direction: ChannelOrder::Place {
+                parent: Some(secret),
+                anchor: ChannelAnchor::End,
+            },
+        })
+        .await?;
+    guest
+        .update(|s| s.room.is_none() && s.channels.iter().all(|v| v.channel.id != v1))
+        .await?;
+
+    // Hierarchy and sibling positions persist across server restart.
+    drop((owner, guest));
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let owner = Client::open(&server.local_addr()?.to_string(), "Owner", &owner_id, &pin).await?;
+    assert_eq!(children_of(&owner.state, None)[0], t1);
+    assert_eq!(children_of(&owner.state, Some(cat)), vec![v2]);
+    assert_eq!(children_of(&owner.state, Some(secret)), vec![v1]);
+
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
