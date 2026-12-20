@@ -43,6 +43,7 @@ pub enum SettingsPage {
     Server,
     Identity,
     Diagnostics,
+    Updates,
 }
 
 impl SettingsPage {
@@ -67,7 +68,10 @@ impl SettingsPage {
             ],
         ),
         ("书签与服务器", &[Self::Connections, Self::Server]),
-        ("安全与诊断", &[Self::Identity, Self::Diagnostics]),
+        (
+            "安全与诊断",
+            &[Self::Identity, Self::Diagnostics, Self::Updates],
+        ),
     ];
 
     fn title(self) -> &'static str {
@@ -85,6 +89,7 @@ impl SettingsPage {
             Self::Server => crate::i18n::tr("当前服务器"),
             Self::Identity => crate::i18n::tr("本机身份"),
             Self::Diagnostics => crate::i18n::tr("通话诊断"),
+            Self::Updates => crate::i18n::tr("软件更新"),
         }
     }
 
@@ -107,6 +112,7 @@ impl SettingsPage {
             }
             Self::Identity => crate::i18n::tr("查看设备身份指纹，导出或导入加密身份备份。"),
             Self::Diagnostics => crate::i18n::tr("实时查看网络连接质量与本地音频缓冲统计。"),
+            Self::Updates => crate::i18n::tr("检查 GitHub 上的正式版，选择何时更新桌面端。"),
         }
     }
 
@@ -125,6 +131,7 @@ impl SettingsPage {
             Self::Server => IconName::Network,
             Self::Identity => IconName::Shield,
             Self::Diagnostics => IconName::Activity,
+            Self::Updates => IconName::Download,
         }
     }
 }
@@ -462,6 +469,7 @@ impl Workspace {
             SettingsPage::Server => self.server_settings(cx),
             SettingsPage::Identity => self.identity_settings(cx),
             SettingsPage::Diagnostics => self.diagnostics_settings(cx),
+            SettingsPage::Updates => self.update_settings(cx),
         };
         column()
             .id(("settings-content", page as usize))

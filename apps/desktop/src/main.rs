@@ -14,6 +14,7 @@ mod settings;
 mod subwindows;
 #[cfg(test)]
 mod ui_tests;
+mod updates;
 mod view;
 mod workspace;
 
@@ -24,6 +25,16 @@ use pigeon_client::ProfileStore;
 use workspace::Workspace;
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!(
+            "PigeonChat {} (protocol {})",
+            env!("CARGO_PKG_VERSION"),
+            pigeon_protocol::VERSION
+        );
+        return Ok(());
+    }
+    #[cfg(windows)]
+    updates::wait_for_parent();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -56,7 +67,10 @@ fn main() -> Result<()> {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("PigeonChat");
-                cx.new(|cx| Workspace::new(window, cx, handle, store, profile, identity, audio))
+                cx.new(|cx| {
+                    Workspace::start_update_checks(cx);
+                    Workspace::new(window, cx, handle, store, profile, identity, audio)
+                })
             });
             cx.spawn(async move |cx| match opening.await {
                 Ok(_) => cx.update(|cx| cx.activate(true)),

@@ -457,6 +457,7 @@ impl Render for Workspace {
                     this.handle_key(&event.keystroke, false);
                 }
             }))
+            .children(self.update_banner(cx))
             .child(
                 row()
                     .items_stretch()

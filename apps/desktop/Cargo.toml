@@ -1,11 +1,16 @@
 [package]
 name = "pigeon-desktop"
-version.workspace = true
+version = "0.1.1-pre.1"
 edition.workspace = true
 rust-version = "1.100"
 
 [dependencies]
 anyhow.workspace = true
+hex.workspace = true
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+ring.workspace = true
+semver = "1"
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 chrono = "0.4"
@@ -33,6 +38,7 @@ image = { version = "0.25.10", default-features = false, features = ["ico"] }
 resvg = { version = "0.46", default-features = false }
 
 [dev-dependencies]
+http = "1"
 pigeon-server = { path = "../server" }
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }
 

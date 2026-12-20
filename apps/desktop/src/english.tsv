@@ -1444,3 +1444,29 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 没有可用的文件传输方式，请检查服务器和直连设置	No file route is available. Check server and direct transfer settings.
 超过可用传输方式上限 {} MiB	Available transfer methods allow up to {} MiB
 服务器 history_days 为 0，无法开启留言	Cannot enable mail while server history_days is zero
+软件更新	Software updates
+检查 GitHub 上的正式版，选择何时更新桌面端。	Check GitHub for stable releases and choose when to update the desktop app.
+无法连接 GitHub，请稍后重试。	Could not reach GitHub. Try again later.
+GitHub 暂时限制了访问，请稍后重试。	GitHub has temporarily restricted access. Try again later.
+找不到公开正式版，请确认仓库和发布版本已公开。	No public stable release found. Check that the repository and release are public.
+无法识别 GitHub 正式版信息，请查看发布页。	Unrecognized release metadata. See the release page.
+发布内容已变化，请重新检查更新。	The release has changed. Check again.
+安装文件大小或 SHA-256 校验失败，已停止更新。	Update stopped. File size or SHA-256 verification failed.
+无法写入或替换桌面端，请检查目录权限和空间，或手动更新。	Cannot write or replace the app. Check permissions and disk space, or update manually.
+新版未能启动，已恢复原文件。	Could not start the update. The original file was restored.
+未能恢复原文件，请从程序目录的 pigeon-desktop-previous-*.bak 手动恢复。	Restore failed. Recover pigeon-desktop-previous-*.bak in the app directory manually.
+查看更新	View update
+明天再提醒	Remind me tomorrow
+无法保存更新偏好，下次启动时可能重新检查。	Could not save preferences. The app may check again at startup.
+没有适用于本机平台和当前协议的可校验更新包。请查看发布说明并与服主确认兼容性。	No verifiable package for this platform and protocol. Review the release notes and check compatibility with the server owner.
+当前已是最新版本。	You're up to date.
+正在检查…	Checking…
+检查更新	Check for updates
+GitHub 发布页	GitHub releases
+每 24 小时自动检查	Check automatically every 24 hours
+仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。	Stable releases only. You choose when to download and restart. The server and community data stay untouched.
+正在安装并重启…	Installing and restarting…
+已通过 SHA-256 校验。重启会断开通话并丢弃未发送的草稿，请先保存。	SHA-256 verified. Restarting ends your call and discards unsent drafts. Save them first.
+请等待文件传输和身份备份操作结束。	Wait for file transfers and identity operations to finish.
+安装并重启	Install and restart
+放弃本次下载	Discard download

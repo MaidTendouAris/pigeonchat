@@ -138,6 +138,7 @@ type BackupResult = Result<Option<Identity>, String>;
 
 pub struct Workspace {
     pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) updates: crate::updates::Updates,
     pub(crate) files: crate::files::Files,
     store: ProfileStore,
     pub profile: Profile,
@@ -398,6 +399,12 @@ impl Workspace {
         let root_focus = cx.focus_handle();
         root_focus.focus(window, cx);
         let main_window = window.window_handle();
+        let guard = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            guard
+                .update(cx, |this, _| !this.updates.installing())
+                .unwrap_or(true)
+        });
         let weak_close = cx.weak_entity();
         cx.on_window_closed(move |cx, closed_id| {
             let weak = weak_close.clone();
@@ -502,6 +509,7 @@ impl Workspace {
 
         Self {
             files: Default::default(),
+            updates: crate::updates::Updates::new(store.update_path()),
             runtime,
             store,
             nickname: profile.name.clone(),

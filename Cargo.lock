@@ -5808,18 +5808,24 @@ dependencies = [
 
 [[package]]
 name = "pigeon-desktop"
-version = "0.1.0"
+version = "0.1.1-pre.1"
 dependencies = [
  "anyhow",
  "chrono",
  "embed-resource",
  "gpui-kit",
+ "hex",
+ "http",
  "image",
  "pigeon-audio",
  "pigeon-client",
  "pigeon-protocol",
  "pigeon-server",
+ "reqwest",
  "resvg 0.46.0",
+ "ring",
+ "semver",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

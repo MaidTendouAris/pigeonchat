@@ -357,6 +357,10 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
+    pub fn update_path(&self) -> PathBuf {
+        self.directory.join("desktop-updates.json")
+    }
+
     pub fn desktop() -> Result<Self> {
         let directory = if let Some(override_path) = std::env::var_os("PIGEONCHAT_PROFILE") {
             PathBuf::from(override_path)
