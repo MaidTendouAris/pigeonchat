@@ -15,9 +15,15 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Check out the exact SHA-256 commit
+        shell: pwsh
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin $env:GITHUB_REF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Branch advanced during checkout' }
       - name: Build the Windows desktop app
         shell: pwsh
         run: |
@@ -27,6 +33,7 @@ jobs:
           $asset = "pigeon-desktop-windows-x64-p2.exe"
           Copy-Item -LiteralPath target/release/pigeon-desktop.exe -Destination $asset
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Desktop SHA-256 $hash"
           Set-Content -Encoding ascii -LiteralPath "$asset.sha256" -Value "$hash  $asset"
       - uses: actions/upload-artifact@v4
         with:
