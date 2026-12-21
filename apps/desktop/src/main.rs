@@ -3,6 +3,7 @@
 #[macro_use]
 mod i18n;
 mod avatars;
+mod cache;
 mod community;
 mod details;
 mod files;
@@ -10,10 +11,12 @@ mod menus;
 mod messaging;
 #[cfg(windows)]
 mod overlay;
+mod scrolling;
 mod settings;
 mod subwindows;
 #[cfg(test)]
 mod ui_tests;
+mod updates;
 mod view;
 mod workspace;
 
@@ -24,6 +27,20 @@ use pigeon_client::ProfileStore;
 use workspace::Workspace;
 
 fn main() -> Result<()> {
+    anyhow::ensure!(
+        env!("CARGO_PKG_VERSION") == pigeon_protocol::APP_VERSION,
+        "Desktop and protocol builds differ"
+    );
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!(
+            "PigeonChat {} (protocol {})",
+            env!("CARGO_PKG_VERSION"),
+            pigeon_protocol::VERSION
+        );
+        return Ok(());
+    }
+    #[cfg(windows)]
+    updates::wait_for_parent();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -44,19 +61,23 @@ fn main() -> Result<()> {
             gpui_kit::init(cx);
             i18n::apply(profile.preferences.language);
             view::configure_theme(cx);
+            let min_size = workspace::main_min_size();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1120.), px(690.)),
+                window_bounds: Some(workspace::restore_window_bounds(
+                    profile.preferences.window,
+                    min_size,
                     cx,
-                ))),
-                window_min_size: Some(size(px(790.), px(510.))),
+                )),
+                window_min_size: Some(min_size),
                 app_id: Some("PigeonChat".into()),
                 ..Default::default()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("PigeonChat");
-                cx.new(|cx| Workspace::new(window, cx, handle, store, profile, identity, audio))
+                cx.new(|cx| {
+                    Workspace::start_update_checks(cx);
+                    Workspace::new(window, cx, handle, store, profile, identity, audio)
+                })
             });
             cx.spawn(async move |cx| match opening.await {
                 Ok(_) => cx.update(|cx| cx.activate(true)),

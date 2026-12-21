@@ -218,6 +218,45 @@ pub enum Language {
     SimplifiedChinese,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowState {
+    pub width: u16,
+    pub height: u16,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: 1120,
+            height: 690,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    pub const MIN_WIDTH: u16 = 790;
+    pub const MIN_HEIGHT: u16 = 510;
+    pub const MAX_WIDTH: u16 = 7680;
+    pub const MAX_HEIGHT: u16 = 4320;
+
+    pub fn clamp_to(self, min_width: u16, min_height: u16) -> Self {
+        let min_w = min_width.clamp(200, Self::MAX_WIDTH);
+        let min_h = min_height.clamp(160, Self::MAX_HEIGHT);
+        Self {
+            width: self.width.clamp(min_w, Self::MAX_WIDTH),
+            height: self.height.clamp(min_h, Self::MAX_HEIGHT),
+            maximized: self.maximized,
+        }
+    }
+
+    pub fn clamped(self) -> Self {
+        self.clamp_to(Self::MIN_WIDTH, Self::MIN_HEIGHT)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -225,6 +264,7 @@ pub struct Preferences {
     pub voice_mode: VoiceMode,
     pub noise_reduction: NoiseReduction,
     pub echo_cancellation: bool,
+    pub receive_agc: bool,
     pub keyboard_suppression: bool,
     pub input_gain: u16,
     pub application_volume: u8,
@@ -234,7 +274,11 @@ pub struct Preferences {
     pub save_server_passwords: bool,
     pub compact: bool,
     pub page_animations: bool,
+    pub cache_mib: u32,
     pub sidebar_width: u16,
+    pub window: WindowState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subwindow_sizes: BTreeMap<String, WindowState>,
     pub notifications: NotificationPreferences,
     pub overlay: OverlayPreferences,
 }
@@ -246,6 +290,7 @@ impl Default for Preferences {
             voice_mode: VoiceMode::PushToTalk,
             noise_reduction: NoiseReduction::Off,
             echo_cancellation: false,
+            receive_agc: true,
             keyboard_suppression: false,
             input_gain: 100,
             application_volume: 50,
@@ -255,7 +300,10 @@ impl Default for Preferences {
             save_server_passwords: true,
             compact: false,
             page_animations: true,
+            cache_mib: 2048,
             sidebar_width: 280,
+            window: WindowState::default(),
+            subwindow_sizes: BTreeMap::new(),
             notifications: Default::default(),
             overlay: Default::default(),
         }
@@ -268,7 +316,14 @@ impl Preferences {
         self.application_volume = self.application_volume.min(200);
         self.output_volume = self.output_volume.min(100);
         self.activation_db = self.activation_db.clamp(-60, -12);
+        if self.cache_mib != 0 {
+            self.cache_mib = self.cache_mib.clamp(64, 32768);
+        }
         self.sidebar_width = self.sidebar_width.clamp(218, 420);
+        self.window = self.window.clamped();
+        for state in self.subwindow_sizes.values_mut() {
+            *state = state.clamp_to(240, 180);
+        }
         self.notifications.volume = self.notifications.volume.min(100);
         self.overlay.background_transparency = self.overlay.background_transparency.min(100);
     }
@@ -280,12 +335,12 @@ pub struct Contact {
     pub name: String,
     pub favorite: bool,
     pub muted: bool,
-    pub volume: Option<u8>,
+    pub volume: Option<u16>,
 }
 
 impl Contact {
-    pub fn volume(&self) -> u8 {
-        self.volume.unwrap_or(100).clamp(25, 150)
+    pub fn volume(&self) -> u16 {
+        self.volume.unwrap_or(100).min(300)
     }
 
     pub fn customized(&self) -> bool {
@@ -357,6 +412,14 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
+    pub fn update_path(&self) -> PathBuf {
+        self.directory.join("desktop-updates.json")
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.directory.join("channel-cache.sqlite3")
+    }
+
     pub fn desktop() -> Result<Self> {
         let directory = if let Some(override_path) = std::env::var_os("PIGEONCHAT_PROFILE") {
             PathBuf::from(override_path)
@@ -371,6 +434,37 @@ impl ProfileStore {
     pub fn open(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
         Ok(Self { directory })
+    }
+
+    /// Bounded local connection diagnostics. Never record addresses, credentials,
+    /// server-provided strings, or chat contents.
+    pub fn record_connection_fault(
+        &self,
+        worker_stopped: bool,
+        stalled: bool,
+        syncing: bool,
+        changing_voice: bool,
+        rtt: Option<u64>,
+    ) -> Result<()> {
+        let path = self.directory.join("connection.log");
+        if let Ok(meta) = path.symlink_metadata() {
+            ensure!(meta.is_file(), "Invalid log path");
+            if meta.len() >= 64 * 1024 {
+                fs::rename(&path, self.directory.join("connection.previous.log"))?;
+            }
+        }
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        writeln!(
+            log,
+            "{at} worker_stopped={worker_stopped} stalled={stalled} syncing={syncing} voice_change={changing_voice} rtt_ms={rtt:?}"
+        )?;
+        Ok(())
     }
 
     pub fn profile(&self) -> Result<Profile> {
@@ -536,62 +630,12 @@ fn unprotect(key: &[u8], _label: &str) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn protect(key: &[u8], label: &str) -> Result<Vec<u8>> {
-    dpapi(key, true, label)
+    pigeon_protocol::dpapi(key, true, label)
 }
 
 #[cfg(windows)]
 fn unprotect(key: &[u8], label: &str) -> Result<Vec<u8>> {
-    dpapi(key, false, label)
-}
-
-#[cfg(windows)]
-fn dpapi(bytes: &[u8], encrypt: bool, label: &str) -> Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
-    };
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len().try_into()?,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: null_mut(),
-    };
-    // DPAPI reads the input slice and allocates the returned blob with LocalAlloc.
-    unsafe {
-        let ok = if encrypt {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("Windows 无法处理当前账户的{label}"));
-        }
-        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        Ok(result)
-    }
+    pigeon_protocol::dpapi(key, false, label)
 }
 
 #[cfg(test)]
@@ -741,6 +785,88 @@ mod tests {
         store.save_server_passwords(&BTreeMap::new())?;
         assert!(!path.exists());
         assert!(store.server_passwords()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn window_state_persists_clamps_and_defaults_for_legacy_profiles() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ProfileStore::open(directory.path().to_owned())?;
+
+        // Legacy profile without `window` or `subwindow_sizes` fields gets clean defaults.
+        fs::write(
+            directory.path().join("profile.json"),
+            r#"{"name":"Old","preferences":{"sidebar_width":280}}"#,
+        )?;
+        let legacy = store.profile()?;
+        assert_eq!(legacy.preferences.window, WindowState::default());
+        assert!(legacy.preferences.subwindow_sizes.is_empty());
+
+        // Custom sizes and maximized flag survive save/load, and out-of-range values clamp cleanly.
+        let mut profile = legacy;
+        profile.preferences.window = WindowState {
+            width: 1440,
+            height: 900,
+            maximized: true,
+        };
+        profile.preferences.subwindow_sizes.insert(
+            "media".into(),
+            WindowState {
+                width: 1200,
+                height: 820,
+                maximized: false,
+            },
+        );
+        profile.preferences.subwindow_sizes.insert(
+            "tiny".into(),
+            WindowState {
+                width: 50,
+                height: 40,
+                maximized: false,
+            },
+        );
+        store.save(&profile)?;
+
+        let loaded = store.profile()?;
+        assert_eq!(
+            loaded.preferences.window,
+            WindowState {
+                width: 1440,
+                height: 900,
+                maximized: true,
+            }
+        );
+        assert_eq!(
+            loaded.preferences.subwindow_sizes.get("media").copied(),
+            Some(WindowState {
+                width: 1200,
+                height: 820,
+                maximized: false,
+            })
+        );
+        assert_eq!(
+            loaded.preferences.subwindow_sizes.get("tiny").copied(),
+            Some(WindowState {
+                width: 240,
+                height: 180,
+                maximized: false,
+            })
+        );
+
+        // Extreme main window sizes clamp to valid bounds on load.
+        fs::write(
+            directory.path().join("profile.json"),
+            r#"{"preferences":{"window":{"width":100,"height":9999,"maximized":false}}}"#,
+        )?;
+        let clamped = store.profile()?;
+        assert_eq!(
+            clamped.preferences.window,
+            WindowState {
+                width: WindowState::MIN_WIDTH,
+                height: WindowState::MAX_HEIGHT,
+                maximized: false,
+            }
+        );
         Ok(())
     }
 }

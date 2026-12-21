@@ -21,6 +21,7 @@ pub(super) struct Budget {
     measured: [u64; 2],
     pub voice: [u64; 2],
     last_voice: [u64; 2],
+    active_until: Instant,
     voice_rate: [u64; 2],
     samples: HashMap<u64, Sample>,
     last: Instant,
@@ -32,9 +33,9 @@ pub(super) struct Budget {
     pub reason: String,
     revision: Option<u64>,
 }
-fn limits(p: &Policy, other: u32) -> [u32; 2] {
+fn limits(p: &Policy, other: u32, protect: bool) -> [u32; 2] {
     let available = (p.uplink_kbps * (100 - p.reserve_percent) / 100).saturating_sub(other);
-    if !p.protect_voice {
+    if !protect {
         [p.in_kbps, p.out_kbps]
     } else if available < 64 {
         [0, 0]
@@ -64,6 +65,7 @@ impl Budget {
             measured: [0; 2],
             voice: [0; 2],
             last_voice: [0; 2],
+            active_until: Instant::now(),
             voice_rate: [0; 2],
             samples: HashMap::new(),
             last: Instant::now(),
@@ -107,7 +109,18 @@ impl Budget {
             ..Default::default()
         }
     }
-    pub fn sample(&mut self, view: &View, v: &Vault, p: &Policy) -> bool {
+    pub fn voice_active(&self) -> bool {
+        Instant::now() < self.active_until
+    }
+    pub fn voice_blocked(&self) -> bool {
+        self.voice_active() && (self.rates.contains(&0) || self.congested)
+    }
+    pub fn sample(&mut self, view: &View, v: &Vault, p: &Policy, quic_files: bool) -> bool {
+        // Sampling runs on the file scheduler, independently of UI events.
+        if self.voice != self.last_voice {
+            self.active_until = Instant::now() + Duration::from_secs(1);
+        }
+        let protect = p.protect_voice || (quic_files && self.voice_active());
         let changed = self.revision != Some(p.revision);
         self.revision = Some(p.revision);
         if self.last.elapsed() >= Duration::from_secs(1) {
@@ -153,10 +166,7 @@ impl Budget {
             self.other = if severe {
                 u32::MAX
             } else {
-                (((udp[1] as f64 / elapsed) as u64)
-                    .saturating_sub(self.measured[1])
-                    .max(self.voice_rate[1])
-                    / 125)
+                (((udp[1] as f64 / elapsed) as u64).max(self.voice_rate[1]) / 125)
                     .min(u64::from(u32::MAX)) as u32
             };
             self.congested = degraded;
@@ -171,14 +181,18 @@ impl Budget {
                 self.day = now() / 86400;
             }
         }
-        let mut rates = limits(p, self.other);
+        // The call's QUIC statistics no longer include any file payload.
+        let mut rates = limits(p, self.other, protect);
+        if quic_files && self.voice_active() {
+            // Leave headroom immediately, before the next one-second RTT sample.
+            let cap = (p.uplink_kbps / 5).max(1);
+            rates = rates.map(|n| n.min(cap));
+        }
         let mut reason = "";
         if rates[1] == 0 {
             self.blocked = Some(Instant::now());
             reason = "语音保护暂停，网络稳定后恢复";
-        } else if p.protect_voice
-            && let Some(since) = self.blocked
-        {
+        } else if protect && let Some(since) = self.blocked {
             let seconds = since.elapsed().as_secs();
             if seconds < u64::from(p.recovery_secs) {
                 reason = "语音保护等待网络稳定";
@@ -189,7 +203,7 @@ impl Budget {
                 self.blocked = None;
             }
         }
-        if p.protect_voice && self.congested && reason.is_empty() {
+        if protect && self.congested && reason.is_empty() {
             rates = rates.map(|n| (n / 2).max(1));
         }
         if p.paused {
@@ -290,8 +304,41 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn quic_files_yield_even_if_optional_voice_protection_is_off() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::Store::open(&dir.path().join("community.sqlite3"), 7)?;
+        let (v, mut p) = Vault::open(dir.path(), 7)?;
+        p.protect_voice = false;
+        p.uplink_kbps = 3000;
+        p.in_kbps = 3000;
+        p.out_kbps = 3000;
+        let mut b = Budget::new(&v)?;
+        let view = View::default();
+        b.sample(&view, &v, &p, true);
+        assert_eq!(b.rates, [3000; 2]);
+        b.voice = [100, 200];
+        b.sample(&view, &v, &p, true);
+        assert_eq!(b.rates, [600; 2]);
+        b.congested = true;
+        b.sample(&view, &v, &p, true);
+        assert_eq!(b.rates, [300; 2]);
+        assert!(b.voice_blocked());
+        b.other = 2350;
+        b.sample(&view, &v, &p, true);
+        assert_eq!(b.rates, [0; 2]);
+        b.other = 0;
+        b.congested = false;
+        b.sample(&view, &v, &p, true);
+        assert_eq!(b.rates, [0; 2]);
+        assert!(b.voice_blocked());
+        Ok(())
+    }
+
+    #[test]
     fn voice_has_priority() {
         let p = Policy::default();
+        assert_eq!(limits(&p, 3472, false), [512, 256]);
+        let limits = |p: &Policy, other| limits(p, other, true);
         assert_eq!(limits(&p, 0), [512, 256]);
         assert_eq!(limits(&p, 2300), [100, 100]);
         assert_eq!(limits(&p, 2337), [0, 0]);

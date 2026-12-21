@@ -40,10 +40,11 @@ impl std::fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {}
 
 pub struct Peer {
+    pub server_build: ServerBuild,
     pub connection: quinn::Connection,
     pub send_stream: quinn::SendStream,
     pub recv_stream: quinn::RecvStream,
-    pub(crate) endpoint: quinn::Endpoint,
+    _endpoint: quinn::Endpoint,
 }
 
 impl Drop for Peer {
@@ -91,7 +92,7 @@ impl Peer {
             let (mut send_stream, mut recv_stream) = timed(connection.open_bi())
                 .await
                 .map_err(|e| classify(&connection, e))?;
-            let snapshot = timed(authenticate(
+            let (server_build, snapshot) = timed(authenticate(
                 &connection,
                 &mut send_stream,
                 &mut recv_stream,
@@ -104,10 +105,11 @@ impl Peer {
             .map_err(|e| classify(&connection, e))?;
             return Ok((
                 Self {
+                    server_build,
                     connection,
                     send_stream,
                     recv_stream,
-                    endpoint,
+                    _endpoint: endpoint,
                 },
                 snapshot,
             ));
@@ -159,6 +161,19 @@ pub fn normalize_address(input: &str) -> Result<String> {
     Ok(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
+#[test]
+fn omitted_ports_use_the_default_without_overwriting_explicit_ports() -> Result<()> {
+    assert_eq!(normalize_address("Voice.example")?, "voice.example:32579");
+    assert_eq!(normalize_address("127.0.0.1")?, "127.0.0.1:32579");
+    assert_eq!(normalize_address("::1")?, "[::1]:32579");
+    assert_eq!(normalize_address("[::1]:49000")?, "[::1]:49000");
+    assert_eq!(
+        normalize_address("voice.example:49000")?,
+        "voice.example:49000"
+    );
+    Ok(())
+}
+
 async fn dial(
     remote: SocketAddr,
     pin: Option<&str>,
@@ -196,6 +211,9 @@ async fn dial(
 }
 
 pub(crate) fn classify(connection: &quinn::Connection, error: anyhow::Error) -> ConnectError {
+    if let Some(ConnectError::Rejected(reason)) = error.downcast_ref::<ConnectError>() {
+        return ConnectError::Rejected(reason.clone());
+    }
     match connection.close_reason() {
         Some(quinn::ConnectionError::ApplicationClosed(close))
             if close.error_code == 3u8.into() =>
@@ -223,21 +241,24 @@ async fn authenticate(
     name: &str,
     password: Option<&str>,
     initial_channel: Option<ChannelId>,
-) -> Result<Snapshot> {
+) -> Result<(ServerBuild, Snapshot)> {
     send(
         out,
         &ClientFrame::Hello {
             version: VERSION,
+            app_version: APP_VERSION.into(),
             member_tools: true,
             activity: true,
             tools: true,
             files: true,
+            channel_media: true,
         },
     )
     .await?;
-    let ServerFrame::Challenge { nonce } = receive(input).await? else {
+    let ServerFrame::Challenge { nonce, server } = receive(input).await? else {
         anyhow::bail!("服务器未发送身份挑战")
     };
+    let server = require_matching_server(server)?;
     let signature = identity.sign(&auth_payload(connection, &nonce)?);
     send(
         out,
@@ -253,7 +274,42 @@ async fn authenticate(
     let ServerFrame::Snapshot { state } = receive(input).await? else {
         anyhow::bail!("服务器未返回频道状态")
     };
-    Ok(state)
+    Ok((server, state))
+}
+
+fn require_matching_server(server: Option<ServerBuild>) -> Result<ServerBuild> {
+    match server {
+        Some(info) if info.matches_client(VERSION, APP_VERSION) => Ok(info),
+        _ => Err(ConnectError::Rejected(format!(
+            "服务端版本不匹配或缺少版本信息，请联系服主。当前客户端 {APP_VERSION}（协议 v{VERSION}）"
+        )).into()),
+    }
+}
+
+#[test]
+fn challenge_requires_a_matching_build_before_authentication() {
+    let expected = ServerBuild::local();
+    assert_eq!(
+        require_matching_server(Some(expected.clone())).unwrap(),
+        expected
+    );
+    for build in [
+        None,
+        Some(ServerBuild {
+            protocol: VERSION - 1,
+            ..expected.clone()
+        }),
+        Some(ServerBuild {
+            release: format!("{APP_VERSION}-test"),
+            ..expected
+        }),
+    ] {
+        let err = require_matching_server(build).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ConnectError>(),
+            Some(ConnectError::Rejected(_))
+        ));
+    }
 }
 
 #[derive(Debug)]
@@ -312,6 +368,24 @@ pub(crate) fn client_config(
     observed: Arc<Mutex<Option<String>>>,
     alpn: &[u8],
 ) -> std::result::Result<quinn::ClientConfig, ConnectError> {
+    let crypto = tls_config(pin, observed, alpn)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
+            .map_err(|e| ConnectError::Network(format!("无法初始化 QUIC：{e}")))?,
+    ));
+    config.transport_config(Arc::new(if alpn == ALPN {
+        transport()
+    } else {
+        files::file_transport()
+    }));
+    Ok(config)
+}
+
+pub(crate) fn tls_config(
+    pin: Option<&str>,
+    observed: Arc<Mutex<Option<String>>>,
+    alpn: &[u8],
+) -> std::result::Result<rustls::ClientConfig, ConnectError> {
     let config_error = |error| ConnectError::Network(format!("无法初始化 QUIC：{error}"));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned {
@@ -326,10 +400,5 @@ pub(crate) fn client_config(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     crypto.alpn_protocols = vec![alpn.to_vec()];
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-            .map_err(|e| config_error(e.to_string()))?,
-    ));
-    config.transport_config(Arc::new(transport()));
-    Ok(config)
+    Ok(crypto)
 }

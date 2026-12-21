@@ -1,11 +1,47 @@
 //! File negotiation uses the authenticated control stream. File bytes never use serde.
+mod r2;
 use crate::{ChannelId, MemberId, Role};
 use anyhow::{Context, Result, ensure};
+pub use r2::*;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 use uuid::Uuid;
 
 pub const MIB: u64 = 1024 * 1024;
+/// File sockets and payload workers never run on the desktop voice executor.
+/// A single process-wide worker also bounds concurrency on small hosts.
+pub fn file_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("pigeon-file-io")
+                .enable_all()
+                .build()
+        });
+    RUNTIME
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("文件工作线程启动失败：{e}"))
+}
+
+pub const FILE_WINDOW: u32 = 64 * 1024;
+pub const FILE_ALPN: &[u8] = b"pigeonchat/files-tcp/1";
+pub const FILE_QUIC: &[u8] = b"pigeonchat/file-quic/1";
+
+/// File fallback always dials a new connection. It must never open a stream
+/// on the voice connection or enqueue a datagram on the voice endpoint.
+pub fn file_transport() -> quinn::TransportConfig {
+    let mut transport = crate::transport();
+    transport
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0)
+        .stream_receive_window(FILE_WINDOW.into())
+        .receive_window(FILE_WINDOW.into())
+        .send_window(u64::from(FILE_WINDOW));
+    transport
+}
+
+pub const FILE_EXPORTER: &[u8] = b"EXPORTER-PigeonChat-File-v1";
 pub const CHUNK: usize = 32 * 1024;
 pub const PAGE: usize = 20;
 
@@ -31,6 +67,73 @@ pub struct Deny {
     pub rights: Vec<Right>,
 }
 
+/// An opt-in channel policy, independent of one-to-one routes and their limits.
+/// None preserves the behavior of existing v2 servers and configurations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelMedia {
+    pub images: bool,
+    pub videos: bool,
+    pub files: bool,
+    pub image_mib: u32,
+    pub video_mib: u32,
+    pub file_mib: u32,
+}
+impl Default for ChannelMedia {
+    fn default() -> Self {
+        Self {
+            images: false,
+            videos: false,
+            files: false,
+            image_mib: 8,
+            video_mib: 32,
+            file_mib: 64,
+        }
+    }
+}
+impl ChannelMedia {
+    pub fn any(self) -> bool {
+        self.images || self.videos || self.files
+    }
+    pub fn classify(self, name: &str, size: u64) -> Result<Media> {
+        let kind = media(name);
+        match kind {
+            Media::Image => {
+                ensure!(self.images, "服务器不允许发送图片");
+                if size <= mib(self.image_mib) {
+                    return Ok(kind);
+                }
+                ensure!(
+                    self.files,
+                    "图片超过上限 {} MiB，通用文件未开启",
+                    self.image_mib
+                );
+            }
+            Media::Video => {
+                ensure!(self.videos, "服务器不允许发送视频");
+                if size <= mib(self.video_mib) {
+                    return Ok(kind);
+                }
+                ensure!(
+                    self.files,
+                    "视频超过上限 {} MiB，通用文件未开启",
+                    self.video_mib
+                );
+            }
+            Media::Audio | Media::File => ensure!(self.files, "服务器不允许发送此类文件"),
+        }
+        ensure!(
+            size <= mib(self.file_mib),
+            "通用文件超过上限 {} MiB",
+            self.file_mib
+        );
+        Ok(if kind == Media::Audio {
+            kind
+        } else {
+            Media::File
+        })
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -42,6 +145,8 @@ pub struct Policy {
     pub store: bool,
     pub downloads: bool,
     pub channel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_media: Option<ChannelMedia>,
     pub private: bool,
     pub offline: bool,
     pub previews: bool,
@@ -101,6 +206,7 @@ impl Default for Policy {
             store: false,
             downloads: false,
             channel: true,
+            channel_media: None,
             private: true,
             offline: false,
             previews: false,
@@ -156,6 +262,15 @@ pub fn mib(n: u32) -> u64 {
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
+        if let Some(r) = self.channel_media {
+            ensure!(
+                [r.image_mib, r.video_mib]
+                    .iter()
+                    .all(|n| (1..=256).contains(n))
+                    && (1..=4096).contains(&r.file_mib),
+                "频道图片和视频限制须为 1–256 MiB，通用文件为 1–4096 MiB"
+            );
+        }
         for n in [
             self.uplink_kbps,
             self.out_kbps,
@@ -246,6 +361,30 @@ impl Policy {
                     && d.rights.contains(&right)
             })
     }
+    pub fn channel_rules(&self, channel: bool) -> Option<ChannelMedia> {
+        self.channel_media.filter(|_| channel)
+    }
+    pub fn classify(&self, name: &str, size: u64, channel: bool) -> Result<Media> {
+        if let Some(rules) = self.channel_rules(channel) {
+            return rules.classify(name, size);
+        }
+        self.check_type(name, size)?;
+        Ok(media(name))
+    }
+    pub fn can_download(&self, offer: &Offer) -> bool {
+        self.downloads
+            || self
+                .channel_rules(offer.target.room().is_some())
+                .is_some_and(ChannelMedia::any)
+    }
+    pub fn previews_for(&self, offer: &Offer) -> bool {
+        let channel = offer.target.room().is_some();
+        self.enabled
+            && (self.previews || self.channel_rules(channel).is_some())
+            && self
+                .classify(&offer.name, offer.size, channel)
+                .is_ok_and(|k| k != Media::File)
+    }
     pub fn check_type(&self, name: &str, size: u64) -> Result<()> {
         match media(name) {
             Media::Image => {
@@ -264,25 +403,42 @@ impl Policy {
                     self.video_mib
                 );
             }
-            Media::File => ensure!(self.documents, "服务器不允许发送此类文件"),
+            Media::File | Media::Audio => ensure!(self.documents, "服务器不允许发送此类文件"),
         }
         Ok(())
+    }
+    pub fn valid_caption(&self, caption: &str, channel: bool) -> bool {
+        let multiline = self.channel_rules(channel).is_some();
+        caption.chars().count() <= 400
+            && caption.split('\n').count() <= 10
+            && !caption
+                .chars()
+                .any(|c| c.is_control() && !(multiline && c == '\n'))
     }
     pub fn check(&self, meta: &Offer) -> Result<()> {
         ensure!(self.enabled, "服主未开启文件传输");
         ensure!(
             safe_name(&meta.name)
                 && valid_digest(&meta.sha256)
-                && meta.caption.chars().count() <= 400
-                && !meta.caption.chars().any(char::is_control),
+                && self.valid_caption(&meta.caption, meta.target.room().is_some()),
             "文件名、摘要或说明无效"
         );
-        self.check_type(&meta.name, meta.size)?;
+        ensure!(
+            meta.width.is_none_or(|w| (1..=65535).contains(&w))
+                && meta.height.is_none_or(|h| (1..=65535).contains(&h))
+                && meta.width.is_some() == meta.height.is_some(),
+            "媒体尺寸无效"
+        );
         let channel = meta.target.room().is_some();
+        self.classify(&meta.name, meta.size, channel)?;
         ensure!(
             if channel { self.channel } else { self.private },
             "此会话已禁用附件"
         );
+        if self.channel_rules(channel).is_some() {
+            ensure!(meta.route == Route::Upload, "文字频道附件须使用服务器留存");
+            return Ok(());
+        }
         if meta.size > mib(self.small_mib) {
             ensure!(
                 self.large && !channel && meta.route != Route::Upload,
@@ -351,6 +507,10 @@ pub struct Offer {
     pub size: u64,
     pub sha256: String,
     pub caption: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Card {
@@ -368,12 +528,19 @@ pub struct Grant {
     pub route: Route,
     pub receiver: MemberId,
     pub peer: Option<SocketAddr>,
+    /// The server could not bind TCP. Do not contact another service on that port.
+    #[serde(default)]
+    pub quic_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<R2Url>,
     pub lease_secs: u32,
     pub kbps: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Activity {
     pub tasks: Vec<TaskInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<Box<R2Status>>,
     pub used: u64,
     pub reserved: u64,
     pub count: usize,
@@ -410,6 +577,7 @@ pub enum FileRequest {
         marker: Uuid,
     },
     Inspect,
+    R2(Box<R2Command>),
     Configure {
         policy: Box<Policy>,
         finish_existing: bool,
@@ -438,6 +606,8 @@ pub enum FileRequest {
     },
     Listening {
         ticket: Uuid,
+        port: u16,
+        fingerprint: String,
     },
     Report {
         ticket: Uuid,
@@ -468,6 +638,11 @@ pub enum FileEvent {
         more: bool,
         first: bool,
     },
+    /// Transient, scoped to currently reading clients. No URL or bytes.
+    Staging {
+        card: Card,
+        cancel: bool,
+    },
     Published(Card),
     Removed {
         id: Uuid,
@@ -478,8 +653,13 @@ pub enum FileEvent {
         id: Uuid,
     },
     Start(Grant),
+    DirectQuic {
+        ticket: Uuid,
+    },
     Ready {
         ticket: Uuid,
+        port: u16,
+        fingerprint: String,
     },
     Lease {
         ticket: Uuid,
@@ -508,6 +688,7 @@ pub fn valid_digest(s: &str) -> bool {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
+    Audio,
     Image,
     Video,
     File,
@@ -525,6 +706,7 @@ pub fn media(name: &str) -> Media {
         Some(
             "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "wmv" | "mpeg" | "mpg" | "flv" | "ts",
         ) => Media::Video,
+        Some("mp3" | "wav" | "m4a" | "flac" | "aac" | "ogg" | "opus" | "wma") => Media::Audio,
         _ => Media::File,
     }
 }
@@ -624,7 +806,10 @@ pub fn matches_hash(hash: Hash, expected: &str) -> bool {
     hex::encode(hash.finish()) == expected
 }
 /// Hash a bounded prefix without buffering the file. The file cursor is left at the offset.
-pub async fn prefix(file: &mut tokio::fs::File, mut bytes: u64) -> Result<Hash> {
+pub async fn prefix(
+    file: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
+    mut bytes: u64,
+) -> Result<Hash> {
     use tokio::io::AsyncReadExt;
     let mut h = hasher();
     let mut buf = vec![0; CHUNK * 2];
@@ -638,13 +823,20 @@ pub async fn prefix(file: &mut tokio::fs::File, mut bytes: u64) -> Result<Hash> 
     }
     Ok(h)
 }
-pub async fn send_prefix(out: &mut quinn::SendStream, offset: u64, h: &Hash) -> Result<()> {
+pub async fn send_prefix(
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    offset: u64,
+    h: &Hash,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     out.write_u64(offset).await?;
     out.write_all(h.clone().finish().as_ref()).await?;
     Ok(())
 }
-pub async fn read_prefix(input: &mut quinn::RecvStream, size: u64) -> Result<(u64, [u8; 32])> {
+pub async fn read_prefix(
+    input: &mut (impl tokio::io::AsyncRead + Unpin),
+    size: u64,
+) -> Result<(u64, [u8; 32])> {
     use tokio::io::AsyncReadExt;
     let offset = input.read_u64().await?;
     ensure!(offset <= size, "断点超过文件长度");
@@ -689,6 +881,8 @@ mod tests {
                     target: Target::Room(1),
                     route: Route::Direct,
                     caption: String::new(),
+                    width: None,
+                    height: None,
                 };
                 assert_eq!(p.check(&f).is_ok(), size <= mib(small));
                 f.route = Route::Upload;
@@ -717,4 +911,34 @@ mod tests {
             assert!(!safe_name(s));
         }
     }
+}
+
+#[test]
+fn media_fallback_obeys_size_and_disabled_types() {
+    let mut rules = ChannelMedia {
+        images: true,
+        videos: true,
+        image_mib: 1,
+        video_mib: 2,
+        file_mib: 3,
+        ..Default::default()
+    };
+    assert_eq!(rules.classify("X.PNG", MIB).unwrap(), Media::Image);
+    assert!(rules.classify("X.PNG", MIB + 1).is_err());
+    rules.files = true;
+    assert_eq!(rules.classify("X.PNG", MIB + 1).unwrap(), Media::File);
+    assert_eq!(rules.classify("X.mp4", 2 * MIB + 1).unwrap(), Media::File);
+    assert_eq!(rules.classify("X.wav", MIB).unwrap(), Media::Audio);
+    assert!(rules.classify("X.mp4", 3 * MIB + 1).is_err());
+    rules.images = false;
+    assert!(rules.classify("X.PNG", 2 * MIB).is_err());
+    rules.video_mib = 257;
+    assert!(
+        Policy {
+            channel_media: Some(rules),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
 }

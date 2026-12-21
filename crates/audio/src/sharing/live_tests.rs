@@ -103,6 +103,7 @@ fn process_loopback() -> Result<()> {
         input_gain: 0,
         output_volume: 0,
         activation_db: -42,
+        receive_agc: true,
         application_volume: 100,
         processing: Default::default(),
     };

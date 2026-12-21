@@ -1,14 +1,114 @@
 use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub mod files;
 
-pub const VERSION: u16 = 2;
+#[cfg(windows)]
+pub fn dpapi(bytes: &[u8], encrypt: bool, label: &str) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // DPAPI reads the input slice and allocates the returned blob with LocalAlloc.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Windows 无法处理当前账户的{label}"));
+        }
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(result)
+    }
+}
+
+pub const VERSION: u16 = 3;
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Both programs must belong to the exact same release, including prerelease identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerBuild {
+    pub protocol: u16,
+    pub release: String,
+    pub target: ServerTarget,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerTarget {
+    WindowsX64,
+    LinuxX64,
+    #[serde(other)]
+    Other,
+}
+
+impl ServerTarget {
+    pub fn local() -> Self {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => Self::WindowsX64,
+            ("linux", "x86_64") if cfg!(target_env = "gnu") => Self::LinuxX64,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn asset(self) -> Option<&'static str> {
+        match self {
+            Self::WindowsX64 => Some("pigeon-server-windows-x64.exe"),
+            Self::LinuxX64 => Some("pigeon-server-linux-x64"),
+            Self::Other => None,
+        }
+    }
+}
+
+impl ServerBuild {
+    pub fn local() -> Self {
+        Self {
+            protocol: VERSION,
+            release: APP_VERSION.into(),
+            target: ServerTarget::local(),
+        }
+    }
+
+    pub fn matches_client(&self, protocol: u16, release: &str) -> bool {
+        self.protocol == protocol && self.release == release
+    }
+}
 pub const ALPN: &[u8] = b"pigeonchat/1";
-pub const DEFAULT_PORT: u16 = 49000;
+pub const DEFAULT_PORT: u16 = 32579;
 pub const DEFAULT_TEXT: ChannelId = 1;
 pub const DEFAULT_VOICE: ChannelId = 2;
 pub const MAX_TEXT: usize = 2000;
@@ -32,6 +132,8 @@ pub const WHISPER_BIT: u64 = 1 << 63;
 pub const MAX_ANNOUNCEMENT: usize = 512;
 pub const RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 960;
+pub const DEFAULT_VOICE_KBPS: u16 = 28;
+pub const VOICE_KBPS: &[u16] = &[8, 12, 16, 20, 24, 28, 32, 40, 48, 64, 96, 128];
 pub const AUTH_CONTEXT: &[u8] = b"PigeonChat v1 identity proof";
 
 pub type ChannelId = i64;
@@ -147,6 +249,9 @@ pub struct Channel {
     pub category: bool,
     #[serde(default)]
     pub text_only: bool,
+    /// Opus VBR target for one sender. Absent on legacy snapshots and non-voice rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_kbps: Option<u16>,
     #[serde(skip)]
     pub position: i64,
 }
@@ -226,9 +331,21 @@ pub struct Snapshot {
     pub files: Option<Vec<MemberId>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineMember {
+    pub id: MemberId,
+    pub name: String,
+}
+
 /// Session-specific additions. Only visible rooms and voice IDs may be included.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommunityTools {
+    #[serde(default)]
+    pub sync_history: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<OfflineMember>,
+    #[serde(default)]
+    pub channel_media: bool,
     #[serde(default)]
     pub mail_days: u16,
     pub locked: Vec<ChannelId>,
@@ -245,6 +362,20 @@ pub struct WhisperTargets {
     pub commanders: bool,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReply {
+    pub id: i64,
+    pub sender: MemberId,
+    pub name: String,
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recalled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: i64,
@@ -254,6 +385,21 @@ pub struct Message {
     pub name: String,
     pub text: String,
     pub sent_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recalled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recalled_by_admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<MessageReply>,
+}
+
+impl Message {
+    /// Includes the content and client UUID so restoring an older server backup
+    /// cannot silently reuse a different post with the same numeric row ID.
+    pub fn cache_tag(&self) -> String {
+        let payload = serde_json::to_vec(self).expect("serializable message");
+        hex::encode(ring::digest::digest(&ring::digest::SHA256, &payload))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,13 +436,18 @@ pub enum ClientFrame {
     Hello {
         version: u16,
         #[serde(default)]
+        app_version: String,
+        #[serde(default)]
         member_tools: bool,
         #[serde(default)]
         activity: bool,
         #[serde(default)]
         tools: bool,
-        #[serde(default)]
+        // A distinct wire capability keeps legacy QUIC-file peers in chat-only mode.
+        #[serde(default, rename = "isolated_files")]
         files: bool,
+        #[serde(default)]
+        channel_media: bool,
     },
     Authenticate {
         public_key: Vec<u8>,
@@ -353,6 +504,11 @@ pub enum Command {
     SetWhisperTargets {
         targets: WhisperTargets,
     },
+    SyncHistory {
+        channel: ChannelId,
+        before: Option<i64>,
+        known: Vec<String>,
+    },
     History {
         channel: ChannelId,
         before: Option<i64>,
@@ -360,6 +516,12 @@ pub enum Command {
     Say {
         channel: ChannelId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<i64>,
+    },
+    RecallMessage {
+        channel: ChannelId,
+        message_id: i64,
     },
     Whisper {
         member: MemberId,
@@ -428,6 +590,9 @@ pub enum Command {
         category: Option<bool>,
         #[serde(default)]
         text_only: Option<bool>,
+        /// Omission keeps an existing room's setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_kbps: Option<u16>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -510,6 +675,8 @@ pub enum ServerFrame {
     },
     Challenge {
         nonce: Vec<u8>,
+        #[serde(default)]
+        server: Option<ServerBuild>,
     },
     Snapshot {
         state: Snapshot,
@@ -517,6 +684,14 @@ pub enum ServerFrame {
     Result {
         id: Uuid,
         error: Option<String>,
+    },
+    HistoryDelta {
+        request: Uuid,
+        channel: ChannelId,
+        before: Option<i64>,
+        reused: Vec<i64>,
+        messages: Vec<Message>,
+        more: bool,
     },
     History {
         channel: ChannelId,
@@ -526,6 +701,11 @@ pub enum ServerFrame {
     },
     Message {
         message: Message,
+    },
+    MessageRecalled {
+        channel: ChannelId,
+        message_id: i64,
+        by_admin: bool,
     },
     SearchResults {
         channel: ChannelId,
@@ -581,11 +761,18 @@ pub fn transport() -> quinn::TransportConfig {
     config
 }
 
+/// Serialize once so large responses can be paced without changing the wire format.
+pub fn encode_control<T: Serialize>(frame: &T) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; 4];
+    serde_json::to_writer(&mut bytes, frame)?;
+    let size = bytes.len() - 4;
+    ensure!(size <= MAX_CONTROL, "Control message too large");
+    bytes[..4].copy_from_slice(&(size as u32).to_be_bytes());
+    Ok(bytes)
+}
+
 pub async fn send<T: Serialize>(stream: &mut quinn::SendStream, frame: &T) -> Result<()> {
-    let payload = serde_json::to_vec(frame)?;
-    ensure!(payload.len() <= MAX_CONTROL, "Control message too large");
-    stream.write_u32(payload.len() as u32).await?;
-    stream.write_all(&payload).await?;
+    stream.write_all(&encode_control(frame)?).await?;
     Ok(())
 }
 

@@ -9,6 +9,221 @@ use std::{
 };
 use tokio::net::UdpSocket;
 
+// Model a firewall which permits UDP only. Track source ports to prove that
+// each file gets a different QUIC connection from the ongoing voice call.
+async fn udp_only(
+    server: SocketAddr,
+    ports: Arc<AtomicU64>,
+    bytes: Arc<[AtomicU64; 4]>,
+) -> Result<String> {
+    let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = proxy.local_addr()?.to_string();
+    let egress = Arc::new(Mutex::new(Instant::now()));
+    tokio::spawn(async move {
+        let mut routes = std::collections::HashMap::new();
+        let mut data = [0; 65535];
+        while let Ok((n, from)) = proxy.recv_from(&mut data).await {
+            if let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(from) {
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                socket.connect(server).await.unwrap();
+                let idx = ports.fetch_add(1, Ordering::Relaxed) as usize;
+                entry.insert((socket.clone(), idx));
+                let bytes = bytes.clone();
+                let egress = egress.clone();
+                let proxy = proxy.clone();
+                tokio::spawn(async move {
+                    let mut data = [0; 65535];
+                    while let Ok(n) = socket.recv(&mut data).await {
+                        bytes[idx].fetch_add(n as u64, Ordering::Relaxed);
+                        // Serialize all four paths through the same 3 Mbps link.
+                        let at = {
+                            let mut next = egress.lock().unwrap();
+                            *next = Instant::now().max(*next)
+                                + Duration::from_secs_f64((n + 28) as f64 / 375000.);
+                            *next
+                        };
+                        tokio::time::sleep_until(at.into()).await;
+                        let _ = proxy.send_to(&data[..n], from).await;
+                    }
+                });
+            }
+            let (socket, idx) = &routes[&from];
+            bytes[*idx].fetch_add(n as u64, Ordering::Relaxed);
+            let _ = socket.send(&data[..n]).await;
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn occupied_tcp_port_keeps_voice_and_file_service_available() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let occupied = loop {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        if UdpSocket::bind(tcp.local_addr()?).await.is_ok() {
+            break tcp;
+        }
+    };
+    let (s, server) = start(
+        &dir.path().join("server"),
+        &occupied.local_addr()?.to_string(),
+    )
+    .await?;
+    assert!(!s.file_tcp_enabled());
+    let (mut a, mut b) = pair(&s, &Identity::generate()?, &Identity::generate()?).await?;
+    a.cmd(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    let mut p = Policy {
+        enabled: true,
+        documents: true,
+        store: true,
+        downloads: true,
+        ..Default::default()
+    };
+    a.policy(&mut p).await?;
+    let source = dir.path().join("store.bin");
+    let data = vec![0x42; CHUNK + 1];
+    std::fs::write(&source, &data)?;
+    let f = describe(&source, Target::Room(3), Route::Upload, "".into()).await?;
+    let r = a.control.publish(f.clone(), source)?;
+    a.result(r).await?;
+    a.finish(f.id).await?;
+    let target = dir.path().join("download.bin");
+    let card = b.card(f.id).await?;
+    let r = b.control.receive(&card, target.clone())?;
+    b.result(r).await?;
+    b.finish(f.id).await?;
+    assert_eq!(std::fs::read(target)?, data);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), occupied.accept())
+            .await
+            .is_err()
+    );
+    s.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_only_relay_keeps_voice_on_independent_connections() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (s, server) = start(&dir.path().join("server"), "127.0.0.1:0").await?;
+    let ports = Arc::new(AtomicU64::new(0));
+    let bytes: Arc<[AtomicU64; 4]> = Default::default();
+    let address = udp_only(s.local_addr()?, ports.clone(), bytes.clone()).await?;
+    let mut a = Client::connect(&address, &s.fingerprint, &Identity::generate()?).await?;
+    let mut b = Client::connect(&address, &s.fingerprint, &Identity::generate()?).await?;
+    a.cmd(Command::ClaimOwner {
+        token: s.owner_token.clone().unwrap(),
+    })
+    .await?;
+    for c in [&mut a, &mut b] {
+        c.cmd(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    }
+    let mut policy = Policy {
+        enabled: true,
+        relay: true,
+        documents: true,
+        ..Default::default()
+    };
+    a.policy(&mut policy).await?;
+    assert_eq!(ports.load(Ordering::Relaxed), 2);
+    let source = dir.path().join("relay.bin");
+    let target = dir.path().join("received.bin");
+    let data = vec![0x54; 3 * CHUNK + 1];
+    std::fs::write(&source, &data)?;
+    let f = describe(&source, Target::User(b.id.clone()), Route::Relay, "".into()).await?;
+    let r = a.control.publish(f.clone(), source)?;
+    a.result(r).await?;
+    let c = b.card(f.id).await?;
+    let r = b.control.receive(&c, target.clone())?;
+    b.result(r).await?;
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while ports.load(Ordering::Relaxed) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(ports.load(Ordering::Relaxed), 4);
+    let mut a_rx = a.link.take_incoming_audio().unwrap();
+    let mut b_rx = b.link.take_incoming_audio().unwrap();
+    // Obtain their current epochs from an independent talker.
+    let (peer, state) = Peer::connect_with_session(
+        &s.local_addr()?.to_string(),
+        "voice",
+        &Identity::generate()?,
+        Some(&s.fingerprint),
+        None,
+        Some(DEFAULT_VOICE),
+    )
+    .await?;
+    peer.connection.send_datagram(
+        Voice {
+            epoch: state.epoch,
+            sequence: 0,
+            speaker: 0,
+            opus: vec![0; 70].into(),
+        }
+        .encode(),
+    )?;
+    let mut packet = tokio::time::timeout(Duration::from_secs(2), a_rx.recv())
+        .await?
+        .unwrap();
+    packet.speaker = 0;
+    let mut other = tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+        .await?
+        .unwrap();
+    other.speaker = 0;
+    let mut sent = Vec::new();
+    let mut received = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    // Both clients talk continuously, independently of delivery time.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while received.len() < 200 {
+            tokio::select! {
+                _ = tick.tick(), if sent.len() < 100 => {
+                    sent.push(Instant::now());
+                    packet.sequence = sent.len() as u32;
+                    other.sequence = packet.sequence;
+                    a.link.outgoing_audio.send(packet.clone()).await?;
+                    b.link.outgoing_audio.send(other.clone()).await?;
+                }
+                Some(v) = a_rx.recv() => received.push((0, v.sequence, Instant::now())),
+                Some(v) = b_rx.recv() => received.push((1, v.sequence, Instant::now())),
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let mut seen = std::collections::HashSet::new();
+    let mut latencies = Vec::new();
+    for (id, seq, at) in received {
+        assert!(seen.insert((id, seq)));
+        latencies.push(at.duration_since(sent[seq as usize - 1]));
+    }
+    latencies.sort_unstable();
+    eprintln!(
+        "3 Mbps, 200/200 voice packets, p50 {:?}, p95 {:?}, max {:?}",
+        latencies[99], latencies[189], latencies[199]
+    );
+    b.finish(f.id).await?;
+    assert_eq!(std::fs::read(target)?, data);
+    assert!(a.inspect().await?.day_out >= data.len() as u64);
+    assert_eq!(ports.load(Ordering::Relaxed), 4);
+    let totals = bytes.each_ref().map(|n| n.load(Ordering::Relaxed));
+    eprintln!("UDP payload bytes [voice A, voice B, file 1, file 2] = {totals:?}");
+    assert!(totals[..2].iter().all(|&n| n < data.len() as u64));
+    assert!(totals[2..].iter().all(|&n| n >= data.len() as u64));
+    s.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Line {
     next: Arc<Mutex<Instant>>,
@@ -16,6 +231,8 @@ struct Line {
     rx: Arc<AtomicU64>,
     tx: Arc<AtomicU64>,
     lost: Arc<AtomicU64>,
+    tcp_in: Arc<AtomicU64>,
+    tcp_out: Arc<AtomicU64>,
 }
 impl Line {
     fn new(weak: bool) -> Self {
@@ -25,11 +242,70 @@ impl Line {
             rx: Default::default(),
             tx: Default::default(),
             lost: Default::default(),
+            tcp_in: Default::default(),
+            tcp_out: Default::default(),
         }
     }
     async fn route(&self, server: SocketAddr) -> Result<String> {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        self.route_from(server, "127.0.0.1:0").await
+    }
+    async fn route_from(&self, server: SocketAddr, bind: &str) -> Result<String> {
+        // OS-selected UDP ports may be reserved by TCP on Windows.
+        let mut retries = 0;
+        let (listener, socket) = loop {
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            match UdpSocket::bind(listener.local_addr()?).await {
+                Ok(socket) => break (listener, Arc::new(socket)),
+                Err(e)
+                    if retries < 12
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    retries += 1
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let address = socket.local_addr()?.to_string();
+        let tcp = self.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let tcp = tcp.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let origin = tokio::net::TcpStream::connect(server).await?;
+                    let (mut rx, mut tx) = client.into_split();
+                    let (mut input, mut out) = origin.into_split();
+                    let upload = async {
+                        let n = tokio::io::copy(&mut rx, &mut out).await?;
+                        tcp.tcp_in.fetch_add(n, Ordering::Relaxed);
+                        out.shutdown().await
+                    };
+                    let download = async {
+                        let mut buf = [0; 1400];
+                        loop {
+                            let n = input.read(&mut buf).await?;
+                            if n == 0 {
+                                return tx.shutdown().await;
+                            }
+                            let at = {
+                                let mut next = tcp.next.lock().unwrap();
+                                *next = Instant::now().max(*next)
+                                    + Duration::from_secs_f64((n + 40) as f64 / 375000.);
+                                *next
+                            };
+                            tokio::time::sleep_until(at.into()).await;
+                            tx.write_all(&buf[..n]).await?;
+                            tcp.tcp_out.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    };
+                    tokio::try_join!(upload, download)?;
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
         let line = self.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 65535];
@@ -48,7 +324,7 @@ impl Line {
                 let mut at = Instant::now();
                 if outbound {
                     let mut next = line.next.lock().unwrap();
-                    // One aggregate simulated 3 Mbps UDP/IP egress for every client.
+                    // One shared simulated 3 Mbps egress for all TCP and UDP clients.
                     if next.saturating_duration_since(at) > Duration::from_millis(120) {
                         line.lost.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -127,6 +403,8 @@ async fn weak_network() -> Result<()> {
     b.result(r).await?;
     b.finish(f.id).await?;
     assert_eq!(std::fs::read(dest)?, data);
+    assert!(line.tcp_in.load(Ordering::Relaxed) >= data.len() as u64);
+    assert!(line.tcp_out.load(Ordering::Relaxed) >= data.len() as u64);
     println!(
         "80ms +/-20ms model 3% loss, upload {uploaded:?} download {:?}, dropped {} UDP frames, wire payload {} / {}",
         start.elapsed() - uploaded,
@@ -144,6 +422,7 @@ async fn voices(
     size: usize,
     speakers: usize,
 ) -> Result<(usize, u64, u64, u64)> {
+    assert!(peers.iter().all(|(_, s)| s.room == Some(DEFAULT_VOICE)));
     let start = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     for seq in 0..130 {
@@ -174,6 +453,10 @@ async fn voices(
             count += 1;
         }
     }
+    assert!(
+        count > 0,
+        "no voice packets reached any instrumented listener"
+    );
     Ok((
         count,
         rtt / peers.len() as u64,
@@ -204,14 +487,24 @@ async fn shaped_matrix() -> Result<()> {
             &Identity::generate()?,
         )
         .await?;
+        a.cmd(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+        b.cmd(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
         let mut peers = vec![];
         for _ in 2..n {
             peers.push(
-                Peer::connect(
+                Peer::connect_with_session(
                     &line.route(s.local_addr()?).await?,
                     "test",
                     &Identity::generate()?,
                     Some(&s.fingerprint),
+                    None,
+                    Some(DEFAULT_VOICE),
                 )
                 .await?,
             );
@@ -307,24 +600,20 @@ async fn shaped_matrix() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "forces a direct timeout through endpoint-dependent UDP forwarding"]
+#[ignore = "simulates a direct TCP source IP differing from the authorized peer"]
 async fn blocked_direct() -> Result<()> {
     let line = Line::new(false);
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("server");
     let (s, task) = start(&root, "127.0.0.1:0").await?;
-    let mut a = Client::connect(
-        &line.route(s.local_addr()?).await?,
-        &s.fingerprint,
-        &Identity::generate()?,
-    )
-    .await?;
+    let mut a = Client::new(&s, &Identity::generate()?).await?;
     a.cmd(Command::ClaimOwner {
         token: s.owner_token.clone().unwrap(),
     })
     .await?;
+    // The peer is announced from .2 but opens the TCP connection from .1.
     let mut b = Client::connect(
-        &line.route(s.local_addr()?).await?,
+        &line.route_from(s.local_addr()?, "127.0.0.2:0").await?,
         &s.fingerprint,
         &Identity::generate()?,
     )
@@ -363,20 +652,42 @@ async fn direct_with_voice() -> Result<()> {
         let line = Line::new(false);
         let dir = tempfile::tempdir()?;
         let (s, task) = start(&dir.path().join("server"), "127.0.0.1:0").await?;
-        // Leave both endpoint mappings intact for the actual peer-to-peer path.
+        // The direct TCP transfer bypasses the server proxy.
         let (mut a, mut b) = pair(&s, &Identity::generate()?, &Identity::generate()?).await?;
+        a.cmd(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+        b.cmd(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
         let mut peers = vec![];
         for _ in 2..n {
             peers.push(
-                Peer::connect(
+                Peer::connect_with_session(
                     &line.route(s.local_addr()?).await?,
                     "listener",
                     &Identity::generate()?,
                     Some(&s.fingerprint),
+                    None,
+                    Some(DEFAULT_VOICE),
                 )
                 .await?,
             );
         }
+        // Measure the join burst separately. At 24 peers the initial
+        // snapshots alone can fill the proxy queue before any file is sent.
+        let before = line.lost.load(Ordering::Relaxed);
+        let cold = voices(&peers, 70, 2).await?;
+        let after_join = line.lost.load(Ordering::Relaxed);
+        let baseline = voices(&peers, 70, 2).await?;
+        let after_baseline = line.lost.load(Ordering::Relaxed);
+        println!(
+            "n={n} no file: after join {cold:?}, steady {baseline:?}, proxy drops {} / {}",
+            after_join - before,
+            after_baseline - after_join
+        );
         let mut p = Policy {
             enabled: true,
             documents: true,
@@ -409,8 +720,9 @@ async fn direct_with_voice() -> Result<()> {
         b.finish(f.id).await?;
         assert_eq!(std::fs::metadata(dst)?.len(), size);
         println!(
-            "n={n} direct {size} bytes in {:?}, voice (instrumented delivery, mean RTT ms, cumulative QUIC loss, window ms) {data:?}, control {delay:?}, server file bytes 0",
-            start.elapsed()
+            "n={n} direct {size} bytes in {:?}, voice (instrumented delivery, mean RTT ms, cumulative QUIC loss, window ms) {data:?}, control {delay:?}, server file bytes 0, proxy drops {}",
+            start.elapsed(),
+            line.lost.load(Ordering::Relaxed) - after_baseline
         );
         s.shutdown().await;
         task.abort();

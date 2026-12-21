@@ -1,0 +1,17 @@
+[package]
+name = "pigeon-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+hex.workspace = true
+pigeon-protocol.workspace = true
+pigeon-releases.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true

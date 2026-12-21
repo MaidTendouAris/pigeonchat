@@ -70,6 +70,28 @@ impl Client {
         }
         Ok(None)
     }
+    // Cancel only after data has actually crossed the file connection.
+    // Fixed sleeps could expire before the TLS handshake on a busy runner.
+    async fn wait_partial(&mut self, ticket: Uuid, size: u64) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(p) = self
+                    .progress
+                    .iter()
+                    .find(|p| p.ticket == ticket && p.bytes > 0)
+                {
+                    anyhow::ensure!(
+                        p.bytes < size,
+                        "transfer did not report an intermediate offset"
+                    );
+                    return Ok(());
+                }
+                self.read().await?;
+            }
+        })
+        .await
+        .context("waiting for resumable file progress")?
+    }
     async fn event(&mut self, test: impl Fn(&FileEvent) -> bool) -> Result<FileEvent> {
         tokio::time::timeout(
             Duration::from_secs(if std::env::var_os("PIGEON_LONG").is_some() {
@@ -186,6 +208,7 @@ async fn seed_text(a: &mut Client) -> Result<()> {
             description: None,
             category: None,
             text_only: Some(true),
+            voice_kbps: None,
         })
         .await?;
     }
@@ -288,6 +311,7 @@ async fn policy_direct_relay_and_disable() -> Result<()> {
     b.cmd(Command::Say {
         channel: DEFAULT_VOICE,
         text: "voice & chat still online".into(),
+        reply_to: None,
     })
     .await?;
     s.shutdown().await;
@@ -320,7 +344,7 @@ async fn retain_resume_restart_and_full_backup() -> Result<()> {
     let FileEvent::Start(g) = a.event(|e| matches!(e, FileEvent::Start(_))).await? else {
         unreachable!()
     };
-    tokio::time::sleep(Duration::from_millis(460)).await;
+    a.wait_partial(g.ticket, f.size).await?;
     a.cmd(FileRequest::Cancel { ticket: g.ticket }).await?;
     assert!(a.finish(f.id).await.is_err());
     assert_eq!(a.inspect().await?.reserved, data.len() as u64);
@@ -341,7 +365,7 @@ async fn retain_resume_restart_and_full_backup() -> Result<()> {
     let FileEvent::Start(g) = b.event(|e| matches!(e, FileEvent::Start(_))).await? else {
         unreachable!()
     };
-    tokio::time::sleep(Duration::from_millis(430)).await;
+    b.wait_partial(g.ticket, f.size).await?;
     b.cmd(FileRequest::Cancel { ticket: g.ticket }).await?;
     assert!(!dest.exists());
     drop(b);
@@ -349,6 +373,7 @@ async fn retain_resume_restart_and_full_backup() -> Result<()> {
         a.cmd(Command::Say {
             channel: 3,
             text: format!("later {i}"),
+            reply_to: None,
         })
         .await?;
         if i == 24 {
@@ -569,6 +594,7 @@ async fn isolated(long: bool) -> Result<()> {
                     | "tls.json"
                     | "server.json"
                     | "server.lock"
+                    | "update.lock"
             ));
             bytes += entry.metadata()?.len();
         }
@@ -846,6 +872,8 @@ async fn policy_live_pause_cancel_and_permissions() -> Result<()> {
 
 #[path = "files/network.rs"]
 mod network;
+#[path = "files/r2.rs"]
+mod r2;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn ipv6_direct_and_source_changes_never_publish_corrupt_data() -> Result<()> {
@@ -889,7 +917,7 @@ async fn ipv6_direct_and_source_changes_never_publish_corrupt_data() -> Result<(
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn legacy_hello_and_closed_streams_survive_enablement() -> Result<()> {
+async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
     use ring::signature::KeyPair;
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -913,16 +941,33 @@ async fn legacy_hello_and_closed_streams_survive_enablement() -> Result<()> {
     ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(conf)?,
     )));
+    for hello in [
+        serde_json::json!({"type":"hello","version":VERSION}),
+        serde_json::json!({"type":"hello","version":VERSION-1,"app_version":APP_VERSION}),
+        serde_json::json!({"type":"hello","version":VERSION,"app_version":"999.0.0"}),
+        serde_json::json!({"type":"hello","version":VERSION,"app_version":format!("{APP_VERSION}-rc.1")}),
+    ] {
+        let rejected = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
+        let (mut out, _input) = rejected.open_bi().await?;
+        send(&mut out, &hello).await?;
+        let reason = tokio::time::timeout(Duration::from_secs(3), rejected.closed()).await?;
+        let quinn::ConnectionError::ApplicationClosed(close) = reason else {
+            bail!("missing rejection")
+        };
+        assert_eq!(close.error_code, 3u8.into());
+        assert!(String::from_utf8_lossy(&close.reason).contains(APP_VERSION));
+    }
     let c = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
     let (mut out, mut input) = c.open_bi().await?;
     send(
         &mut out,
-        &serde_json::json!({"type":"hello","version":VERSION}),
+        &serde_json::json!({"type":"hello","version":VERSION,"app_version":APP_VERSION}),
     )
     .await?;
-    let ServerFrame::Challenge { nonce } = receive(&mut input).await? else {
+    let ServerFrame::Challenge { nonce, server } = receive(&mut input).await? else {
         bail!("challenge")
     };
+    assert_eq!(server, Some(ServerBuild::local()));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), c.open_bi())
             .await
@@ -964,6 +1009,7 @@ async fn legacy_hello_and_closed_streams_survive_enablement() -> Result<()> {
             command: Command::Say {
                 channel: DEFAULT_VOICE,
                 text: "legacy".into(),
+                reply_to: None,
             },
         },
     )
@@ -1055,6 +1101,7 @@ async fn storage_faults_are_isolated_and_missing_objects_marked() -> Result<()> 
     a.cmd(Command::Say {
         channel: 3,
         text: "still alive".into(),
+        reply_to: None,
     })
     .await?;
     let db = rusqlite::Connection::open(root.join("community.sqlite3"))?;
@@ -1494,5 +1541,81 @@ async fn media_gates_and_lazy_attachment_counts() -> Result<()> {
         .await?;
     s.shutdown().await;
     server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_channel_staging_is_scoped_then_downloadable_with_no_private_permissions()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (s, task) = start(dir.path(), "127.0.0.1:0").await?;
+    let (mut sender, mut reader) = pair(&s, &Identity::generate()?, &Identity::generate()?).await?;
+    let mut elsewhere = Client::new(&s, &Identity::generate()?).await?;
+    elsewhere.cmd(text(4)).await?;
+    let mut policy = Policy {
+        enabled: true,
+        private: false,
+        channel_media: Some(ChannelMedia {
+            images: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    sender.policy(&mut policy).await?;
+    let src = dir.path().join("photo.png");
+    std::fs::write(&src, vec![1_u8; 32768])?;
+    let f = describe(&src, Target::Room(3), Route::Upload, "caption".into()).await?;
+    let mut direct = f.clone();
+    direct.route = Route::Direct;
+    assert!(sender.cmd(FileRequest::Publish(direct)).await.is_err());
+    let req = sender.control.publish(f.clone(), src.clone())?;
+    sender.result(req).await?;
+    reader
+        .event(|e| matches!(e,FileEvent::Staging{card,cancel:false} if card.file==f))
+        .await?;
+    let card = reader.card(f.id).await?;
+    assert!(card.expires > 0);
+    let dest = dir.path().join("local.png");
+    let req = reader.control.receive(&card, dest.clone())?;
+    reader.result(req).await?;
+    reader.finish(f.id).await?;
+    assert_eq!(std::fs::read(&src)?, std::fs::read(dest)?);
+    let mut another = f.clone();
+    another.id = Uuid::new_v4();
+    another.name = "blocked.mp4".into();
+    assert!(
+        sender
+            .cmd(FileRequest::Publish(another.clone()))
+            .await
+            .is_err()
+    );
+    let src = dir.path().join("cancel.png");
+    std::fs::write(&src, vec![42; 1024 * 1024])?;
+    let another = describe(&src, Target::Room(3), Route::Upload, "cancel".into()).await?;
+    let req = sender.control.publish(another.clone(), src)?;
+    sender.result(req).await?;
+    reader
+        .event(|e| matches!(e,FileEvent::Staging{card,cancel:false} if card.file==another))
+        .await?;
+    let FileEvent::Queued { ticket, .. } = sender
+        .event(|e| matches!(e, FileEvent::Queued{id,..} if *id==another.id))
+        .await?
+    else {
+        unreachable!()
+    };
+    sender.cmd(FileRequest::Cancel { ticket }).await?;
+    reader
+        .event(|e| matches!(e,FileEvent::Staging{card,cancel:true} if card.file==another))
+        .await?;
+    assert!(sender.finish(another.id).await.is_err());
+    elsewhere.cmd(FileRequest::Inspect).await?;
+    assert!(
+        !elsewhere
+            .backlog
+            .iter()
+            .any(|e| matches!(e, FileEvent::Staging { .. } | FileEvent::Published(_)))
+    );
+    s.shutdown().await;
+    task.abort();
     Ok(())
 }

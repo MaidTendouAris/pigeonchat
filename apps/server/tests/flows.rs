@@ -12,6 +12,43 @@ async fn start(directory: &Path, bind: SocketAddr) -> Result<(Arc<Server>, JoinH
     Ok((server, tokio::spawn(async move { worker.serve().await })))
 }
 
+#[tokio::test]
+async fn maintenance_keeps_existing_sessions_then_blocks_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let bind = "127.0.0.1:0".parse()?;
+    let (server, worker) = start(root, bind).await?;
+    let address = server.local_addr()?.to_string();
+    let user = Client::open(
+        &address,
+        "first",
+        &Identity::generate()?,
+        &server.fingerprint,
+    )
+    .await?;
+    assert_eq!(user.peer.server_build, ServerBuild::local());
+    let marker = root.join("maintenance.request");
+    std::fs::write(&marker, [])?;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!worker.is_finished());
+    let next = Client::open(
+        &address,
+        "second",
+        &Identity::generate()?,
+        &server.fingerprint,
+    )
+    .await;
+    assert!(next.err().unwrap().to_string().contains("维护"));
+    user.peer.connection.close(0u8.into(), b"test disconnect");
+    tokio::time::timeout(Duration::from_secs(6), worker).await??;
+    server.shutdown().await;
+    drop(server);
+    assert!(Server::open(root, bind).is_err());
+    std::fs::remove_file(marker)?;
+    Server::open(root, bind)?.shutdown().await;
+    Ok(())
+}
+
 fn enable_chat() -> Command {
     Command::ConfigureChat {
         policy: ChatPolicy {
@@ -41,6 +78,7 @@ fn text_channel(name: &str, role: Role) -> Command {
         description: None,
         category: None,
         text_only: Some(true),
+        voice_kbps: None,
     }
 }
 fn open_text(channel: i64) -> Command {
@@ -231,6 +269,7 @@ async fn pins_membership_text_voice_moderation_and_restore() -> Result<()> {
         description: None,
         category: None,
         text_only: None,
+        voice_kbps: None,
         access: Access {
             view: Some(Role::Member),
             ..Default::default()
@@ -271,6 +310,7 @@ async fn pins_membership_text_voice_moderation_and_restore() -> Result<()> {
     let say = Command::Say {
         channel: room,
         text: "PigeonChat 联调消息".into(),
+        reply_to: None,
     };
     assert!(a.result(text_id, say.clone()).await?.is_none());
     assert!(a.result(text_id, say).await?.is_none());
@@ -554,6 +594,7 @@ async fn member_profiles_and_temporary_voice_permissions() -> Result<()> {
             description: None,
             category: None,
             text_only: None,
+            voice_kbps: None,
             access: Access {
                 speak: Some(Role::Member),
                 ..Default::default()
@@ -888,6 +929,7 @@ async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
             description: None,
             category: None,
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     owner.command(Command::Join { channel: 2 }).await?;
@@ -952,7 +994,114 @@ fn new_room(name: &str, lifetime: ChannelLifetime, parent: Option<ChannelId>) ->
         description: Some("第一行\n第二行".into()),
         category: None,
         text_only: None,
+        voice_kbps: None,
     }
+}
+
+#[tokio::test]
+async fn voice_bitrate_is_admin_controlled_live_and_persistent() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let address = server.local_addr()?.to_string();
+    let pin = &server.fingerprint;
+    let mut owner = Client::open(&address, "Owner", &Identity::generate()?, pin).await?;
+    let mut guest = Client::open(&address, "Guest", &Identity::generate()?, pin).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    guest
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    guest.update(|s| s.room == Some(DEFAULT_VOICE)).await?;
+    let epoch = guest.state.epoch;
+    let rate = |s: &Snapshot| {
+        s.channels
+            .iter()
+            .find(|v| v.channel.id == DEFAULT_VOICE)
+            .unwrap()
+            .channel
+            .voice_kbps
+    };
+    assert_eq!(rate(&guest.state), Some(DEFAULT_VOICE_KBPS));
+    assert!(
+        guest
+            .state
+            .channels
+            .iter()
+            .all(|v| !v.channel.text_only || v.channel.voice_kbps.is_none())
+    );
+    let edit = |value| {
+        let mut request = new_room("Voice", ChannelLifetime::Permanent, None);
+        if let Command::SaveChannel {
+            channel,
+            voice_kbps,
+            ..
+        } = &mut request
+        {
+            *channel = Some(DEFAULT_VOICE);
+            *voice_kbps = value;
+        }
+        request
+    };
+    assert!(
+        guest
+            .result(Uuid::new_v4(), edit(Some(40)))
+            .await?
+            .is_some()
+    );
+    for invalid in [7, 29, 129] {
+        assert!(
+            owner
+                .result(Uuid::new_v4(), edit(Some(invalid)))
+                .await?
+                .is_some()
+        );
+    }
+    for text in [true, false] {
+        let mut request = text_channel("Nonvoice", Role::Guest);
+        if let Command::SaveChannel {
+            category,
+            text_only,
+            voice_kbps,
+            ..
+        } = &mut request
+        {
+            *text_only = Some(text);
+            *category = Some(!text);
+            *voice_kbps = Some(40);
+        }
+        assert_eq!(
+            owner.result(Uuid::new_v4(), request).await?.as_deref(),
+            Some("仅语音频道可设置语音码率")
+        );
+    }
+    for &value in VOICE_KBPS {
+        owner.command(edit(Some(value))).await?;
+        guest.update(|s| rate(s) == Some(value)).await?;
+        assert_eq!(
+            (guest.state.epoch, guest.state.room),
+            (epoch, Some(DEFAULT_VOICE))
+        );
+    }
+    // Older editors omit the field. Their updates must not reset the channel.
+    owner.command(edit(None)).await?;
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    let rooms = Store::open(&test.path().join("community.sqlite3"), 7)?.channels()?;
+    assert_eq!(
+        rooms
+            .iter()
+            .find(|r| r.id == DEFAULT_VOICE)
+            .unwrap()
+            .voice_kbps,
+        Some(128)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1015,6 +1164,7 @@ async fn temporary_branches_expire_and_semi_permanent_rooms_stop_at_restart() ->
         .command(Command::Say {
             channel: child,
             text: "临时频道消息".into(),
+            reply_to: None,
         })
         .await?;
     owner
@@ -1085,6 +1235,7 @@ async fn temporary_branches_expire_and_semi_permanent_rooms_stop_at_restart() ->
             description: None,
             category: None,
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     owner.command(Command::Join { channel: semi }).await?;
@@ -1159,6 +1310,7 @@ async fn channels_are_grouped_sorted_deleted_and_selected_on_admission() -> Resu
             description: None,
             category: Some(true),
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     let group = owner
@@ -1362,11 +1514,61 @@ async fn server_password_requires_owner_persists_and_can_be_recovered_locally() 
     Ok(())
 }
 
+#[tokio::test]
+async fn voice_continues_without_polling_ui_events() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let (server, task) = start(test.path(), "127.0.0.1:0".parse()?).await?;
+    let address = server.local_addr()?.to_string();
+    let mut a = Client::open(
+        &address,
+        "talker",
+        &Identity::generate()?,
+        &server.fingerprint,
+    )
+    .await?;
+    a.command(Command::Join {
+        channel: DEFAULT_VOICE,
+    })
+    .await?;
+    let mut link = Link::start(
+        &tokio::runtime::Handle::current(),
+        address,
+        "listener".into(),
+        Identity::generate()?,
+        Some(server.fingerprint.clone()),
+        false,
+        SessionOptions {
+            initial_channel: Some(DEFAULT_VOICE),
+            ..Default::default()
+        },
+    );
+    let state = next_online(&mut link).await?;
+    assert_eq!(state.room, Some(DEFAULT_VOICE));
+    let mut audio = link.take_incoming_audio().unwrap();
+    assert!(link.take_incoming_audio().is_none());
+    // Leave the GUI event receiver untouched, including all history results.
+    assert!(link.request(Uuid::new_v4(), open_text(DEFAULT_TEXT)));
+    for sequence in 0..5 {
+        a.voice(a.state.epoch, sequence)?;
+        let mut packet = tokio::time::timeout(Duration::from_secs(2), audio.recv())
+            .await?
+            .unwrap();
+        assert_eq!((packet.epoch, packet.sequence), (state.epoch, sequence));
+        packet.speaker = 0;
+        link.outgoing_audio.send(packet).await?;
+        assert_eq!(a.hear().await?.sequence, sequence);
+    }
+    assert!(!link.events.is_empty());
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
 async fn next_online(link: &mut Link) -> Result<Snapshot> {
     tokio::time::timeout(Duration::from_secs(12), async {
         while let Some(event) = link.events.recv().await {
             match event {
-                LinkEvent::Online(state) => return Ok(state),
+                LinkEvent::Online(state, _) => return Ok(state),
                 LinkEvent::Closed(reason) => anyhow::bail!("{reason}"),
                 _ => {}
             }
@@ -1399,6 +1601,7 @@ async fn locked_channel_announcement_search_and_reorder_survive_restart() -> Res
         lifetime: None,
         category: None,
         text_only: None,
+        voice_kbps: None,
         description: None,
         access: Access::default(),
         password: password.map(str::to_owned),
@@ -1467,6 +1670,7 @@ async fn locked_channel_announcement_search_and_reorder_survive_restart() -> Res
         b.command(Command::Say {
             channel: text_id,
             text: text.into(),
+            reply_to: None,
         })
         .await?;
     }
@@ -1853,6 +2057,7 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
         Command::Say {
             channel: DEFAULT_VOICE,
             text: "disabled".into(),
+            reply_to: None,
         },
     ] {
         assert!(a.result(Uuid::new_v4(), command).await?.is_some());
@@ -1900,6 +2105,7 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
     a.command(Command::Say {
         channel: DEFAULT_VOICE,
         text: "volatile sentinel".into(),
+        reply_to: None,
     })
     .await?;
     b.command(Command::Join {
@@ -1910,6 +2116,7 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
         a.command(Command::Say {
             channel,
             text: format!("hello {i} 🙂"),
+            reply_to: None,
         })
         .await?;
     }
@@ -1949,6 +2156,25 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
     assert_eq!(recent.len(), 20);
     assert_eq!(recent[0].text, "hello 3 🙂");
     assert_eq!(b.state.room, Some(DEFAULT_VOICE));
+    assert!(b.state.tools.as_ref().unwrap().sync_history);
+    let cached = |known| Command::SyncHistory {
+        channel,
+        before: None,
+        known,
+    };
+    let tags: Vec<_> = recent.iter().map(Message::cache_tag).collect();
+    assert!(
+        c.result(Uuid::new_v4(), cached(tags.clone()))
+            .await?
+            .is_some()
+    );
+    b.command(Command::CloseText).await?;
+    b.command(cached(tags.clone())).await?;
+    assert!(b.frames.iter().any(|f|matches!(f,ServerFrame::HistoryDelta{reused,messages,more:true,..} if reused.len()==20 && messages.is_empty())));
+    let mut stale = tags;
+    stale[0] = "0".repeat(64);
+    b.command(cached(stale)).await?;
+    assert!(b.frames.iter().any(|f|matches!(f,ServerFrame::HistoryDelta{reused,messages,..} if reused.len()==19 && messages.len()==1 && messages[0].id==recent[0].id)));
     b.command(Command::History {
         channel,
         before: Some(recent[0].id),
@@ -1978,6 +2204,7 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
     a.command(Command::Say {
         channel,
         text: "after close".into(),
+        reply_to: None,
     })
     .await?;
     b.command(Command::CloseText).await?;
@@ -2001,7 +2228,8 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
             Uuid::new_v4(),
             Command::Say {
                 channel,
-                text: "超".repeat(13)
+                text: "超".repeat(13),
+                reply_to: None,
             }
         )
         .await?
@@ -2102,6 +2330,7 @@ async fn server_starts_with_text_and_voice_enters_without_voice_and_protects_las
         .command(Command::Say {
             channel: DEFAULT_TEXT,
             text: "欢迎进入主文字频道".into(),
+            reply_to: None,
         })
         .await?;
     guest
@@ -2151,6 +2380,7 @@ async fn server_starts_with_text_and_voice_enters_without_voice_and_protects_las
             description: None,
             category: Some(true),
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     let cat = owner
@@ -2174,6 +2404,7 @@ async fn server_starts_with_text_and_voice_enters_without_voice_and_protects_las
             description: None,
             category: None,
             text_only: Some(true),
+            voice_kbps: None,
         })
         .await?;
     let backup_text = owner
@@ -2274,6 +2505,7 @@ async fn hierarchical_channel_drag_placement_and_validation() -> Result<()> {
             description: None,
             category: Some(true),
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     owner
@@ -2292,6 +2524,7 @@ async fn hierarchical_channel_drag_placement_and_validation() -> Result<()> {
             description: None,
             category: Some(true),
             text_only: None,
+            voice_kbps: None,
         })
         .await?;
     owner
@@ -2447,6 +2680,268 @@ async fn hierarchical_channel_drag_placement_and_validation() -> Result<()> {
     assert_eq!(children_of(&owner.state, None)[0], t1);
     assert_eq!(children_of(&owner.state, Some(cat)), vec![v2]);
     assert_eq!(children_of(&owner.state, Some(secret)), vec![v1]);
+
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_roster_allows_first_mail_without_a_dm_and_excludes_guests_as_viewers() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (s, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = s.local_addr()?.to_string();
+    let bob = Identity::generate()?;
+    let b = Client::open(&addr, "Recipient", &bob, &s.fingerprint).await?;
+    drop(b);
+    let mut owner = Client::open(&addr, "Host", &Identity::generate()?, &s.fingerprint).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: s.owner_token.clone().unwrap(),
+        })
+        .await?;
+    assert!(owner.state.tools.as_ref().unwrap().offline.is_empty());
+    owner.command(enable_chat()).await?;
+    owner
+        .update(|s| {
+            s.tools
+                .as_ref()
+                .unwrap()
+                .offline
+                .iter()
+                .any(|u| u.id == bob.fingerprint() && u.name == "Recipient")
+        })
+        .await?;
+    assert_eq!(owner.state.members.len(), 1);
+    let guest = Client::open(&addr, "Guest", &Identity::generate()?, &s.fingerprint).await?;
+    assert!(guest.state.tools.as_ref().unwrap().offline.is_empty());
+    owner
+        .command(Command::SendMail {
+            member: bob.fingerprint(),
+            text: "first offline note".into(),
+        })
+        .await?;
+    let mut b = Client::open(&addr, "Back", &bob, &s.fingerprint).await?;
+    owner
+        .update(|s| s.members.iter().any(|u| u.id == bob.fingerprint()))
+        .await?;
+    assert!(
+        !owner
+            .state
+            .tools
+            .as_ref()
+            .unwrap()
+            .offline
+            .iter()
+            .any(|u| u.id == bob.fingerprint())
+    );
+    b.expect(|e|matches!(e,ServerFrame::Mailbox{letters} if letters.len()==1&&letters[0].text=="first offline note")).await?;
+    s.shutdown().await;
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_channel_sender_unread_never_flashes_and_quote_recall_works() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let owner_id = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+
+    let mut owner = Client::open(&addr, "Owner", &owner_id, &pin).await?;
+    let mut guest = Client::open(&addr, "Guest", &guest_id, &pin).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::ConfigureChat {
+            policy: ChatPolicy {
+                search: true,
+                ..owner.state.chat
+            },
+        })
+        .await?;
+    owner.command(open_text(DEFAULT_TEXT)).await?;
+    owner.frames.clear();
+
+    // Owner sends a message: owner must receive TextState with unread == 0 (never flashes 1!),
+    // whereas guest (who has not read the channel) receives unread == 1.
+    owner
+        .command(Command::Say {
+            channel: DEFAULT_TEXT,
+            text: "第一条测试消息".into(),
+            reply_to: None,
+        })
+        .await?;
+    let msg1 = owner
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            ServerFrame::Message { message } if message.text == "第一条测试消息" => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("expected first message frame");
+    assert!(
+        owner.frames.iter().all(|f| !matches!(
+            f,
+            ServerFrame::TextState { state } if state.channel == DEFAULT_TEXT && state.unread > 0
+        )),
+        "sender must never receive non-zero unread for own sent message: {:?}",
+        owner.frames
+    );
+    guest
+        .expect(|f| {
+            matches!(
+                f,
+                ServerFrame::TextState { state } if state.channel == DEFAULT_TEXT && state.unread == 1
+            )
+        })
+        .await?;
+
+    // Guest opens the text channel and quotes owner's message.
+    guest.command(open_text(DEFAULT_TEXT)).await?;
+    guest
+        .command(Command::Say {
+            channel: DEFAULT_TEXT,
+            text: "收到，引用回复测试".into(),
+            reply_to: Some(msg1.id),
+        })
+        .await?;
+    owner
+        .expect(|f| {
+            matches!(
+                f,
+                ServerFrame::Message { message } if message.text == "收到，引用回复测试"
+            )
+        })
+        .await?;
+    let reply_msg = owner
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            ServerFrame::Message { message } if message.text == "收到，引用回复测试" => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("expected reply message frame");
+    let reply = reply_msg.reply.expect("reply metadata must be populated");
+    assert_eq!(reply.id, msg1.id);
+    assert_eq!(reply.name, "Owner");
+    assert_eq!(reply.excerpt, "第一条测试消息");
+    assert!(!reply.recalled);
+
+    // Guest cannot recall Owner's message.
+    let deny = guest
+        .result(
+            Uuid::new_v4(),
+            Command::RecallMessage {
+                channel: DEFAULT_TEXT,
+                message_id: msg1.id,
+            },
+        )
+        .await?
+        .expect("guest must not recall owner's message");
+    assert!(deny.contains("无权撤回"));
+
+    // Owner recalls their own message: both clients receive MessageRecalled,
+    // history marks it recalled & scrubs the quote excerpt, search excludes it,
+    // and quoting the recalled message is rejected.
+    owner
+        .command(Command::RecallMessage {
+            channel: DEFAULT_TEXT,
+            message_id: msg1.id,
+        })
+        .await?;
+    guest
+        .expect(|f| {
+            matches!(
+                f,
+                ServerFrame::MessageRecalled {
+                    channel: DEFAULT_TEXT,
+                    message_id,
+                    by_admin: false,
+                } if *message_id == msg1.id
+            )
+        })
+        .await?;
+
+    let quote_recalled_err = guest
+        .result(
+            Uuid::new_v4(),
+            Command::Say {
+                channel: DEFAULT_TEXT,
+                text: "不应引用已撤回".into(),
+                reply_to: Some(msg1.id),
+            },
+        )
+        .await?
+        .expect("quoting recalled message must fail");
+    assert!(quote_recalled_err.contains("已撤回"));
+
+    // Reload history and verify tombstone + scrubbed quote.
+    guest.frames.clear();
+    guest.command(open_text(DEFAULT_TEXT)).await?;
+    let hist = guest
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            ServerFrame::History { messages, .. } => Some(messages.clone()),
+            _ => None,
+        })
+        .expect("history frame");
+    let reloaded_orig = hist.iter().find(|m| m.id == msg1.id).unwrap();
+    assert!(reloaded_orig.recalled && !reloaded_orig.recalled_by_admin);
+    assert!(reloaded_orig.text.is_empty());
+    let reloaded_reply = hist.iter().find(|m| m.id == reply_msg.id).unwrap();
+    let scrubbed = reloaded_reply.reply.as_ref().unwrap();
+    assert!(scrubbed.recalled && scrubbed.excerpt.is_empty());
+
+    // Search must not match recalled message.
+    guest.frames.clear();
+    guest
+        .command(Command::SearchHistory {
+            channel: DEFAULT_TEXT,
+            query: "第一条测试".into(),
+            before: None,
+        })
+        .await?;
+    let search_hits = guest
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            ServerFrame::SearchResults { messages, .. } => Some(messages.len()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(search_hits, 0);
+
+    // Owner (admin) can recall Guest's message with by_admin == true.
+    owner
+        .command(Command::RecallMessage {
+            channel: DEFAULT_TEXT,
+            message_id: reply_msg.id,
+        })
+        .await?;
+    guest
+        .expect(|f| {
+            matches!(
+                f,
+                ServerFrame::MessageRecalled {
+                    channel: DEFAULT_TEXT,
+                    message_id,
+                    by_admin: true,
+                } if *message_id == reply_msg.id
+            )
+        })
+        .await?;
 
     server.shutdown().await;
     task.await?;

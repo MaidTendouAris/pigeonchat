@@ -33,6 +33,10 @@ struct TlsIdentity {
 
 pub struct Server {
     endpoint: quinn::Endpoint,
+    file_listener: Option<tokio::net::TcpListener>,
+    file_tls: tokio_rustls::TlsAcceptor,
+    maintenance: std::path::PathBuf,
+    _update_lock: fs::File,
     community: Arc<Mutex<Community>>,
     _directory_lock: fs::File,
     files: transfer::Service,
@@ -40,10 +44,68 @@ pub struct Server {
     pub owner_token: Option<String>,
 }
 
+fn bind_transports(
+    bind: SocketAddr,
+    config: quinn::ServerConfig,
+) -> Result<(quinn::Endpoint, Option<tokio::net::TcpListener>)> {
+    // Prefer a matching pair of ephemeral ports. A TCP port reservation
+    // must never prevent the voice service from starting.
+    for attempt in 1..=8 {
+        let udp =
+            quinn::Endpoint::server(config.clone(), bind).context("无法绑定 QUIC UDP 监听端口")?;
+        match std::net::TcpListener::bind(udp.local_addr()?).and_then(|tcp| {
+            tcp.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(tcp)
+        }) {
+            Ok(tcp) => return Ok((udp, Some(tcp))),
+            Err(_) if bind.port() == 0 && attempt < 8 => continue,
+            Err(e) => {
+                eprintln!("文件 TCP 端口不可用，文件将使用独立 QUIC 连接：{e}");
+                return Ok((udp, None));
+            }
+        }
+    }
+    unreachable!()
+}
+
 impl Server {
     pub fn open(directory: &Path, bind: SocketAddr) -> Result<Self> {
+        Self::open_instance(directory, bind, false)
+    }
+
+    pub fn open_backup_copy(directory: &Path) -> Result<Self> {
+        for name in [
+            "backup.complete",
+            "community.sqlite3",
+            "server.json",
+            "tls.json",
+        ] {
+            ensure!(
+                directory.join(name).symlink_metadata()?.is_file(),
+                "备份缺少 {name}"
+            );
+        }
+        Self::open_instance(directory, "127.0.0.1:0".parse()?, true)
+    }
+
+    fn open_instance(directory: &Path, bind: SocketAddr, check_backup: bool) -> Result<Self> {
         fs::create_dir_all(directory)?;
+        let update_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join("update.lock"))?;
+        update_lock.try_lock().context("服务端正在运行或升级中")?;
+        let maintenance = directory.join("maintenance.request");
+        ensure!(
+            !maintenance.try_exists()?,
+            "已进入维护模式，请在本机执行 resume 后再启动"
+        );
         let directory_lock = lock_data_directory(directory)?;
+        if check_backup {
+            // Reconciliation during normal startup could mask a missing or corrupt blob.
+            Self::verify_storage(directory)?;
+        }
         let settings = Settings::load(directory)?;
         let tls = TlsIdentity::load(directory)?;
         let fingerprint = hex::encode(digest::digest(&digest::SHA256, &tls.certificate));
@@ -55,20 +117,31 @@ impl Server {
                 vec![CertificateDer::from(tls.certificate)],
                 PrivatePkcs8KeyDer::from(tls.private_key).into(),
             )?;
-        crypto.alpn_protocols = vec![ALPN.to_vec()];
+        crypto.alpn_protocols = vec![files::FILE_ALPN.to_vec()];
+        let file_tls = tokio_rustls::TlsAcceptor::from(Arc::new(crypto.clone()));
+        crypto.alpn_protocols = vec![ALPN.to_vec(), files::FILE_QUIC.to_vec()];
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?,
         ));
         config.transport_config(Arc::new(transport()));
-        let endpoint =
-            quinn::Endpoint::server(config, bind).context("无法绑定 QUIC UDP 监听端口")?;
+        // An ephemeral bind must also choose the same number for UDP and TCP.
+        let (endpoint, file_listener) = bind_transports(bind, config)?;
         let store = Store::open(&directory.join("community.sqlite3"), settings.history_days)?;
         let owner_token = store.bootstrap()?;
         let community = Arc::new(Mutex::new(Community::new(store, settings.name)?));
-        let files = transfer::Service::open(directory, settings.history_days, &community);
+        let files = transfer::Service::open(
+            directory,
+            settings.history_days,
+            &community,
+            file_listener.is_none(),
+        );
         Ok(Self {
+            maintenance,
+            _update_lock: update_lock,
             files,
             endpoint,
+            file_listener,
+            file_tls,
             community,
             _directory_lock: directory_lock,
             fingerprint,
@@ -88,12 +161,36 @@ impl Server {
         Ok(self.endpoint.local_addr()?)
     }
 
+    pub fn file_tcp_enabled(&self) -> bool {
+        self.file_listener.is_some()
+    }
+
+    async fn accept_tcp(&self) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+        match &self.file_listener {
+            Some(listener) => listener.accept().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub async fn serve(&self) {
         let limit = Arc::new(Semaphore::new(MAX_SESSIONS + 16));
+        let handshakes = Arc::new(Semaphore::new(32));
         let password_checks = Arc::new(Semaphore::new(4));
+        let history = Arc::new(HistoryPacer::default());
         let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
+        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
+                Ok((socket, _)) = self.accept_tcp() => {
+                    let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                    let tls = self.file_tls.clone();
+                    let files = self.files.clone();
+                    let Ok(runtime) = files::file_runtime() else { continue };
+                    runtime.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(Duration::from_secs(6), files.accept_tcp(tls, socket)).await;
+                    });
+                }
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
                     let Ok(permit) = limit.clone().try_acquire_owned() else {
@@ -103,12 +200,20 @@ impl Server {
                     let community = self.community.clone();
                     let files=self.files.clone();
                     let password_checks = password_checks.clone();
+                    let history = history.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = session(incoming, community, password_checks, files).await {
+                        if let Err(error) = session(incoming, community, password_checks, files, history).await {
                             eprintln!("connection closed: {error}");
                         }
                     });
+                }
+                _ = maintenance.tick() => {
+                    if let Ok(enabled) = self.maintenance.try_exists()
+                        && self.community.lock().expect("community lock").drain(enabled) {
+                            println!("维护模式已清空在线会话，正在停服");
+                            break;
+                        }
                 }
                 _ = cleanup.tick() => {
                     if let Err(error) = self.community.lock().expect("community lock").prune() {
@@ -180,6 +285,7 @@ struct Credentials {
     activity: bool,
     tools: bool,
     files: bool,
+    channel_media: bool,
     password: Option<String>,
     initial_channel: Option<ChannelId>,
 }
@@ -191,15 +297,23 @@ async fn authenticate(
 ) -> Result<Credentials> {
     let ClientFrame::Hello {
         version,
+        app_version,
         member_tools,
         activity,
         tools,
         files,
+        channel_media,
     } = receive(input).await?
     else {
         bail!("缺少协议版本")
     };
-    ensure!(version == VERSION, "协议版本不兼容");
+    let build = ServerBuild::local();
+    ensure!(
+        build.matches_client(version, &app_version),
+        "版本不匹配，请使用与服务端相同的客户端版本 {}（协议 v{}）或联系服主。",
+        build.release,
+        build.protocol
+    );
     ensure!(
         connection.max_datagram_size().is_some(),
         "连接不支持语音数据报"
@@ -212,6 +326,7 @@ async fn authenticate(
         out,
         &ServerFrame::Challenge {
             nonce: nonce.to_vec(),
+            server: Some(build),
         },
     )
     .await?;
@@ -242,8 +357,41 @@ async fn authenticate(
         password,
         tools,
         files,
+        channel_media,
         initial_channel,
     })
+}
+
+// ChatBudget controls the long-term allowance. A single admitted history page
+// can still occupy hundreds of milliseconds on a 3 Mbps uplink. During voice,
+// share one short-burst allowance across all readers, including other rooms.
+#[derive(Default)]
+struct HistoryPacer {
+    next: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl HistoryPacer {
+    async fn write(&self, stream: &mut quinn::SendStream, frame: &ServerFrame) -> Result<()> {
+        const CHUNK: usize = 3072;
+        const BYTES_PER_SEC: u64 = 192_000;
+        let bytes = encode_control(frame)?;
+        for part in bytes.chunks(CHUNK) {
+            {
+                let mut next = self.next.lock().await;
+                if let Some(at) = *next
+                    && at > tokio::time::Instant::now()
+                {
+                    tokio::time::sleep_until(at).await;
+                }
+                *next = Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_micros(part.len() as u64 * 1_000_000 / BYTES_PER_SEC),
+                );
+            }
+            stream.write_all(part).await?;
+        }
+        Ok(())
+    }
 }
 
 async fn session(
@@ -251,10 +399,24 @@ async fn session(
     community: Arc<Mutex<Community>>,
     password_checks: Arc<Semaphore>,
     files: transfer::Service,
+    history: Arc<HistoryPacer>,
 ) -> Result<()> {
     let deadline = Duration::from_secs(8);
     let connection = tokio::time::timeout(deadline, incoming.into_future()).await??;
     let (mut out, mut input) = tokio::time::timeout(deadline, connection.accept_bi()).await??;
+    let protocol = connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol);
+    if protocol.as_deref() == Some(files::FILE_QUIC) {
+        // The file connection gets its own congestion controller and flow
+        // control. It never enters the voice session or the community queue.
+        return files::file_runtime()?
+            .spawn(async move {
+                tokio::time::timeout(deadline, files.accept_quic(connection, out, input)).await?
+            })
+            .await?;
+    }
     let mut credentials =
         match tokio::time::timeout(deadline, authenticate(&connection, &mut out, &mut input)).await
         {
@@ -417,7 +579,17 @@ async fn session(
     };
     let writer = async {
         while let Some(frame) = rx.recv().await {
-            send(&mut out, &frame).await?;
+            let pace = matches!(
+                frame,
+                ServerFrame::History { .. }
+                    | ServerFrame::HistoryDelta { .. }
+                    | ServerFrame::SearchResults { .. }
+            ) && community.lock().expect("community lock").voice_active();
+            if pace {
+                history.write(&mut out, &frame).await?;
+            } else {
+                send(&mut out, &frame).await?;
+            }
         }
         Ok(())
     };
@@ -432,7 +604,7 @@ async fn session(
             }
         }
     };
-    let result: Result<()> = tokio::select! { result=files.accept(&connection, &id, voice_id), if negotiated => result, result = control => result, result = writer => result, result = media => result };
+    let result: Result<()> = tokio::select! { result = control => result, result = writer => result, result = media => result };
     community
         .lock()
         .expect("community lock")

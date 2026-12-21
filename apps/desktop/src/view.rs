@@ -1,5 +1,6 @@
 use crate::community::{ChannelDropZone, TreeDrag};
 use crate::menus;
+use crate::scrolling::SmoothList as _;
 use crate::settings::{SettingsPage, list_choice};
 use crate::subwindows::SubWindowKey;
 use crate::workspace::*;
@@ -18,7 +19,6 @@ use gpui_kit::{
     *,
 };
 use pigeon_client::VoiceMode;
-use pigeon_protocol::Role;
 use pigeon_protocol::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -157,8 +157,7 @@ pub(crate) struct UiMotion {
     output_hover_rev: usize,
     send_rev: usize,
     send_animate: bool,
-    live_messages: VecDeque<i64>,
-    live_directs: VecDeque<Uuid>,
+    live_messages: VecDeque<Uuid>,
 }
 
 impl UiMotion {
@@ -195,7 +194,7 @@ impl UiMotion {
         (enabled && self.send_animate && self.send_rev > 0).then_some(self.send_rev)
     }
 
-    pub(crate) fn note_channel_message(&mut self, id: i64, enabled: bool) {
+    pub(crate) fn note_live_message(&mut self, id: Uuid, enabled: bool) {
         if !enabled {
             return;
         }
@@ -207,24 +206,12 @@ impl UiMotion {
         }
     }
 
-    fn is_live_channel_message(&self, id: i64, enabled: bool) -> bool {
+    pub(crate) fn clear_live_messages(&mut self) {
+        self.live_messages.clear();
+    }
+
+    fn is_live_message(&self, id: Uuid, enabled: bool) -> bool {
         enabled && self.live_messages.contains(&id)
-    }
-
-    pub(crate) fn note_direct_message(&mut self, id: Uuid, enabled: bool) {
-        if !enabled {
-            return;
-        }
-        if !self.live_directs.contains(&id) {
-            if self.live_directs.len() >= 64 {
-                self.live_directs.pop_front();
-            }
-            self.live_directs.push_back(id);
-        }
-    }
-
-    fn is_live_direct_message(&self, id: Uuid, enabled: bool) -> bool {
-        enabled && self.live_directs.contains(&id)
     }
 }
 
@@ -292,7 +279,7 @@ impl Render for Workspace {
         let navigation = if settings {
             self.settings_navigation(cx).into_any_element()
         } else if community {
-            self.navigation(cx).into_any_element()
+            self.navigation(sidebar_width, cx).into_any_element()
         } else {
             self.connection_navigation(scale, cx).into_any_element()
         };
@@ -350,6 +337,15 @@ impl Render for Workspace {
             .text_color(rgb(INK))
             .text_size(px(14.))
             .track_focus(&self.root_focus)
+            // When the composer has focus, GPUI dispatches Paste before raw key events.
+            .capture_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Paste, w, cx| {
+                    if this.panel == Panel::Chat && this.paste_files(w, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if !e.is_held
                     && e.keystroke.modifiers.control
@@ -371,6 +367,17 @@ impl Render for Workspace {
                 let key = &event.keystroke;
                 if this.recording {
                     this.handle_key(key, true);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if key.key == "escape"
+                    && !event.is_held
+                    && !window.has_active_dialog(cx)
+                    && this.panel == Panel::Chat
+                    && this.active_reply().is_some()
+                {
+                    this.clear_reply();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -457,6 +464,7 @@ impl Render for Workspace {
                     this.handle_key(&event.keystroke, false);
                 }
             }))
+            .children(self.update_banner(cx))
             .child(
                 row()
                     .items_stretch()
@@ -472,6 +480,7 @@ impl Render for Workspace {
                         ),
                     ),
             )
+            .children(anim.then(|| self.scrolling.capture(cx.entity_id())))
     }
 }
 
@@ -638,7 +647,7 @@ impl Workspace {
                     .min_h_0()
                     .w_full()
                     .items_center()
-                    .overflow_y_scroll()
+                    .smooth_list(self, "rail-servers", cx)
                     .gap_2()
                     .children(online.filter(|_| !saved_current).map(|state| {
                         let active = self.in_community();
@@ -685,7 +694,12 @@ impl Workspace {
                                 };
                                 rail_item_styled(
                                     ("rail-bookmark", index),
-                                    format!("{} · {}（{hint}）", bookmark.name, bookmark.address),
+                                    localized!(
+                                        "{} · {}（{hint}）",
+                                        "{} · {} ({hint})",
+                                        bookmark.name,
+                                        bookmark.address
+                                    ),
                                     server_mark(&bookmark.name, active),
                                     active,
                                     status_color,
@@ -719,10 +733,18 @@ impl Workspace {
             )
             .child(div().w(px(29.)).h(px(1.)).bg(rgb(0x425775)))
             .children(online.map(|_| {
-                let dm_unread: usize = self.private.values().map(|t| t.unread).sum();
+                let dm_unread = self.total_direct_unread();
+                let dm_label = if dm_unread > 0 {
+                    localized!(
+                        "私聊，{dm_unread} 条未读",
+                        "Direct messages, {dm_unread} unread"
+                    )
+                } else {
+                    crate::i18n::tr("私聊").to_owned()
+                };
                 rail_item_styled(
                     "dock-directs",
-                    crate::i18n::tr("私聊"),
+                    dm_label,
                     icon(IconName::MessagesSquare, 0xdce8ff, 19.),
                     self.panel == Panel::Directs,
                     None,
@@ -1508,11 +1530,11 @@ impl Workspace {
 
         column()
             .id("server-preview")
-            .test_support()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scroll()
+            .smooth_list(self, "server-preview", cx)
+            .test_support()
             .bg(rgb(WASH))
             .items_center()
             .p_5()
@@ -1616,11 +1638,11 @@ impl Workspace {
         };
         column()
             .id("connection")
-            .test_support()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scroll()
+            .smooth_list(self,"connection",cx)
+            .test_support()
             .bg(rgb(WASH))
             .items_center()
             .p_5()
@@ -1996,9 +2018,21 @@ impl Workspace {
         }
     }
 
-    fn navigation(&self, cx: &Context<Self>) -> Div {
+    fn navigation(&self, width: f32, cx: &Context<Self>) -> Div {
+        let narrow = width < if crate::i18n::english() { 380. } else { 302. };
         let state = self.snapshot.as_ref().expect("online workspace");
         let filtered = filtered_rooms(state, &self.filter, |id| self.shows_channel_members(id));
+        let online = state.members.len();
+        let channels = state
+            .channels
+            .iter()
+            .filter(|v| !v.channel.category)
+            .count();
+        let header = localized!(
+            "{}，{online} 人在线，{channels} 个频道",
+            "{}, {online} online, {channels} channels",
+            state.server
+        );
         let header_model = cx.weak_entity();
         let tree_model = cx.weak_entity();
         column()
@@ -2007,55 +2041,69 @@ impl Workspace {
             .min_h_0()
             .bg(rgb(CLOUD))
             .child(
-                row()
+                column()
                     .id("server-heading")
                     .flex_shrink_0()
-                    .gap_2()
                     .px_3()
-                    .h(px(53.))
+                    .py_2()
+                    .children(narrow.then(|| {
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(state.server.clone())
+                    }))
                     .child(
                         row()
-                            .size(px(30.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(PAPER))
-                            .child(icon(IconName::Network, BLUE, 16.)),
+                            .gap_1()
+                            .children((!narrow).then(|| {
+                                row()
+                                    .size(px(30.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(rgb(PAPER))
+                                    .child(icon(IconName::Network, BLUE, 16.))
+                            }))
+                            .child({
+                                let counts = if narrow {
+                                    localized!(
+                                        "{online} 人在线 · {channels} 频道",
+                                        "{online} online · {channels} ch."
+                                    )
+                                } else {
+                                    localized!(
+                                        "{online} 人在线 · {channels} 个频道",
+                                        "{online} online · {channels} channels"
+                                    )
+                                };
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .children((!narrow).then(|| {
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .child(state.server.clone())
+                                    }))
+                                    .child(secondary(counts).truncate())
+                            })
+                            .child(icon_action(
+                                "contacts-button",
+                                crate::i18n::tr("本机联系人 · Ctrl + K"),
+                                IconName::Star,
+                                self.has_subwindow(&SubWindowKey::Contacts),
+                                cx,
+                                |this, _, cx| this.open_contacts_window(cx),
+                            ))
+                            .child(menus::server_button(cx)),
                     )
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .truncate()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(state.server.clone()),
-                            )
-                            .child(
-                                secondary(localized!(
-                                    "{} 人在线  ·  {} 个频道",
-                                    "{} online · {} channels",
-                                    state.members.len(),
-                                    state
-                                        .channels
-                                        .iter()
-                                        .filter(|v| !v.channel.category)
-                                        .count()
-                                ))
-                                .truncate(),
-                            ),
-                    )
-                    .child(icon_action(
-                        "contacts-button",
-                        crate::i18n::tr("本机联系人 · Ctrl + K"),
-                        IconName::Star,
-                        self.has_subwindow(&SubWindowKey::Contacts),
-                        cx,
-                        |this, _, cx| this.open_contacts_window(cx),
-                    ))
-                    .child(menus::server_button(cx))
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(header.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(header.clone()).build(w, cx)
+                    })
                     .test_support()
                     .context_menu(move |menu, _, cx| menus::server_menu(menu, &header_model, cx)),
             )
@@ -2067,75 +2115,65 @@ impl Workspace {
                     .pb_2()
                     .gap_1()
                     .flex_shrink_0()
-                    .child(
-                        action(
-                            "bulletin-button",
-                            crate::i18n::tr("公告"),
-                            if unread || self.has_subwindow(&SubWindowKey::Bulletin) {
-                                Look::Soft
-                            } else {
-                                Look::Ghost
-                            },
-                            cx,
-                            |this, _, cx| this.open_bulletin_window(cx),
-                        )
-                        .icon(IconName::Megaphone)
-                        .tooltip(if unread {
+                    .child({
+                        let active = unread || self.has_subwindow(&SubWindowKey::Bulletin);
+                        let label = if unread {
                             crate::i18n::tr("有新公告")
                         } else {
                             crate::i18n::tr("服务器公告")
-                        })
-                        .small()
-                        .flex_1()
-                        .min_w_0(),
-                    )
-                    .child(
-                        action(
-                            "voice-list-button",
-                            crate::i18n::tr("喊话"),
-                            if self.has_whisper_targets()
-                                || self.has_subwindow(&SubWindowKey::VoiceList)
-                            {
-                                Look::Soft
-                            } else {
-                                Look::Ghost
-                            },
-                            cx,
-                            |this, _, cx| this.open_voice_list_window(cx),
-                        )
-                        .icon(IconName::Radio)
-                        .small()
-                        .flex_1()
-                        .min_w_0(),
-                    )
-                    .children((tools.mail_days > 0).then(|| {
-                        let count = self.letters.iter().filter(|l| !l.read).count();
-                        if count > 0 {
-                            action(
-                                "mail-button",
-                                count.to_string(),
-                                Look::Soft,
-                                cx,
-                                |this, _, cx| {
-                                    this.open_inbox_window(cx);
-                                },
-                            )
-                            .icon(IconName::Mail)
-                            .small()
-                            .tooltip(crate::i18n::tr("未读留言"))
-                        } else {
+                        };
+                        if narrow {
                             icon_action(
-                                "mail-button",
-                                crate::i18n::tr("收件箱"),
-                                IconName::Mail,
-                                self.has_subwindow(&SubWindowKey::Inbox),
+                                "bulletin-button",
+                                label,
+                                IconName::Megaphone,
+                                active,
                                 cx,
-                                |this, _, cx| {
-                                    this.open_inbox_window(cx);
-                                },
+                                |this, _, cx| this.open_bulletin_window(cx),
                             )
+                        } else {
+                            action(
+                                "bulletin-button",
+                                crate::i18n::tr("公告"),
+                                if active { Look::Soft } else { Look::Ghost },
+                                cx,
+                                |this, _, cx| this.open_bulletin_window(cx),
+                            )
+                            .icon(IconName::Megaphone)
+                            .tooltip(label)
+                            .accessibility_label(label)
+                            .small()
+                            .flex_1()
+                            .min_w_0()
                         }
-                    }))
+                    })
+                    .child({
+                        let active = self.has_whisper_targets()
+                            || self.has_subwindow(&SubWindowKey::VoiceList);
+                        if narrow {
+                            icon_action(
+                                "voice-list-button",
+                                crate::i18n::tr("喊话"),
+                                IconName::Radio,
+                                active,
+                                cx,
+                                |this, _, cx| this.open_voice_list_window(cx),
+                            )
+                        } else {
+                            action(
+                                "voice-list-button",
+                                crate::i18n::tr("喊话"),
+                                if active { Look::Soft } else { Look::Ghost },
+                                cx,
+                                |this, _, cx| this.open_voice_list_window(cx),
+                            )
+                            .icon(IconName::Radio)
+                            .small()
+                            .flex_1()
+                            .min_w_0()
+                        }
+                    })
+                    .children(narrow.then(|| div().flex_1()))
                     .children(self.can_search().then(|| {
                         icon_action(
                             "search-history",
@@ -2163,6 +2201,16 @@ impl Workspace {
                     .child(secondary(crate::i18n::tr("频道")).font_weight(FontWeight::BOLD))
                     .child(div().flex_1())
                     .children(self.admin().then(|| {
+                        if narrow {
+                            return icon_action(
+                                "new-room",
+                                crate::i18n::tr("新建频道"),
+                                IconName::Plus,
+                                false,
+                                cx,
+                                |this, w, cx| this.edit_room(None, None, w, cx),
+                            );
+                        }
                         action(
                             "new-room",
                             crate::i18n::tr("新建频道"),
@@ -2206,7 +2254,7 @@ impl Workspace {
                     .id("tree-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .smooth_list(self, "tree-scroll", cx)
                     .px_2()
                     .pb_2()
                     .child(
@@ -2296,7 +2344,17 @@ impl Workspace {
     }
 
     fn direct_navigation(&self, cx: &Context<Self>) -> Option<Div> {
-        (!self.private.is_empty()).then(|| {
+        let mut peers: Vec<(MemberId, String)> = self
+            .private
+            .iter()
+            .map(|(id, thread)| (id.clone(), thread.name.clone()))
+            .collect();
+        for letter in &self.letters {
+            if !peers.iter().any(|(id, _)| id == &letter.sender) {
+                peers.push((letter.sender.clone(), letter.name.clone()));
+            }
+        }
+        (!peers.is_empty()).then(|| {
             column()
                 .flex_shrink_0()
                 .border_t_1()
@@ -2313,46 +2371,44 @@ impl Workspace {
                     column()
                         .id("direct-navigation")
                         .max_h(px(132.))
-                        .overflow_y_scroll()
+                        .smooth_list(self, "direct-navigation", cx)
                         .px_2()
                         .gap_1()
-                        .children(self.private.iter().map(|(id, thread)| {
+                        .children(peers.into_iter().map(|(id, name)| {
                             let peer = id.clone();
                             let active = self.panel == Panel::Chat
-                                && self.private_active.as_ref() == Some(id);
+                                && self.private_active.as_ref() == Some(&id);
+                            let unread = self.direct_unread_for(&id);
+                            let online = self.member(&id).is_some();
+                            let title = if name.is_empty() {
+                                self.peer_display_name(&id)
+                            } else {
+                                name
+                            };
                             Button::new(SharedString::from(format!("private-nav-{id}")))
                                 .ghost()
                                 .small()
                                 .w_full()
                                 .justify_start()
                                 .when(active, |button| button.secondary())
-                                .accessibility_label(if thread.unread == 0 {
-                                    thread.name.clone()
+                                .accessibility_label(if unread == 0 {
+                                    title.clone()
                                 } else {
-                                    localized!(
-                                        "{}，{} 条未读",
-                                        "{}, {} unread",
-                                        thread.name,
-                                        thread.unread
-                                    )
+                                    localized!("{}，{} 条未读", "{}, {} unread", title, unread)
                                 })
-                                .tooltip(thread.name.clone())
+                                .tooltip(title.clone())
                                 .child(
                                     row()
                                         .w_full()
                                         .min_w_0()
                                         .gap_2()
-                                        .child(icon(IconName::MessagesSquare, BLUE, 15.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .child(thread.name.clone()),
-                                        )
-                                        .children((thread.unread > 0).then(|| {
-                                            badge(thread.unread.to_string(), PAPER, BLUE).py_0()
-                                        })),
+                                        .child(icon(
+                                            IconName::MessagesSquare,
+                                            if online { BLUE } else { DIM },
+                                            15.,
+                                        ))
+                                        .child(div().min_w_0().flex_1().truncate().child(title))
+                                        .children((unread > 0).then(|| unread_pill(unread))),
                                 )
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.open_direct(peer.clone(), w, cx);
@@ -2395,13 +2451,41 @@ impl Workspace {
         let indent = tree_indent(depth);
         let child_indent = tree_indent(depth + 1);
         let category = item.channel.category;
-        let unread = state
-            .unread
-            .iter()
-            .find(|s| s.channel == room)
-            .map_or(0, |s| s.unread)
-            + self.files.unread.get(&room).copied().unwrap_or_default();
+        let actively_reading = selected
+            && self.panel == Panel::Chat
+            && self.focused
+            && self.new_below == 0
+            && self.text_ready == Some(room);
+        let unread = if actively_reading {
+            0
+        } else {
+            state
+                .unread
+                .iter()
+                .find(|s| s.channel == room)
+                .map_or(0, |s| s.unread)
+                + self.files.unread.get(&room).copied().unwrap_or_default()
+        };
         let compact = self.profile.preferences.compact;
+        let kind = if category {
+            crate::i18n::tr("频道分组")
+        } else if item.channel.text_only && crate::i18n::english() {
+            "Text channel"
+        } else if item.channel.text_only {
+            crate::i18n::tr("文字频道")
+        } else {
+            crate::i18n::tr("语音频道")
+        };
+        let mut label = format!("{kind} · {}", item.channel.name);
+        if current {
+            label.push_str(&localized!(" · 通话中", " · In call"));
+        }
+        if selected {
+            label.push_str(&localized!(" · 已选择", " · Selected"));
+        }
+        if unread > 0 {
+            label.push_str(&localized!(" · {unread} 条未读", " · {unread} unread"));
+        }
         let room_height = channel_row_height(compact, category);
         let member_height = if compact { 23. } else { 27. };
         let background = if selected {
@@ -2442,7 +2526,11 @@ impl Workspace {
                             .size(px(22.))
                             .flex_shrink_0()
                             .disabled(filtered.is_some())
-                            .accessibility_label(format!("{label}{}", item.channel.name))
+                            .accessibility_label(localized!(
+                                "{label}{}",
+                                "{label} {}",
+                                item.channel.name
+                            ))
                             .icon(icon(
                                 if collapsed {
                                     IconName::ChevronRight
@@ -2469,6 +2557,12 @@ impl Workspace {
                     .child(
                         row()
                             .id(("room", room as usize))
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(label)
+                            .accessibility_id(format!("channel-{room}"))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus(|style| style.border_1().border_color(rgb(BLUE)))
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -2596,10 +2690,11 @@ impl Workspace {
                                 drop_into.then(|| badge(crate::i18n::tr("放入子级"), BLUE, PAPER)),
                             )
                             .children((!drop_into && current).then(|| dot(GREEN, 7.)))
-                            .children(
-                                (!drop_into && unread > 0)
-                                    .then(|| badge(unread.to_string(), PAPER, RED)),
-                            )
+                            .children((!drop_into && unread > 0).then(|| {
+                                unread_pill(usize::from(unread))
+                                    .id(("room-unread", room as usize))
+                                    .test_support()
+                            }))
                             .children(
                                 (!drop_into
                                     && !category
@@ -2698,6 +2793,12 @@ impl Workspace {
         };
         row()
             .id(SharedString::from(format!("member-{}", member.id)))
+            .role(gpui_kit::Role::Button)
+            .aria_label(format!("{} · {}", member.name, member_caption(member)))
+            .accessibility_id(format!("member-{}", member.id))
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.border_1().border_color(rgb(BLUE)))
             .gap_2()
             .h(px(if self.profile.preferences.compact {
                 23.
@@ -2959,28 +3060,33 @@ impl Workspace {
                             .child(format!("{}ms", stats.rtt_ms)),
                     )
             }))
-            .child(danger_icon_action(
-                "voice-disconnect",
-                if connecting {
-                    crate::i18n::tr("取消连接")
-                } else {
-                    crate::i18n::tr("退出语音")
-                },
-                if connecting {
-                    IconName::Unplug
-                } else {
-                    IconName::PhoneOff
-                },
-                false,
-                cx,
-                move |this, w, cx| {
-                    if connecting {
-                        this.disconnect(w, cx);
+            .child(
+                danger_icon_action(
+                    "voice-disconnect",
+                    if self.voice_change_pending() {
+                        crate::i18n::tr("正在切换…")
+                    } else if connecting {
+                        crate::i18n::tr("取消连接")
                     } else {
-                        this.leave_voice();
-                    }
-                },
-            ));
+                        crate::i18n::tr("退出语音")
+                    },
+                    if connecting {
+                        IconName::Unplug
+                    } else {
+                        IconName::PhoneOff
+                    },
+                    false,
+                    cx,
+                    move |this, w, cx| {
+                        if connecting {
+                            this.disconnect(w, cx);
+                        } else {
+                            this.leave_voice();
+                        }
+                    },
+                )
+                .disabled(!connecting && self.voice_change_pending()),
+            );
         Some(animate_slide_up(
             pill,
             self.motion
@@ -3089,127 +3195,151 @@ impl Workspace {
             && let Some(thread) = self.private.get(peer)
         {
             let member = self.member(peer);
-            let mail_peer = peer.clone();
-            let mail_name = thread.name.clone();
             let me = self.me().map(|member| member.id.as_str());
+            let days = self.tools().map_or(0, |tools| tools.mail_days);
+            let can_offline = self.can_offline_direct();
+            let can_send = self.can_message_peer(peer);
+            let status_text = if member.is_some() {
+                if self.snapshot.as_ref().is_some_and(|s| s.chat.direct) {
+                    crate::i18n::tr("在线私聊").to_owned()
+                } else if can_offline {
+                    localized!(
+                        "在线 · 当前仅开启离线留言投递（保留 {days} 天）",
+                        "Online · Stored as offline message ({days}d)"
+                    )
+                } else {
+                    crate::i18n::tr("服主未开启私聊消息").to_owned()
+                }
+            } else if can_offline {
+                localized!(
+                    "离线 · 消息将以离线留言投递（最多保留 {days} 天）",
+                    "Offline · Delivered as offline message (up to {days}d)"
+                )
+            } else if !self.snapshot.as_ref().is_some_and(|s| s.chat.mail) || days == 0 {
+                crate::i18n::tr("对方离线 · 服务器未开启离线留言").to_owned()
+            } else {
+                crate::i18n::tr("对方离线 · 成为成员后可发送离线留言").to_owned()
+            };
+            let disabled_reason = if member.is_none() {
+                if !self.snapshot.as_ref().is_some_and(|s| s.chat.mail) || days == 0 {
+                    crate::i18n::tr("对方离线，服务器未开启离线留言")
+                } else {
+                    crate::i18n::tr("对方离线，成为服务器成员后可发送离线留言")
+                }
+            } else {
+                crate::i18n::tr("服主未开启私聊消息")
+            };
+            let mut peer_letters: Vec<&pigeon_protocol::Letter> = self
+                .letters
+                .iter()
+                .filter(|letter| &letter.sender == peer)
+                .collect();
+            peer_letters.sort_by_key(|letter| (letter.sent_at, letter.id));
+            let title = if thread.name.is_empty() {
+                self.peer_display_name(peer)
+            } else {
+                thread.name.clone()
+            };
+            let live_posts = thread.messages.iter().map(|message| {
+                let mine = me == Some(&message.sender);
+                let receipt = if mine {
+                    if self.private_offline.contains(&message.id) {
+                        crate::i18n::tr("离线留言 · 已存服务器")
+                    } else if self.private_delivered.contains(&message.id) {
+                        crate::i18n::tr("对方已接收")
+                    } else {
+                        crate::i18n::tr("服务器已接受")
+                    }
+                } else {
+                    ""
+                };
+                let bubble = self.direct_message_row(
+                    peer,
+                    message,
+                    format!("{}  {receipt}", local_time(message.sent_at)),
+                    mine,
+                    cx,
+                );
+                let animate = self
+                    .motion
+                    .is_live_message(message.id, self.profile.preferences.page_animations);
+                (
+                    message.sent_at,
+                    animate_message_bubble(
+                        bubble,
+                        animate.then_some(("msg-anim", message.id.as_u128() as usize)),
+                        mine,
+                        false,
+                    ),
+                )
+            });
+            let letter_posts = peer_letters.iter().map(|letter| {
+                let anim_id = crate::workspace::letter_anim_id(letter.id);
+                let animate = self
+                    .motion
+                    .is_live_message(anim_id, self.profile.preferences.page_animations);
+                let bubble = self.direct_letter_row(peer, letter, cx);
+                (
+                    letter.sent_at,
+                    animate_message_bubble(
+                        bubble,
+                        animate.then_some(("msg-anim", anim_id.as_u128() as usize)),
+                        false,
+                        false,
+                    ),
+                )
+            });
             return main_panel()
                 .bg(rgb(PAPER))
                 .child(
-                    row()
-                        .pr_3()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .child(
-                            chat_header(
-                                IconName::MessagesSquare,
-                                &thread.name,
-                                if member.is_some() {
-                                    crate::i18n::tr("在线私聊")
-                                } else {
-                                    crate::i18n::tr("对方当前不可达")
-                                },
-                            )
+                    row().pr_3().border_b_1().border_color(rgb(LINE)).child(
+                        chat_header(IconName::MessagesSquare, &title, &status_text)
                             .flex_1()
                             .min_w_0()
                             .border_0(),
-                        )
-                        .children(
-                            (self.tools().is_some_and(|tools| tools.mail_days > 0)
-                                && self.me().is_some_and(|me| me.role >= Role::Member))
-                            .then(|| {
-                                action(
-                                    "leave-mail",
-                                    crate::i18n::tr("留言"),
-                                    Look::Outline,
-                                    cx,
-                                    move |this, w, cx| {
-                                        this.open_letter(
-                                            mail_peer.clone(),
-                                            mail_name.clone(),
-                                            w,
-                                            cx,
-                                        )
-                                    },
-                                )
-                                .icon(IconName::Mail)
-                                .small()
-                            }),
-                        ),
+                    ),
                 )
                 .child(
-                    self.message_list()
-                        .children((thread.messages.is_empty() && !self.has_chat_files()).then(
-                            || {
+                    self.message_list(cx)
+                        .children(
+                            (thread.messages.is_empty()
+                                && peer_letters.is_empty()
+                                && !self.has_chat_files())
+                            .then(|| {
                                 empty_state(
                                     IconName::MessagesSquare,
                                     crate::i18n::tr("开始私聊"),
-                                    crate::i18n::tr("消息仅投递给当前在线的双方"),
-                                )
-                            },
-                        ))
-                        .children(self.timeline(
-                            cx,
-                            thread.messages.iter().map(|message| {
-                                let mine = me == Some(&message.sender);
-                                let receipt = if mine {
-                                    if self.private_delivered.contains(&message.id) {
-                                        crate::i18n::tr("对方已接收")
+                                    if can_offline {
+                                        crate::i18n::tr(
+                                            "在线时实时投递，对方离线时自动转为离线留言",
+                                        )
                                     } else {
-                                        crate::i18n::tr("服务器已接受")
-                                    }
-                                } else {
-                                    ""
-                                };
-                                let bubble = chat_bubble(
-                                    &message.sender_name,
-                                    &message.text,
-                                    format!("{}  {receipt}", local_time(message.sent_at)),
-                                    mine,
-                                    false,
-                                    false,
-                                );
-                                let animate = self.motion.is_live_direct_message(
-                                    message.id,
-                                    self.profile.preferences.page_animations,
-                                );
-                                (
-                                    message.sent_at,
-                                    animate_message_bubble(
-                                        bubble,
-                                        animate.then_some((
-                                            "dm-bubble-anim",
-                                            message.id.as_u128() as usize,
-                                        )),
-                                        mine,
-                                    ),
+                                        crate::i18n::tr("消息仅投递给当前在线的双方")
+                                    },
                                 )
                             }),
-                        ))
+                        )
+                        .children(self.timeline(cx, live_posts.chain(letter_posts)))
                         .children(
                             self.pending
                                 .iter()
                                 .filter(|(_, pending)| pending.direct.as_ref() == Some(peer))
                                 .map(|(id, pending)| {
-                                    let animate = self.profile.preferences.page_animations;
+                                    let animate = self.motion.is_live_message(
+                                        *id,
+                                        self.profile.preferences.page_animations,
+                                    );
                                     animate_message_bubble(
-                                        pending_bubble(pending),
-                                        animate
-                                            .then_some(("pending-dm-anim", id.as_u128() as usize)),
+                                        self.pending_bubble_row(*id, pending),
+                                        animate.then_some(("msg-anim", id.as_u128() as usize)),
                                         true,
+                                        false,
                                     )
                                 }),
                         ),
                 )
                 .children(self.jump_to_latest(cx))
-                .child(self.composer(
-                    member.is_some() && self.snapshot.as_ref().is_some_and(|s| s.chat.direct),
-                    if member.is_none() {
-                        crate::i18n::tr("对方当前不可达")
-                    } else {
-                        crate::i18n::tr("服主未开启私聊消息")
-                    },
-                    cx,
-                ));
+                .child(self.composer(can_send, disabled_reason, cx));
         }
         let Some(room) = self.selected.and_then(|id| self.channel(id)) else {
             return main_panel().child(empty_state(
@@ -3309,7 +3439,9 @@ impl Workspace {
                         .children((!inside && room.can_join).then(|| {
                             action(
                                 "join-room",
-                                if self.locked(id) {
+                                if self.voice_change_pending() {
+                                    crate::i18n::tr("正在切换…")
+                                } else if self.locked(id) {
                                     crate::i18n::tr("输入密码加入")
                                 } else {
                                     crate::i18n::tr("加入频道")
@@ -3318,6 +3450,7 @@ impl Workspace {
                                 cx,
                                 move |this, w, cx| this.join(id, w, cx),
                             )
+                            .disabled(self.voice_change_pending())
                         }))
                         .children((!room.can_join).then(|| {
                             badge(
@@ -3348,89 +3481,217 @@ impl Workspace {
                 ),
         );
         if !inside {
-            return panel.child(self.channel_preview(id, cx));
+            let warn = room.can_join
+                && room.can_speak
+                && !room.channel.category
+                && !room.channel.text_only
+                && !self.mic_muted
+                && !self.deafened
+                && self.profile.preferences.voice_mode != VoiceMode::PushToTalk;
+            return panel
+                .children(
+                    self.join_error
+                        .as_ref()
+                        .filter(|(room, _)| *room == id)
+                        .map(|(_, e)| secondary(crate::i18n::system(e)).p_2().text_color(rgb(RED))),
+                )
+                .children(warn.then(|| {
+                    let message = if self.profile.preferences.voice_mode == VoiceMode::Continuous {
+                        crate::i18n::tr("持续传输已开启，加入后将立即发送麦克风声音")
+                    } else {
+                        crate::i18n::tr("语音激活已开启，加入后检测到声音时将自动发送")
+                    };
+                    row()
+                        .id("voice-join-warning")
+                        .flex_shrink_0()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(RED_BG))
+                        .child(icon(IconName::Mic, RED, 16.))
+                        .child(
+                            div()
+                                .id("voice-warning-text")
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(rgb(RED))
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(message)
+                                .child(message),
+                        )
+                        .child(
+                            action(
+                                "mute-before-join",
+                                crate::i18n::tr("先静音"),
+                                Look::Outline,
+                                cx,
+                                |this, _, _| this.toggle_mic(),
+                            )
+                            .small(),
+                        )
+                }))
+                .child(self.channel_preview(id, cx));
         }
         let log = self.messages.get(&id);
         let has_log = self.has_chat_files()
             || log.is_some_and(|log| !log.is_empty())
             || self.pending.values().any(|item| item.channel == Some(id));
+        let feed_model = cx.weak_entity();
+        let msg_list = self
+            .message_list(cx)
+            .children((room.channel.text_only && self.has_older_media()).then(|| {
+                row().justify_center().child(
+                    action(
+                        "older-media",
+                        crate::i18n::tr("加载较早附件"),
+                        Look::Ghost,
+                        cx,
+                        |this, _, _| this.older_media(),
+                    )
+                    .small(),
+                )
+            }))
+            .children(
+                (room.channel.text_only && self.files.chat_offset > 0).then(|| {
+                    row().justify_center().child(
+                        action(
+                            "latest-media",
+                            crate::i18n::tr("返回最新附件"),
+                            Look::Soft,
+                            cx,
+                            |this, _, _| {
+                                this.files.chat_offset = 0;
+                                this.jump_to_bottom();
+                            },
+                        )
+                        .small(),
+                    )
+                }),
+            )
+            .children(
+                self.history_more
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(false)
+                    .then(|| {
+                        row().justify_center().pb_2().child(
+                            action(
+                                "older",
+                                crate::i18n::tr("加载较早消息"),
+                                Look::Outline,
+                                cx,
+                                move |this, _, _| this.history(id),
+                            )
+                            .small(),
+                        )
+                    }),
+            )
+            .children((!has_log).then(|| self.welcome(room, cx)))
+            .children(self.timeline(
+                cx,
+                log.into_iter().flat_map(|log| log.values()).map(|message| {
+                    let mine = message.sender == state.me;
+                    let can_chat =
+                        room.can_chat && (!room.channel.text_only || self.text_ready == Some(id));
+                    let bubble = if message.recalled {
+                        self.recalled_message_row(id, message, mine, cx)
+                    } else if room.channel.text_only {
+                        self.text_channel_message_row(id, message, mine, can_chat, cx)
+                    } else {
+                        self.channel_message_row(id, message, mine, can_chat, cx)
+                    };
+                    let animate = !message.recalled
+                        && self.motion.is_live_message(
+                            message.client_id,
+                            self.profile.preferences.page_animations,
+                        );
+                    (
+                        message.sent_at,
+                        animate_message_bubble(
+                            bubble,
+                            animate.then_some(("msg-anim", message.client_id.as_u128() as usize)),
+                            mine,
+                            room.channel.text_only,
+                        ),
+                    )
+                }),
+            ))
+            .children(
+                self.pending
+                    .iter()
+                    .filter(|(_, pending)| pending.channel == Some(id))
+                    .map(|(pending_id, pending)| {
+                        let animate = self
+                            .motion
+                            .is_live_message(*pending_id, self.profile.preferences.page_animations);
+                        let row = if room.channel.text_only {
+                            self.pending_text_post_row(*pending_id, pending)
+                        } else {
+                            self.pending_bubble_row(*pending_id, pending)
+                        };
+                        animate_message_bubble(
+                            row,
+                            animate.then_some(("msg-anim", pending_id.as_u128() as usize)),
+                            true,
+                            room.channel.text_only,
+                        )
+                    }),
+            );
+        let msg_list_el = if room.channel.text_only {
+            msg_list
+                .test_support()
+                .context_menu(move |menu, w, cx| {
+                    menus::text_channel_feed_menu(menu, &feed_model, id, w, cx)
+                })
+                .into_any_element()
+        } else {
+            msg_list.into_any_element()
+        };
         let feed = column()
             .id("message-feed")
             .test_support()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(
-                self.message_list()
-                    .children(
-                        self.history_more
-                            .get(&id)
-                            .copied()
-                            .unwrap_or(false)
-                            .then(|| {
-                                row().justify_center().pb_2().child(
-                                    action(
-                                        "older",
-                                        crate::i18n::tr("加载较早消息"),
-                                        Look::Outline,
-                                        cx,
-                                        move |this, _, _| this.history(id),
-                                    )
-                                    .small(),
-                                )
-                            }),
-                    )
-                    .children((!has_log).then(|| self.welcome(room, cx)))
-                    .children(self.timeline(
-                        cx,
-                        log.into_iter().flat_map(|log| log.values()).map(|message| {
-                            let mine = message.sender == state.me;
-                            let bubble = chat_bubble(
-                                &message.name,
-                                &message.text,
-                                local_time(message.sent_at),
-                                mine,
-                                false,
-                                false,
-                            );
-                            let animate = self.motion.is_live_channel_message(
-                                message.id,
-                                self.profile.preferences.page_animations,
-                            );
-                            (
-                                message.sent_at,
-                                animate_message_bubble(
-                                    bubble,
-                                    animate.then_some(("msg-bubble-anim", message.id as usize)),
-                                    mine,
-                                ),
-                            )
-                        }),
-                    ))
-                    .children(
-                        self.pending
-                            .iter()
-                            .filter(|(_, pending)| pending.channel == Some(id))
-                            .map(|(pending_id, pending)| {
-                                let animate = self.profile.preferences.page_animations;
-                                animate_message_bubble(
-                                    pending_bubble(pending),
-                                    animate.then_some((
-                                        "pending-msg-anim",
-                                        pending_id.as_u128() as usize,
-                                    )),
-                                    true,
-                                )
-                            }),
-                    ),
-            )
+            .child(msg_list_el)
             .children(self.jump_to_latest(cx))
+            .children(
+                self.text_error
+                    .as_ref()
+                    .filter(|_| room.channel.text_only && self.text_ready != Some(id))
+                    .map(|err| {
+                        row()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .child(
+                                secondary(crate::i18n::system(err))
+                                    .flex_1()
+                                    .text_color(rgb(RED)),
+                            )
+                            .child(
+                                action(
+                                    "retry-text",
+                                    crate::i18n::tr("重试"),
+                                    Look::Outline,
+                                    cx,
+                                    move |this, _, _| this.change_text(None),
+                                )
+                                .small(),
+                            )
+                    }),
+            )
             .child(self.composer(
                 room.can_chat && (!room.channel.text_only || self.text_ready == Some(id)),
                 if !room.channel.text_only && !state.chat.voice {
                     crate::i18n::tr("服主未开启语音频道文字")
                 } else if room.channel.text_only && self.text_ready != Some(id) {
-                    crate::i18n::tr("正在同步，请稍候或重新打开频道")
+                    if self.text_error.is_some() {
+                        crate::i18n::tr("频道同步失败")
+                    } else {
+                        crate::i18n::tr("正在同步，请稍候或重新打开频道")
+                    }
                 } else {
                     crate::i18n::tr("当前角色无法在这个频道发消息")
                 },
@@ -3450,6 +3711,10 @@ impl Workspace {
 
     fn welcome(&self, room: &ChannelView, cx: &Context<Self>) -> Div {
         if room.channel.text_only {
+            let loading = self.text_ready != Some(room.channel.id)
+                && self
+                    .text_loading
+                    .is_some_and(|(channel, _)| channel == room.channel.id);
             return column()
                 .gap_2()
                 .p_3()
@@ -3460,7 +3725,11 @@ impl Workspace {
                         .child(room.channel.name.clone()),
                 )
                 .child(secondary(room.channel.description.clone()))
-                .child(secondary(crate::i18n::tr("暂无频道消息")));
+                .child(secondary(if loading {
+                    crate::i18n::tr("正在同步频道消息…")
+                } else {
+                    crate::i18n::tr("暂无频道消息")
+                }));
         }
         let title = localized!("已加入 {}", "Joined {}", room.channel.name);
         let mode = if !room.can_speak || self.me().is_some_and(|m| m.server_muted) {
@@ -3587,11 +3856,11 @@ impl Workspace {
             .filter(|member| member.room == Some(room) || is_text);
         let roster = column()
             .id("channel-members")
-            .test_support()
             .w(px(MEMBER_PANE_WIDTH))
             .flex_shrink_0()
             .min_h_0()
-            .overflow_y_scroll()
+            .smooth_list(self, "channel-members", cx)
+            .test_support()
             .border_l_1()
             .border_color(rgb(LINE))
             .bg(rgb(WASH))
@@ -3623,6 +3892,12 @@ impl Workspace {
                 };
                 row()
                     .id(SharedString::from(format!("roster-member-{}", member.id)))
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(format!("{} · {}", member.name, member_caption(member)))
+                    .accessibility_id(format!("roster-member-{}", member.id))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(|style| style.border_1().border_color(rgb(BLUE)))
                     .gap_2()
                     .rounded_md()
                     .px_2()
@@ -3652,7 +3927,8 @@ impl Workspace {
                     .context_menu(move |menu, w, cx| {
                         menus::member_menu(menu, &model, &menu_peer, w, cx)
                     })
-            }));
+            }))
+            .children(is_text.then(|| self.offline_rows(cx)).flatten());
         animate_slide_left(
             roster,
             self.motion
@@ -3673,7 +3949,7 @@ impl Workspace {
                         localized!("{} 条新消息", "{} new messages", self.new_below),
                         Look::Soft,
                         cx,
-                        |this, _, _| this.jump_to_bottom(),
+                        |this, _, _| this.smooth_jump_to_bottom(),
                     )
                     .icon(IconName::ArrowDown)
                     .small(),
@@ -3687,13 +3963,812 @@ impl Workspace {
         })
     }
 
-    fn message_list(&self) -> Stateful<Div> {
+    /// Both text and media rows share the same left-aligned Discord author gutter,
+    /// reading edge, and timestamp.
+    pub(crate) fn channel_post(&self, sender: &str, name: &str, at: i64, body: Div) -> Div {
+        let compact = self.profile.preferences.compact;
+        let size = if compact { 30. } else { 38. };
+        let mine = self.me().is_some_and(|s| s.id == sender);
+        let picture = self.discord_avatar(sender, name, size);
+        row()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .flex_shrink_0()
+            .gap_3()
+            .px_2()
+            .py(px(if compact { 2. } else { 5. }))
+            .rounded_md()
+            .hover(|v| v.bg(rgb(0xf0f4fa)))
+            .child(picture)
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if mine { BLUE } else { INK }))
+                                    .child(name.to_string()),
+                            )
+                            .child(
+                                secondary(local_time(at))
+                                    .text_color(rgb(DIM))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+
+    fn discord_avatar(&self, sender: &str, name: &str, size: f32) -> AnyElement {
+        self.member(sender)
+            .map(|m| self.avatars.member(m, size))
+            .unwrap_or_else(|| avatar(name, BLUE_BG, BLUE, size).into_any_element())
+    }
+
+    fn discord_reply_strip(
+        &self,
+        channel: ChannelId,
+        msg_id: i64,
+        reply: &MessageReply,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let target_id = reply.id;
+        let recalled = reply.recalled
+            || self
+                .messages
+                .get(&channel)
+                .and_then(|log| log.get(&target_id))
+                .is_some_and(|m| m.recalled);
+        let excerpt = if recalled {
+            crate::i18n::tr("原消息已撤回").to_owned()
+        } else {
+            reply.excerpt.clone()
+        };
+        let indent = if compact { 14. } else { 18. };
+        row()
+            .id(("reply-quote", msg_id as usize))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .pl(px(indent))
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.jump_to_message(channel, target_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(if compact { 20. } else { 24. }))
+                    .h(px(10.))
+                    .mt(px(4.))
+                    .border_l_2()
+                    .border_t_2()
+                    .border_color(rgb(TREE_LINE))
+                    .rounded_tl(px(6.))
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .flex_shrink_0()
+                    .child(reply.name.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(excerpt),
+            )
+            .into_any_element()
+    }
+
+    fn text_channel_message_row(
+        &self,
+        channel: ChannelId,
+        message: &Message,
+        mine: bool,
+        can_chat: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let compact = self.profile.preferences.compact;
+        let size = if compact { 30. } else { 38. };
+        let msg_id = message.id;
+        let group_name = SharedString::from(format!("msg-row-{msg_id}"));
+        let picture = self.discord_avatar(&message.sender, &message.name, size);
+        let can_recall = self.can_recall_message(channel, message);
+        let highlighted = self
+            .highlight_message
+            .is_some_and(|(ch, id, _)| ch == channel && id == msg_id);
+        let reply_el = message
+            .reply
+            .as_ref()
+            .map(|reply| self.discord_reply_strip(channel, msg_id, reply, compact, cx));
+        let model = cx.weak_entity();
+        let copy_text = message.text.clone();
+        let reply_msg = message.clone();
+        let quick_actions = row()
+            .absolute()
+            .right_2()
+            .top_1()
+            .gap_0p5()
+            .px_1()
+            .py(px(2.))
+            .rounded_md()
+            .bg(rgb(PAPER))
+            .border_1()
+            .border_color(rgb(LINE))
+            .opacity(0.)
+            .group_hover(group_name.clone(), |s| s.opacity(1.))
+            .children(can_chat.then(|| {
+                Button::new(("msg-quick-reply", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Quote, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("引用回复"))
+                    .tooltip(crate::i18n::tr("引用回复"))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.start_reply(channel, &reply_msg, w, cx);
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                Button::new(("msg-quick-copy", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Copy, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("复制消息"))
+                    .tooltip(crate::i18n::tr("复制消息"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        this.notice = Some(crate::i18n::tr("已复制消息").into());
+                        cx.notify();
+                    })),
+            )
+            .children(can_recall.then(|| {
+                Button::new(("msg-quick-recall", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Undo2, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("撤回消息"))
+                    .tooltip(crate::i18n::tr("撤回消息"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.recall_message(channel, msg_id);
+                        cx.notify();
+                    }))
+            }));
+        let post_row = row()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_3()
+            .child(picture)
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if mine { BLUE } else { INK }))
+                                    .child(message.name.clone()),
+                            )
+                            .child(
+                                secondary(local_time(message.sent_at))
+                                    .text_color(rgb(DIM))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("channel-text", msg_id as usize))
+                            .test_support()
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(format!("{} · {}", message.name, message.text))
+                            .min_w_0()
+                            .text_size(px(15.))
+                            .text_color(rgb(INK))
+                            .cursor_text()
+                            .child(
+                                gpui_kit::base::SelectableText::new(
+                                    ("channel-text-sel", msg_id as usize),
+                                    message.text.clone(),
+                                )
+                                .selection_color(rgba(0x235fce38).into()),
+                            ),
+                    ),
+            );
+        div().w_full().min_w_0().child(
+            column()
+                .id(("message-row", msg_id as usize))
+                .group(group_name)
+                .test_support()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .px_2()
+                .py(px(if compact { 2. } else { 5. }))
+                .rounded_md()
+                .when(highlighted, |v| v.bg(rgb(0xe8f1ff)))
+                .hover(|v| v.bg(rgb(0xf0f4fa)))
+                .children(reply_el)
+                .child(post_row)
+                .child(quick_actions)
+                .context_menu(move |menu, w, cx| {
+                    menus::message_menu(menu, &model, channel, msg_id, w, cx)
+                }),
+        )
+    }
+
+    fn pending_text_post_row(&self, id: Uuid, pending: &PendingText) -> Div {
+        let compact = self.profile.preferences.compact;
+        let size = if compact { 30. } else { 38. };
+        let error = pending.error.is_some();
+        let (sender_id, name) = self
+            .me()
+            .map(|me| (me.id.as_str(), me.name.as_str()))
+            .unwrap_or(("", crate::i18n::tr("我")));
+        let detail = pending.error.as_ref().map_or_else(
+            || crate::i18n::tr("发送中…").into(),
+            |e| crate::i18n::system(e),
+        );
+        let picture = self.discord_avatar(sender_id, name, size);
+        let indent = if compact { 14. } else { 18. };
+        let reply_el = pending.reply.as_ref().map(|reply| {
+            row()
+                .w_full()
+                .min_w_0()
+                .pl(px(indent))
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(if compact { 20. } else { 24. }))
+                        .h(px(10.))
+                        .mt(px(4.))
+                        .border_l_2()
+                        .border_t_2()
+                        .border_color(rgb(TREE_LINE))
+                        .rounded_tl(px(6.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MUTED))
+                        .flex_shrink_0()
+                        .child(reply.name.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .child(reply.excerpt.clone()),
+                )
+        });
+        column()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .px_2()
+            .py(px(if compact { 2. } else { 5. }))
+            .rounded_md()
+            .children(reply_el)
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_3()
+                    .child(picture)
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(BLUE))
+                                            .child(name.to_owned()),
+                                    )
+                                    .child(
+                                        secondary(detail)
+                                            .text_color(rgb(if error { RED } else { DIM }))
+                                            .flex_shrink_0(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pending-text-{id}")))
+                                    .min_w_0()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(if error { RED } else { MUTED }))
+                                    .child(pending.text.clone()),
+                            ),
+                    ),
+            )
+    }
+
+    fn message_avatar(&self, sender: &str, name: &str, mine: bool, size: f32) -> AnyElement {
+        self.member(sender)
+            .map(|m| self.avatars.member(m, size))
+            .unwrap_or_else(|| {
+                avatar(
+                    name,
+                    if mine { BLUE_BG } else { CLOUD },
+                    if mine { BLUE } else { MUTED },
+                    size,
+                )
+                .into_any_element()
+            })
+    }
+
+    fn recalled_message_row(
+        &self,
+        channel: ChannelId,
+        message: &Message,
+        mine: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let msg_id = message.id;
+        let text = if message.recalled_by_admin {
+            crate::i18n::tr("管理员撤回了一条消息").to_owned()
+        } else if mine {
+            crate::i18n::tr("你撤回了一条消息").to_owned()
+        } else {
+            localized!("{} 撤回了一条消息", "{} recalled a message", message.name)
+        };
+        let can_reedit = mine && self.recalled_drafts.contains_key(&(channel, msg_id));
+        let model = cx.weak_entity();
+        row().w_full().justify_center().py_1().child(
+            row()
+                .id(("channel-recalled", msg_id as usize))
+                .test_support()
+                .gap_1p5()
+                .px_3()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgb(WASH))
+                .border_1()
+                .border_color(rgb(0xe5ecf4))
+                .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(text))
+                .children(can_reedit.then(|| {
+                    Button::new(("reedit-recalled", msg_id as usize))
+                        .ghost()
+                        .xsmall()
+                        .px_1()
+                        .h(px(18.))
+                        .text_color(rgb(BLUE))
+                        .label(crate::i18n::tr("重新编辑"))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.reedit_recalled(channel, msg_id, w, cx);
+                            cx.notify();
+                        }))
+                }))
+                .context_menu(move |menu, w, cx| {
+                    menus::message_menu(menu, &model, channel, msg_id, w, cx)
+                }),
+        )
+    }
+
+    fn channel_message_row(
+        &self,
+        channel: ChannelId,
+        message: &Message,
+        mine: bool,
+        can_chat: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let msg_id = message.id;
+        let group_name = SharedString::from(format!("msg-row-{msg_id}"));
+        let detail = local_time(message.sent_at);
+        let user_avatar = self.message_avatar(&message.sender, &message.name, mine, 32.);
+        let can_recall = self.can_recall_message(channel, message);
+        let highlighted = self
+            .highlight_message
+            .is_some_and(|(ch, id, _)| ch == channel && id == msg_id);
+        let reply_el = message
+            .reply
+            .as_ref()
+            .map(|reply| self.reply_quote_card(channel, msg_id, reply, mine, cx));
+        let model = cx.weak_entity();
+        let bubble = chat_bubble(
+            ("channel-text", msg_id as usize),
+            ("channel-text-sel", msg_id as usize),
+            &message.name,
+            &message.text,
+            detail,
+            mine,
+            false,
+            false,
+            reply_el,
+        );
+        let copy_text = message.text.clone();
+        let reply_msg = message.clone();
+        let quick_actions = row()
+            .gap_0p5()
+            .px_1()
+            .py(px(2.))
+            .rounded_md()
+            .bg(rgb(PAPER))
+            .border_1()
+            .border_color(rgb(LINE))
+            .opacity(0.)
+            .group_hover(group_name.clone(), |s| s.opacity(1.))
+            .children(can_chat.then(|| {
+                Button::new(("msg-quick-reply", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Quote, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("引用回复"))
+                    .tooltip(crate::i18n::tr("引用回复"))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.start_reply(channel, &reply_msg, w, cx);
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                Button::new(("msg-quick-copy", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Copy, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("复制消息"))
+                    .tooltip(crate::i18n::tr("复制消息"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        this.notice = Some(crate::i18n::tr("已复制消息").into());
+                        cx.notify();
+                    })),
+            )
+            .children(can_recall.then(|| {
+                Button::new(("msg-quick-recall", msg_id as usize))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Undo2, MUTED, 13.))
+                    .accessibility_label(crate::i18n::tr("撤回消息"))
+                    .tooltip(crate::i18n::tr("撤回消息"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.recall_message(channel, msg_id);
+                        cx.notify();
+                    }))
+            }));
+        let bubble_with_actions = if mine {
+            row()
+                .items_end()
+                .gap_1p5()
+                .child(quick_actions)
+                .child(bubble)
+        } else {
+            row()
+                .items_end()
+                .gap_1p5()
+                .child(bubble)
+                .child(quick_actions)
+        };
+        let meta = bubble_meta(&message.name, local_time(message.sent_at), mine, false);
+        let stack = column()
+            .min_w_0()
+            .gap_1()
+            .when(mine, |col| col.items_end())
+            .child(meta)
+            .child(bubble_with_actions);
+        let row_body = if mine {
+            row()
+                .w_full()
+                .justify_end()
+                .items_start()
+                .gap_2p5()
+                .px_2()
+                .py_0p5()
+                .rounded_lg()
+                .when(highlighted, |el| el.bg(rgb(0xe8f1ff)))
+                .child(stack)
+                .child(user_avatar)
+        } else {
+            row()
+                .w_full()
+                .items_start()
+                .gap_2p5()
+                .px_2()
+                .py_0p5()
+                .rounded_lg()
+                .when(highlighted, |el| el.bg(rgb(0xe8f1ff)))
+                .child(user_avatar)
+                .child(stack)
+        };
+        div().w_full().min_w_0().child(
+            row_body
+                .id(("message-row", msg_id as usize))
+                .group(group_name)
+                .test_support()
+                .context_menu(move |menu, w, cx| {
+                    menus::message_menu(menu, &model, channel, msg_id, w, cx)
+                }),
+        )
+    }
+
+    fn direct_message_row(
+        &self,
+        peer: &MemberId,
+        message: &DirectMessage,
+        detail: String,
+        mine: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let msg_id = message.id;
+        let peer_id = peer.clone();
+        let model = cx.weak_entity();
+        let user_avatar = self.message_avatar(&message.sender, &message.sender_name, mine, 32.);
+        let bubble = chat_bubble(
+            SharedString::from(format!("direct-text-{msg_id}")),
+            SharedString::from(format!("direct-text-sel-{msg_id}")),
+            &message.sender_name,
+            &message.text,
+            detail.clone(),
+            mine,
+            false,
+            false,
+            None,
+        );
+        let meta = bubble_meta(&message.sender_name, detail, mine, false);
+        let stack = column()
+            .min_w_0()
+            .gap_1()
+            .when(mine, |col| col.items_end())
+            .child(meta)
+            .child(bubble);
+        let row_body = if mine {
+            row()
+                .w_full()
+                .justify_end()
+                .items_start()
+                .gap_2p5()
+                .px_2()
+                .py_0p5()
+                .child(stack)
+                .child(user_avatar)
+        } else {
+            row()
+                .w_full()
+                .items_start()
+                .gap_2p5()
+                .px_2()
+                .py_0p5()
+                .child(user_avatar)
+                .child(stack)
+        };
+        div().w_full().min_w_0().child(
+            row_body
+                .id(SharedString::from(format!("direct-row-{msg_id}")))
+                .test_support()
+                .context_menu(move |menu, w, cx| {
+                    menus::direct_message_menu(menu, &model, peer_id.clone(), msg_id, w, cx)
+                }),
+        )
+    }
+
+    fn direct_letter_row(
+        &self,
+        peer: &MemberId,
+        letter: &pigeon_protocol::Letter,
+        cx: &Context<Self>,
+    ) -> Div {
+        let letter_id = letter.id;
+        let peer_id = peer.clone();
+        let model = cx.weak_entity();
+        let detail = format!(
+            "{}  {}",
+            local_time(letter.sent_at),
+            crate::i18n::tr("离线留言")
+        );
+        let user_avatar = self.message_avatar(&letter.sender, &letter.name, false, 32.);
+        let bubble = chat_bubble(
+            SharedString::from(format!("letter-text-{letter_id}")),
+            SharedString::from(format!("letter-text-sel-{letter_id}")),
+            &letter.name,
+            &letter.text,
+            detail.clone(),
+            false,
+            false,
+            false,
+            None,
+        );
+        let meta = bubble_meta(&letter.name, detail, false, false);
+        let stack = column().min_w_0().gap_1().child(meta).child(bubble);
+        let row_body = row()
+            .w_full()
+            .items_start()
+            .gap_2p5()
+            .px_2()
+            .py_0p5()
+            .child(user_avatar)
+            .child(stack);
+        div().w_full().min_w_0().child(
+            row_body
+                .id(SharedString::from(format!("letter-row-{letter_id}")))
+                .test_support()
+                .context_menu(move |menu, w, cx| {
+                    menus::direct_letter_menu(menu, &model, peer_id.clone(), letter_id, w, cx)
+                }),
+        )
+    }
+
+    fn pending_bubble_row(&self, id: Uuid, pending: &PendingText) -> Div {
+        let error = pending.error.is_some();
+        let (sender_id, name) = self
+            .me()
+            .map(|me| (me.id.as_str(), me.name.as_str()))
+            .unwrap_or(("", crate::i18n::tr("我")));
+        let detail = pending.error.as_ref().map_or_else(
+            || crate::i18n::tr("发送中…").into(),
+            |e| crate::i18n::system(e),
+        );
+        let user_avatar = self.message_avatar(sender_id, name, true, 32.);
+        let reply_el = pending
+            .reply
+            .as_ref()
+            .map(|reply| static_reply_quote_card(reply, !error));
+        let bubble = chat_bubble(
+            SharedString::from(format!("pending-text-{id}")),
+            SharedString::from(format!("pending-text-sel-{id}")),
+            name,
+            &pending.text,
+            detail.clone(),
+            true,
+            true,
+            error,
+            reply_el,
+        );
+        let meta = bubble_meta(name, detail, true, error);
+        let stack = column()
+            .min_w_0()
+            .gap_1()
+            .items_end()
+            .child(meta)
+            .child(bubble);
+        row()
+            .w_full()
+            .justify_end()
+            .items_start()
+            .gap_2p5()
+            .px_2()
+            .py_0p5()
+            .child(stack)
+            .child(user_avatar)
+    }
+
+    fn reply_quote_card(
+        &self,
+        channel: ChannelId,
+        msg_id: i64,
+        reply: &MessageReply,
+        on_blue: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let target_id = reply.id;
+        let recalled = reply.recalled
+            || self
+                .messages
+                .get(&channel)
+                .and_then(|log| log.get(&target_id))
+                .is_some_and(|m| m.recalled);
+        let excerpt = if recalled {
+            crate::i18n::tr("原消息已撤回").to_owned()
+        } else {
+            reply.excerpt.clone()
+        };
+        let (bg_color, bar_color, name_color, body_color) = if on_blue {
+            (
+                rgba(0xffffff24),
+                rgba(0xffffffb8),
+                rgba(0xffffffef),
+                rgba(0xffffffcc),
+            )
+        } else {
+            (
+                rgba(0x235fce14),
+                rgba(0x235fceaa),
+                rgba(0x172641ee),
+                rgba(0x53657fee),
+            )
+        };
+        row()
+            .id(("reply-quote", msg_id as usize))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .mb_1()
+            .rounded_md()
+            .bg(bg_color)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.jump_to_message(channel, target_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(2.5))
+                    .self_stretch()
+                    .rounded_full()
+                    .bg(bar_color)
+                    .flex_shrink_0(),
+            )
+            .child(
+                column()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(name_color)
+                            .truncate()
+                            .child(reply.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(body_color)
+                            .truncate()
+                            .child(excerpt),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn message_list(&self, cx: &Context<Self>) -> Stateful<Div> {
         column()
             .id("messages")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .smooth_list(self, "messages", cx)
             .gap(px(if self.profile.preferences.compact {
                 4.
             } else {
@@ -3828,6 +4903,56 @@ impl Workspace {
                     ))
             }))
             .children(self.inline_drafts(cx))
+            .children(
+                enabled
+                    .then(|| self.active_reply().cloned())
+                    .flatten()
+                    .map(|reply| {
+                        row()
+                            .id("reply-preview-bar")
+                            .test_support()
+                            .px_4()
+                            .py_1p5()
+                            .gap_2()
+                            .bg(rgb(WASH))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .child(icon(IconName::Quote, BLUE, 14.))
+                            .child(
+                                div()
+                                    .w(px(2.5))
+                                    .h(px(16.))
+                                    .rounded_full()
+                                    .bg(rgb(BLUE))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(BLUE))
+                                    .flex_shrink_0()
+                                    .child(localized!("回复 {}", "Replying to {}", reply.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(reply.excerpt),
+                            )
+                            .child(icon_action(
+                                "cancel-reply",
+                                crate::i18n::tr("取消引用"),
+                                IconName::X,
+                                false,
+                                cx,
+                                |this, _, _| this.clear_reply(),
+                            ))
+                    }),
+            )
             .child(view)
     }
 
@@ -4387,25 +5512,40 @@ where
     }
 }
 
-fn animate_message_bubble<I>(element: Div, id: Option<I>, mine: bool) -> AnyElement
+fn animate_message_bubble<I>(element: Div, id: Option<I>, mine: bool, flat_post: bool) -> AnyElement
 where
     I: Into<ElementId>,
 {
     match id {
         Some(id) => {
-            let x_offset = if mine { 12. } else { -10. };
-            let y_offset = if mine { 14. } else { 10. };
-            element
-                .relative()
-                .with_animation(
-                    id,
-                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                    move |el, p| {
-                        let remain = 1. - p;
-                        el.top(px(y_offset * remain))
-                            .left(px(x_offset * remain))
-                            .opacity(0.18 + 0.82 * p)
-                    },
+            let x_offset = if flat_post {
+                0.
+            } else if mine {
+                4.
+            } else {
+                -4.
+            };
+            let y_offset = 6.;
+            // Keep the direct child of `message_list` completely fixed in layout
+            // so animating `.top(...)` never alters `ScrollHandle::max_offset()`
+            // while `Scrolling` smoothly eases `offset.y` in exact lockstep.
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    element.relative().with_animation(
+                        id,
+                        Animation::new(Duration::from_millis(
+                            crate::scrolling::MESSAGE_SCROLL_DURATION_MS,
+                        ))
+                        .with_easing(ease_out_quint()),
+                        move |el, p| {
+                            let remain = 1. - p;
+                            el.top(px(y_offset * remain))
+                                .when(x_offset != 0., |el| el.left(px(x_offset * remain)))
+                                .opacity(0.25 + 0.75 * p)
+                        },
+                    ),
                 )
                 .into_any_element()
         }
@@ -4464,7 +5604,22 @@ pub(crate) fn badge(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
-pub(crate) fn field_view(label: &str, input: Input) -> Div {
+fn unread_pill(count: usize) -> Div {
+    row()
+        .flex_shrink_0()
+        .min_w(px(16.))
+        .h(px(16.))
+        .px(px(4.5))
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(0x7c8b9e))
+        .text_color(rgb(PAPER))
+        .text_size(px(10.))
+        .line_height(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(corner_badge_text(count))
+}
+pub(crate) fn field_view(label: &str, input: impl IntoElement) -> Div {
     column()
         .gap_1()
         .child(
@@ -4697,35 +5852,41 @@ pub(crate) fn card() -> Div {
 }
 
 pub(crate) fn panel_scroll(
+    ws: &Workspace,
     id: &'static str,
     label: &'static str,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
-    main_panel().id(id).overflow_y_scroll().gap_4().p_5().child(
-        row()
-            .gap_3()
-            .child(
-                action(
-                    "back-to-chat",
-                    crate::i18n::tr("返回"),
-                    Look::Outline,
-                    cx,
-                    |this, _, _| {
-                        this.open_community();
-                        this.confirm = None;
-                        this.notice = None;
-                    },
+    main_panel()
+        .id(id)
+        .smooth_list(ws, id, cx)
+        .gap_4()
+        .p_5()
+        .child(
+            row()
+                .gap_3()
+                .child(
+                    action(
+                        "back-to-chat",
+                        crate::i18n::tr("返回"),
+                        Look::Outline,
+                        cx,
+                        |this, _, _| {
+                            this.open_community();
+                            this.confirm = None;
+                            this.notice = None;
+                        },
+                    )
+                    .icon(IconName::ArrowLeft)
+                    .small(),
                 )
-                .icon(IconName::ArrowLeft)
-                .small(),
-            )
-            .child(
-                div()
-                    .text_size(px(22.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(label),
-            ),
-    )
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(label),
+                ),
+        )
 }
 
 pub(crate) fn empty_state(symbol: IconName, headline: &'static str, detail: &'static str) -> Div {
@@ -4791,47 +5952,19 @@ pub(crate) fn message_line(name: &str, text: &str, detail: String, mine: bool) -
                         )
                         .child(secondary(detail)),
                 )
-                .child(div().text_size(px(14.)).child(text.to_owned())),
+                .child(
+                    div()
+                        .id("result-text")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(format!("{name} · {text}"))
+                        .text_size(px(14.))
+                        .child(text.to_owned()),
+                ),
         )
 }
 
-fn chat_bubble(
-    name: &str,
-    text: &str,
-    detail: String,
-    mine: bool,
-    pending: bool,
-    error: bool,
-) -> Div {
-    let user_avatar = avatar(
-        name,
-        if mine { BLUE_BG } else { CLOUD },
-        if mine { BLUE } else { MUTED },
-        32.,
-    );
-    let (bubble_bg, bubble_border, bubble_fg) = if error {
-        (RED_BG, 0xf2b5be, RED)
-    } else if pending {
-        (0xe8f1ff, 0xadc8fb, INK)
-    } else if mine {
-        (BLUE, 0x1e55bd, PAPER)
-    } else {
-        (CLOUD, 0xe1e9f4, INK)
-    };
-    let bubble = div()
-        .px_3()
-        .py_2()
-        .max_w(px(520.))
-        .rounded(px(14.))
-        .when(mine, |b| b.rounded_tr(px(4.)))
-        .when(!mine, |b| b.rounded_tl(px(4.)))
-        .bg(rgb(bubble_bg))
-        .border_1()
-        .border_color(rgb(bubble_border))
-        .text_size(px(14.))
-        .text_color(rgb(bubble_fg))
-        .child(text.to_owned());
-    let meta = if mine {
+fn bubble_meta(name: &str, detail: String, mine: bool, error: bool) -> Div {
+    if mine {
         row()
             .gap_2()
             .child(
@@ -4858,48 +5991,110 @@ fn chat_bubble(
                     .child(name.to_owned()),
             )
             .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(detail))
-    };
-    let stack = column()
-        .min_w_0()
-        .gap_1()
-        .when(mine, |col| col.items_end())
-        .child(meta)
-        .child(bubble);
-    if mine {
-        row()
-            .w_full()
-            .justify_end()
-            .items_start()
-            .gap_2p5()
-            .px_2()
-            .py_0p5()
-            .child(stack)
-            .child(user_avatar)
-    } else {
-        row()
-            .w_full()
-            .items_start()
-            .gap_2p5()
-            .px_2()
-            .py_0p5()
-            .child(user_avatar)
-            .child(stack)
     }
 }
 
-fn pending_bubble(pending: &PendingText) -> Div {
-    let error = pending.error.is_some();
-    chat_bubble(
-        crate::i18n::tr("我"),
-        &pending.text,
-        pending.error.as_ref().map_or_else(
-            || crate::i18n::tr("等待服务器确认").into(),
-            |e| crate::i18n::system(e),
-        ),
-        true,
-        true,
-        error,
-    )
+fn static_reply_quote_card(reply: &MessageReply, on_soft_blue: bool) -> AnyElement {
+    let (bg_color, bar_color, name_color, body_color) = if on_soft_blue {
+        (
+            rgba(0x235fce16),
+            rgba(0x235fceaa),
+            rgba(0x172641ee),
+            rgba(0x53657fee),
+        )
+    } else {
+        (
+            rgba(0xa8334014),
+            rgba(0xa83340aa),
+            rgba(0xa83340ee),
+            rgba(0xa83340cc),
+        )
+    };
+    row()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .mb_1()
+        .rounded_md()
+        .bg(bg_color)
+        .child(
+            div()
+                .w(px(2.5))
+                .self_stretch()
+                .rounded_full()
+                .bg(bar_color)
+                .flex_shrink_0(),
+        )
+        .child(
+            column()
+                .min_w_0()
+                .flex_1()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(name_color)
+                        .truncate()
+                        .child(reply.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(body_color)
+                        .truncate()
+                        .child(reply.excerpt.clone()),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_bubble(
+    id: impl Into<ElementId>,
+    selection_id: impl Into<ElementId>,
+    name: &str,
+    text: &str,
+    detail: String,
+    mine: bool,
+    pending: bool,
+    error: bool,
+    reply: Option<AnyElement>,
+) -> impl IntoElement {
+    let (bubble_bg, bubble_border, bubble_fg, sel_bg) = if error {
+        (RED_BG, 0xf2b5be, RED, rgba(0xa8334038))
+    } else if pending {
+        (0xe8f1ff, 0xadc8fb, INK, rgba(0x235fce38))
+    } else if mine {
+        (BLUE, 0x1e55bd, PAPER, rgba(0xffffff55))
+    } else {
+        (CLOUD, 0xe1e9f4, INK, rgba(0x235fce38))
+    };
+    column()
+        .id(id)
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(format!("{name} · {detail} · {text}"))
+        .px_3()
+        .py_2()
+        .max_w(px(520.))
+        .rounded(px(14.))
+        .when(mine, |b| b.rounded_tr(px(4.)))
+        .when(!mine, |b| b.rounded_tl(px(4.)))
+        .bg(rgb(bubble_bg))
+        .border_1()
+        .border_color(rgb(bubble_border))
+        .text_size(px(14.))
+        .text_color(rgb(bubble_fg))
+        .children(reply)
+        .child(
+            div().min_w_0().cursor_text().child(
+                gpui_kit::base::SelectableText::new(selection_id, text.to_owned())
+                    .selection_color(sel_bg.into()),
+            ),
+        )
 }
 
 #[cfg(test)]
@@ -4945,9 +6140,11 @@ mod transition_tests {
         motion.note_message_sent(true);
         assert!(motion.send_revision(true).unwrap() > send1);
 
-        motion.note_channel_message(42, true);
-        assert!(motion.is_live_channel_message(42, true));
-        assert!(!motion.is_live_channel_message(42, false));
-        assert!(!motion.is_live_channel_message(99, true));
+        let id_a = uuid::Uuid::new_v4();
+        let id_b = uuid::Uuid::new_v4();
+        motion.note_live_message(id_a, true);
+        assert!(motion.is_live_message(id_a, true));
+        assert!(!motion.is_live_message(id_a, false));
+        assert!(!motion.is_live_message(id_b, true));
     }
 }

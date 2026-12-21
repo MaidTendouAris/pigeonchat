@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::Handle,
@@ -23,7 +23,7 @@ pub enum LinkEvent {
     TrustRequired(String),
     PinMismatch { expected: String, received: String },
     Closed(String),
-    Online(Snapshot),
+    Online(Snapshot, ServerBuild),
     Files(crate::transfer::Transfers),
     Progress(crate::transfer::Progress),
     ChannelUnavailable,
@@ -43,7 +43,7 @@ pub struct NetworkStats {
 pub struct Link {
     commands: mpsc::Sender<(Uuid, Command)>,
     pub outgoing_audio: mpsc::Sender<Voice>,
-    pub incoming_audio: mpsc::Receiver<Voice>,
+    incoming_audio: Option<mpsc::Receiver<Voice>>,
     pub events: mpsc::Receiver<LinkEvent>,
     stop: Option<oneshot::Sender<()>>,
     auto_reconnect: Arc<AtomicBool>,
@@ -79,7 +79,6 @@ impl Link {
                 identity,
                 pin,
                 commands: command_rx,
-                voice: voice_rx,
                 player: play_tx,
                 events: events_tx,
                 room: options.initial_channel,
@@ -93,13 +92,13 @@ impl Link {
             };
             tokio::select! {
                 _ = stopped => {},
-                _ = worker.run() => {},
+                _ = worker.run(voice_rx) => {},
             };
         });
         Self {
             commands: command_tx,
             outgoing_audio: voice_tx,
-            incoming_audio: play_rx,
+            incoming_audio: Some(play_rx),
             events: events_rx,
             stop: Some(stop),
             auto_reconnect,
@@ -108,6 +107,15 @@ impl Link {
 
     pub fn request(&self, id: Uuid, command: Command) -> bool {
         self.commands.try_send((id, command)).is_ok()
+    }
+
+    /// Transfer the only receiver to the audio worker for this connection.
+    pub fn take_incoming_audio(&mut self) -> Option<mpsc::Receiver<Voice>> {
+        self.incoming_audio.take()
+    }
+
+    pub fn worker_stopped(&self) -> bool {
+        self.commands.is_closed() && self.events.is_empty()
     }
 
     pub fn set_auto_reconnect(&self, enabled: bool) {
@@ -123,13 +131,64 @@ impl Drop for Link {
     }
 }
 
+// QUIC keep-alives and voice datagrams can continue while the ordered control
+// stream is stuck. Only matching command results prove both directions work.
+struct ControlHealth {
+    last_ack: Instant,
+    outstanding: BTreeMap<Uuid, Instant>,
+    probe: Option<Uuid>,
+}
+
+impl ControlHealth {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_ack: now,
+            outstanding: BTreeMap::new(),
+            probe: None,
+        }
+    }
+
+    fn sent(&mut self, id: Uuid, now: Instant) {
+        self.outstanding.entry(id).or_insert(now);
+    }
+
+    fn acknowledge(&mut self, id: Uuid, now: Instant) -> bool {
+        if self.outstanding.remove(&id).is_some() {
+            self.last_ack = now;
+        }
+        if self.probe == Some(id) {
+            self.probe = None;
+            return true;
+        }
+        false
+    }
+
+    fn tick(&mut self, now: Instant) -> anyhow::Result<Option<Uuid>> {
+        anyhow::ensure!(
+            !self
+                .outstanding
+                .values()
+                .any(|sent| now.duration_since(*sent) >= Duration::from_secs(10)),
+            "控制请求超时，连接已失去响应"
+        );
+        if self.outstanding.is_empty()
+            && now.duration_since(self.last_ack) >= Duration::from_secs(6)
+        {
+            let id = Uuid::new_v4();
+            self.probe = Some(id);
+            self.sent(id, now);
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+}
+
 struct Worker {
     address: String,
     name: String,
     identity: Identity,
     pin: Option<String>,
     commands: mpsc::Receiver<(Uuid, Command)>,
-    voice: mpsc::Receiver<Voice>,
     player: mpsc::Sender<Voice>,
     events: mpsc::Sender<LinkEvent>,
     room: Option<ChannelId>,
@@ -143,9 +202,10 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(&mut self) {
+    async fn run(&mut self, mut voice: mpsc::Receiver<Voice>) {
         let _ = self.events.send(LinkEvent::Connecting).await;
         let mut delay = 1;
+        let mut retrying = false;
         loop {
             let failure = match Peer::connect_with_session(
                 &self.address,
@@ -160,7 +220,23 @@ impl Worker {
                 Ok((mut peer, mut state)) => {
                     delay = 1;
                     match self.restore(&mut peer, &mut state).await {
-                        Ok(()) => self.live(&mut peer, state).await,
+                        Ok(()) => {
+                            // Commands queued on the previous connection must never execute
+                            // against the replacement session (including voice and file actions).
+                            if retrying {
+                                while let Ok((id, _)) = self.commands.try_recv() {
+                                    let _ = self
+                                        .events
+                                        .send(LinkEvent::Control(ServerFrame::Result {
+                                            id,
+                                            error: Some("连接中断，操作未发送，请重试".into()),
+                                        }))
+                                        .await;
+                                }
+                            }
+                            while voice.try_recv().is_ok() {}
+                            self.live(&mut peer, state, &mut voice).await
+                        }
                         Err(error) => classify(&peer.connection, error),
                     }
                 }
@@ -182,6 +258,7 @@ impl Worker {
             if self.events.send(event).await.is_err() || !retry {
                 break;
             }
+            retrying = true;
             tokio::time::sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(10);
         }
@@ -222,25 +299,51 @@ impl Worker {
             )
             .await?;
         }
-        while self.voice.try_recv().is_ok() {}
         Ok(())
     }
 
-    async fn live(&mut self, peer: &mut Peer, state: Snapshot) -> ConnectError {
+    async fn live(
+        &mut self,
+        peer: &mut Peer,
+        state: Snapshot,
+        voice: &mut mpsc::Receiver<Voice>,
+    ) -> ConnectError {
         let connection = peer.connection.clone();
-        let result = self.exchange(peer, state).await;
+        // Keep servicing both media directions even while the GUI event queue
+        // or a reliable stream write is blocked. Drop both futures on reconnect.
+        let (route, media_route) = tokio::sync::watch::channel(self.media_route(state.epoch));
+        let player = self.player.clone();
+        let result = tokio::select! {
+            result = self.exchange(peer, state, route) => result,
+            result = media(&connection, voice, player, media_route) => result,
+        };
         match result {
             Ok(()) => ConnectError::Rejected("连接已关闭".into()),
             Err(error) => classify(&connection, error),
         }
     }
 
-    async fn exchange(&mut self, peer: &mut Peer, state: Snapshot) -> anyhow::Result<()> {
+    fn media_route(&self, epoch: RoomEpoch) -> MediaRoute {
+        MediaRoute {
+            listen: self.room.is_some() && !self.deafened,
+            mic_muted: self.mic_muted,
+            epoch,
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        peer: &mut Peer,
+        state: Snapshot,
+        route: tokio::sync::watch::Sender<MediaRoute>,
+    ) -> anyhow::Result<()> {
         self.pending_password = None;
         let mut epoch = state.epoch;
         let me = state.me.clone();
         let supported = state.files.is_some();
-        self.events.send(LinkEvent::Online(state)).await?;
+        self.events
+            .send(LinkEvent::Online(state, peer.server_build.clone()))
+            .await?;
         if std::mem::take(&mut self.room_unavailable) {
             self.events.send(LinkEvent::ChannelUnavailable).await?;
         }
@@ -264,7 +367,9 @@ impl Worker {
                 }))
                 .await?;
         }
+        let mut health = ControlHealth::new(Instant::now());
         let mut latency = tokio::time::interval(Duration::from_secs(1));
+        latency.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let mut incoming = std::pin::pin!(receive::<ServerFrame>(&mut peer.recv_stream));
             let frame = loop {
@@ -290,26 +395,27 @@ impl Worker {
                             Command::SetAudio { mic_muted, deafened } => {
                                 self.mic_muted = *mic_muted;
                                 self.deafened = *deafened;
+                                route.send_replace(self.media_route(epoch));
                             }
                             Command::SetServerPassword { password } => {
                                 self.pending_password = Some((id, password.clone()));
                             }
                             _ => {}
                         }
+                        // File requests run on a separate queue with their own deadlines.
+                        if !matches!(command,Command::Files{..}) {
+                            health.sent(id, Instant::now());
+                        }
                         timed(send(&mut peer.send_stream, &ClientFrame::Request { id, command })).await?;
                     }
-                    datagram = peer.connection.read_datagram() => {
-                        if let Some(voice) = Voice::decode(datagram?) && self.room.is_some() && voice.epoch == epoch && !self.deafened {
-                            let _ = self.player.try_send(voice);
-                        }
-                    }
-                    voice = self.voice.recv() => {
-                        let Some(voice) = voice else { return Ok(()) };
-                        if self.room.is_some() && voice.epoch == epoch && !self.mic_muted && !self.deafened {
-                            let _ = peer.connection.send_datagram(voice.encode());
-                        }
-                    }
                     _ = latency.tick() => {
+                        if let Some(id)=health.tick(Instant::now())? {
+                            // Reaffirm our current flags using the idempotent v2 operation.
+                            // No snapshot is broadcast when they have not changed.
+                            timed(send(&mut peer.send_stream, &ClientFrame::Request {
+                                id, command: Command::SetAudio { mic_muted:self.mic_muted, deafened:self.deafened }
+                            })).await?;
+                        }
                         let stats = peer.connection.stats();
                         files.network(&stats);
                         let _ = self.events.try_send(LinkEvent::Network(NetworkStats {
@@ -327,11 +433,15 @@ impl Worker {
                 ServerFrame::Snapshot { state } => {
                     self.room = state.room;
                     epoch = state.epoch;
+                    route.send_replace(self.media_route(epoch));
                     if let Some(member) = state.members.iter().find(|member| member.id == me) {
                         self.name.clone_from(&member.name);
                     }
                 }
                 ServerFrame::Result { id, error } => {
+                    if health.acknowledge(*id, Instant::now()) {
+                        continue;
+                    }
                     if error.is_some() {
                         files.rejected(*id);
                     }
@@ -370,5 +480,63 @@ impl Worker {
             }
             self.events.send(LinkEvent::Control(frame)).await?;
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MediaRoute {
+    listen: bool,
+    mic_muted: bool,
+    epoch: RoomEpoch,
+}
+
+async fn media(
+    connection: &quinn::Connection,
+    outgoing: &mut mpsc::Receiver<Voice>,
+    player: mpsc::Sender<Voice>,
+    route: tokio::sync::watch::Receiver<MediaRoute>,
+) -> anyhow::Result<()> {
+    loop {
+        tokio::select! {
+            datagram = connection.read_datagram() => {
+                let current = *route.borrow();
+                if let Some(voice) = Voice::decode(datagram?)
+                    && current.listen && voice.epoch == current.epoch {
+                    let _ = player.try_send(voice);
+                }
+            }
+            voice = outgoing.recv() => {
+                let Some(voice) = voice else { return Ok(()) };
+                let current = *route.borrow();
+                if current.listen && !current.mic_muted && voice.epoch == current.epoch {
+                    let _ = connection.send_datagram(voice.encode());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_control_stream_times_out_even_with_unrelated_replies() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut health = ControlHealth::new(start);
+        assert!(health.tick(at(5)).unwrap().is_none());
+        let probe = health.tick(at(6)).unwrap().unwrap();
+        assert!(health.tick(at(12)).unwrap().is_none());
+        assert!(health.acknowledge(probe, at(13)));
+        assert!(health.tick(at(18)).unwrap().is_none());
+        health.sent(Uuid::new_v4(), at(18));
+        let other = Uuid::new_v4();
+        health.sent(other, at(20));
+        assert!(!health.acknowledge(other, at(24)));
+        assert!(health.tick(at(28)).is_err());
+        let mut idle = ControlHealth::new(start);
+        assert!(idle.tick(at(6)).unwrap().is_some());
+        assert!(idle.tick(at(16)).is_err());
     }
 }

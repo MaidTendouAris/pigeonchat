@@ -261,10 +261,42 @@ fn default_device(host: &cpal::Host, input: bool) -> Option<cpal::Device> {
     }
 }
 
-pub fn default_changed(host: &cpal::Host, input: bool, device_id: Option<&str>) -> bool {
+fn default_id(host: &cpal::Host, input: bool) -> Option<String> {
     default_device(host, input)
         .and_then(|device| device.id().ok())
-        .is_some_and(|id| Some(id.to_string().as_str()) != device_id)
+        .map(|id| id.to_string())
+}
+
+pub(super) struct Inventory {
+    pub inputs: Vec<Device>,
+    pub outputs: Vec<Device>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+// Endpoint enumeration touches drivers and can block for multiple audio periods.
+// Own the host on the scanner thread and pass only plain data to the mixer.
+pub(super) fn monitor() -> std::sync::mpsc::Receiver<Inventory> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // Even if enumeration is unavailable, keep the open streams and recovery loop alive.
+    let _ = std::thread::Builder::new()
+        .name("pigeon-audio-devices".into())
+        .spawn(move || {
+            let host = cpal::default_host();
+            loop {
+                let scan = Inventory {
+                    inputs: list(&host, true),
+                    outputs: list(&host, false),
+                    default_input: default_id(&host, true),
+                    default_output: default_id(&host, false),
+                };
+                if tx.send(scan).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+    rx
 }
 
 macro_rules! with_format {
@@ -789,12 +821,11 @@ mod loopback_tests {
         let (mut mic, input) = RingBuffer::new(FRAME_SAMPLES * 6);
         let (output, mut speaker) = RingBuffer::new(FRAME_SAMPLES * 10);
         let (tx, commands) = mpsc::channel();
-        let (_player, incoming) = mpsc::sync_channel(1);
         let (outgoing, mut voice) = tokio::sync::mpsc::channel(128);
         let status = Arc::new(Mutex::new(Status::default()));
         let worker = Worker {
             commands,
-            incoming,
+            incoming: None,
             shared_status: status.clone(),
             shared_route: Arc::new(Mutex::new(Arc::new(Route {
                 epoch: 5,
@@ -813,9 +844,11 @@ mod loopback_tests {
                 output_volume: 50,
                 application_volume: 100,
                 activation_db: -42,
+                receive_agc: true,
                 processing: Default::default(),
             },
         };
+        let route = worker.shared_route.clone();
         tx.send(Command::TestMicrophone(true)).unwrap();
         let task = thread::spawn(move || {
             let streams = Streams {
@@ -895,6 +928,14 @@ mod loopback_tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(!status.lock().unwrap().mic_test.active());
+        assert_eq!(status.lock().unwrap().encoder_kbps, Some(28));
+        // A live channel edit updates the encoder without reattaching the transport.
+        Arc::make_mut(&mut *route.lock().unwrap()).voice_kbps = Some(48);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while status.lock().unwrap().encoder_kbps != Some(48) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
         drop(tx);
         task.join().unwrap();
     }

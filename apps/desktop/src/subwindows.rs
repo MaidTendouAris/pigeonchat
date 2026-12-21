@@ -1,3 +1,4 @@
+mod r2;
 mod server_settings;
 
 use crate::{
@@ -16,6 +17,7 @@ use gpui_kit::{
         Disableable, Sizable, WindowExt as _,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu, PopupMenuItem},
     },
     *,
 };
@@ -24,6 +26,7 @@ use server_settings::{FileTab, ServerSection};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SubWindowKey {
+    Media,
     Member(MemberId),
     ServerSettings,
     Bans,
@@ -36,8 +39,6 @@ pub enum SubWindowKey {
     Bulletin,
     VoiceList,
     Contacts,
-    Inbox,
-    ComposeMail(MemberId),
     Search,
     Transfers,
 }
@@ -45,6 +46,26 @@ pub enum SubWindowKey {
 impl SubWindowKey {
     pub(crate) fn is_server_scoped(&self) -> bool {
         !matches!(self, Self::Contacts)
+    }
+
+    pub(crate) fn size_slot(&self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Member(_) => "member",
+            Self::ServerSettings => "server_settings",
+            Self::Bans => "bans",
+            Self::ChannelInfo(_) => "channel_info",
+            Self::ChannelEditor => "channel_editor",
+            Self::Moderate { .. } => "moderate",
+            Self::Profile(_) => "profile",
+            Self::Poke(_) => "poke",
+            Self::Unlock(_) => "unlock",
+            Self::Bulletin => "bulletin",
+            Self::VoiceList => "voice_list",
+            Self::Contacts => "contacts",
+            Self::Search => "search",
+            Self::Transfers => "transfers",
+        }
     }
 }
 
@@ -62,8 +83,6 @@ pub enum SubWindowKind {
     Bulletin,
     VoiceList,
     Contacts,
-    Inbox,
-    ComposeMail { member: MemberId, name: String },
     Search,
     Transfers,
 }
@@ -86,8 +105,6 @@ impl SubWindowKind {
             Self::Bulletin => SubWindowKey::Bulletin,
             Self::VoiceList => SubWindowKey::VoiceList,
             Self::Contacts => SubWindowKey::Contacts,
-            Self::Inbox => SubWindowKey::Inbox,
-            Self::ComposeMail { member, .. } => SubWindowKey::ComposeMail(member.clone()),
             Self::Search => SubWindowKey::Search,
             Self::Transfers => SubWindowKey::Transfers,
         }
@@ -99,16 +116,14 @@ impl SubWindowKind {
             Self::Transfers => (size(px(780.), px(620.)), size(px(560.), px(440.))),
             Self::ChannelEditor => (size(px(620.), px(660.)), size(px(480.), px(500.))),
             Self::Search => (size(px(640.), px(560.)), size(px(460.), px(400.))),
-            Self::Contacts | Self::Inbox => (size(px(600.), px(520.)), size(px(440.), px(380.))),
+            Self::Contacts => (size(px(600.), px(520.)), size(px(440.), px(380.))),
             Self::Bulletin => (size(px(580.), px(480.)), size(px(440.), px(360.))),
             Self::Member(_) => (size(px(540.), px(600.)), size(px(420.), px(420.))),
             Self::ChannelInfo(_) | Self::VoiceList => {
                 (size(px(560.), px(540.)), size(px(420.), px(400.)))
             }
             Self::Bans => (size(px(560.), px(480.)), size(px(420.), px(340.))),
-            Self::Moderate { .. } | Self::ComposeMail { .. } => {
-                (size(px(500.), px(360.)), size(px(400.), px(280.)))
-            }
+            Self::Moderate { .. } => (size(px(500.), px(360.)), size(px(400.), px(280.))),
             Self::Profile(_) | Self::Poke(_) | Self::Unlock(_) => {
                 (size(px(460.), px(270.)), size(px(380.), px(220.)))
             }
@@ -170,10 +185,6 @@ impl SubWindowKind {
             Self::Bulletin => localized!("服务器公告 · {server}", "Bulletin · {server}"),
             Self::VoiceList => localized!("定向喊话 · {server}", "Whisper · {server}"),
             Self::Contacts => crate::i18n::tr("本机联系人").into(),
-            Self::Inbox => localized!("收件箱 · {server}", "Inbox · {server}"),
-            Self::ComposeMail { name, .. } => {
-                localized!("发送留言 · {name}", "Send Mail · {name}")
-            }
             Self::Search => crate::i18n::tr("搜索频道记录").into(),
             Self::Transfers => crate::i18n::tr("文件与传输").into(),
         }
@@ -182,6 +193,7 @@ impl SubWindowKind {
 
 #[derive(Default)]
 pub(super) struct SubWindowInputs {
+    member_volume: Option<Entity<menus::MemberVolume>>,
     pub(super) owner: Option<Entity<InputState>>,
     pub(super) new_server_password: Option<Entity<InputState>>,
     pub(super) file_value: Option<Entity<InputState>>,
@@ -196,7 +208,6 @@ pub(super) struct SubWindowInputs {
     pub(super) poke: Option<Entity<InputState>>,
     pub(super) unlock: Option<Entity<InputState>>,
     pub(super) announcement: Option<Entity<TextareaState>>,
-    pub(super) mail: Option<Entity<TextareaState>>,
     pub(super) search: Option<Entity<InputState>>,
     pub(super) file_filter: Option<Entity<InputState>>,
     pub(super) file_author: Option<Entity<InputState>>,
@@ -204,12 +215,14 @@ pub(super) struct SubWindowInputs {
 }
 
 pub struct SubWindow {
+    scrolling: crate::scrolling::Scrolling,
     pub(super) workspace: Entity<Workspace>,
     pub(super) main_window: AnyWindowHandle,
     kind: SubWindowKind,
     focus: FocusHandle,
     pub(super) server_section: ServerSection,
     pub(super) file_tab: FileTab,
+    r2: Option<r2::Form>,
     pub(super) inputs: SubWindowInputs,
     synced_channel_rev: usize,
     synced_profile_rev: usize,
@@ -229,6 +242,26 @@ fn sub_input(
             .default_value(value.to_owned())
             .masked(masked)
     })
+}
+
+fn announcement_validation(raw: &str) -> (usize, Option<String>) {
+    use pigeon_protocol::MAX_ANNOUNCEMENT;
+    let text = raw.trim();
+    let count = text.chars().count();
+    let error = if count > MAX_ANNOUNCEMENT {
+        Some(localized!(
+            "文本长度须为 0–{MAX_ANNOUNCEMENT} 字",
+            "Use up to {MAX_ANNOUNCEMENT} characters"
+        ))
+    } else if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        Some(crate::i18n::tr("文本包含无效字符").into())
+    } else {
+        None
+    };
+    (count, error)
 }
 
 fn sub_textarea(
@@ -256,6 +289,30 @@ impl SubWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        let slot = kind.key().size_slot();
+        let (default_size, min_size) = kind.bounds();
+        let ws_bounds = workspace.clone();
+        cx.observe_window_bounds(window, move |_, window, cx| {
+            ws_bounds.update(cx, |ws, _| {
+                ws.capture_subwindow_bounds(slot, default_size, min_size, window);
+            });
+        })
+        .detach();
+        let ws_close = workspace.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = ws_close.update(cx, |ws, _| {
+                ws.capture_subwindow_bounds(slot, default_size, min_size, window);
+                ws.flush_window_bounds();
+            });
+            true
+        });
+        let ws_release = workspace.downgrade();
+        cx.on_release(move |_, cx| {
+            let _ = ws_release.update(cx, |ws, _| {
+                ws.flush_window_bounds();
+            });
+        })
+        .detach();
         let focus = cx.focus_handle();
         let (synced_channel_rev, synced_profile_rev, synced_bulletin_rev) = {
             let ws = workspace.read(cx);
@@ -268,6 +325,9 @@ impl SubWindow {
 
         let mut inputs = SubWindowInputs::default();
         match &kind {
+            SubWindowKind::Member(id) => {
+                inputs.member_volume = Some(menus::MemberVolume::new(&workspace, id, cx));
+            }
             SubWindowKind::ServerSettings => {
                 let owner = sub_input(
                     window,
@@ -319,19 +379,10 @@ impl SubWindow {
                         this.update_ws(cx, |ws, _| {
                             let Some(key) = ws.files.limit else { return };
                             if let Ok(n) = raw.parse::<u32>() {
-                                if ws.files.edit.is_none() {
-                                    ws.files.edit = ws.files.policy.clone();
-                                }
-                                if let Some(p) = &mut ws.files.edit {
-                                    let mut data = serde_json::to_value(&*p).expect("policy");
-                                    data[key] = n.into();
-                                    if let Ok(updated) = serde_json::from_value(data) {
-                                        *p = updated;
-                                    }
-                                }
+                                server_settings::set_policy_key(ws, key, n.into());
                                 ws.files.limit = None;
                             } else {
-                                ws.inform(crate::i18n::tr("请输入正整数").into());
+                                ws.form_error(crate::i18n::tr("请输入正整数").into());
                             }
                         });
                     }
@@ -459,22 +510,19 @@ impl SubWindow {
                     .tools()
                     .map_or("", |t| t.announcement.as_str())
                     .to_owned();
-                inputs.announcement = Some(sub_textarea(
-                    window,
-                    cx,
-                    crate::i18n::tr("输入服务器公告，清空并发布即可撤下"),
-                    &text,
-                    5,
-                ));
-            }
-            SubWindowKind::ComposeMail { .. } => {
-                inputs.mail = Some(sub_textarea(
-                    window,
-                    cx,
-                    crate::i18n::tr("输入留言正文"),
-                    "",
-                    5,
-                ));
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder(crate::i18n::tr("输入服务器公告，清空并发布即可撤下"))
+                        .default_value(text)
+                        .rows(4)
+                });
+                cx.subscribe(&input, |_, _, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                inputs.announcement = Some(input);
             }
             SubWindowKind::Search => {
                 let query = workspace.read(cx).search.query.clone();
@@ -529,19 +577,25 @@ impl SubWindow {
                 | SubWindowKind::ChannelInfo(_)
                 | SubWindowKind::VoiceList
                 | SubWindowKind::Contacts
-                | SubWindowKind::Inbox
                 | SubWindowKind::Transfers
         ) {
             focus.focus(window, cx);
         }
 
+        let file_tab = if workspace.read(cx).tools().is_some_and(|t| t.channel_media) {
+            FileTab::Channels
+        } else {
+            FileTab::default()
+        };
         Self {
+            scrolling: Default::default(),
             workspace,
             main_window,
             kind,
             focus,
             server_section: ServerSection::default(),
-            file_tab: FileTab::default(),
+            file_tab,
+            r2: None,
             inputs,
             synced_channel_rev,
             synced_profile_rev,
@@ -567,6 +621,11 @@ impl SubWindow {
     }
 
     fn sync_revisions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_tab == FileTab::R2 {
+            self.sync_r2(window, cx);
+        } else {
+            self.r2 = None;
+        }
         let ws = self.workspace.read(cx);
         match &self.kind {
             SubWindowKind::ChannelEditor if ws.channel_editor_rev != self.synced_channel_rev => {
@@ -640,7 +699,7 @@ impl SubWindow {
                         .min_w_0()
                         .text_size(px(13.))
                         .text_color(rgb(INK))
-                        .child(notice),
+                        .child(crate::i18n::system(&notice)),
                 )
                 .child(
                     win_action(
@@ -658,7 +717,7 @@ impl SubWindow {
     fn render_member(&self, id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let Some(member) = ws.member(id) else {
-            return sub_scroll("member-away").child(empty_state(
+            return self.sub_scroll("member-away", cx).child(empty_state(
                 IconName::UserRound,
                 crate::i18n::tr("成员已离线"),
                 crate::i18n::tr("该成员当前不在线或已不可见"),
@@ -907,40 +966,12 @@ impl SubWindow {
                     ),
             );
 
-        let mut panel = sub_scroll("member-details").child(summary).child(info);
+        let mut panel = self
+            .sub_scroll("member-details", cx)
+            .child(summary)
+            .child(info);
         if !mine {
-            let active = ws.contact(id).map_or(100, |entry| entry.volume());
-            panel = panel.child(
-                card()
-                    .gap_2()
-                    .child(section_title(
-                        IconName::Volume2,
-                        crate::i18n::tr("本机播放音量"),
-                    ))
-                    .child(row().gap_2().flex_wrap().children(
-                        [25, 50, 75, 100, 125, 150].into_iter().map(|volume| {
-                            let target = id.to_owned();
-                            win_action(
-                                ("member-volume", usize::from(volume)),
-                                format!("{volume}%"),
-                                if volume == active {
-                                    Look::Soft
-                                } else {
-                                    Look::Outline
-                                },
-                                cx,
-                                move |this, _, cx| {
-                                    let target = target.clone();
-                                    this.update_ws(cx, |ws, _| {
-                                        ws.set_member_volume(&target, volume)
-                                    });
-                                },
-                            )
-                            .small()
-                            .disabled(muted)
-                        }),
-                    )),
-            );
+            panel = panel.child(card().child(self.inputs.member_volume.as_ref().unwrap().clone()));
         }
         panel
     }
@@ -948,7 +979,7 @@ impl SubWindow {
     fn render_bans(&self, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let admin = ws.admin();
-        sub_scroll("bans")
+        self.sub_scroll("bans", cx)
             .child(
                 row()
                     .justify_between()
@@ -1027,11 +1058,13 @@ impl SubWindow {
     fn render_channel_info(&self, id: ChannelId, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let Some(view) = ws.channel(id) else {
-            return sub_scroll("channel-unavailable").child(empty_state(
-                IconName::Hash,
-                crate::i18n::tr("频道不可用"),
-                crate::i18n::tr("该频道已被删除或无权查看"),
-            ));
+            return self
+                .sub_scroll("channel-unavailable", cx)
+                .child(empty_state(
+                    IconName::Hash,
+                    crate::i18n::tr("频道不可用"),
+                    crate::i18n::tr("该频道已被删除或无权查看"),
+                ));
         };
         let room = &view.channel;
         let subscribed = ws.shows_channel_members(room.id);
@@ -1060,6 +1093,16 @@ impl SubWindow {
             .child(section_title(IconName::Hash, crate::i18n::tr("频道概览")))
             .child(prop_row(crate::i18n::tr("频道路径"), path))
             .child(prop_row(crate::i18n::tr("频道 ID"), room.id.to_string()))
+            .children((!room.category && !room.text_only).then(|| {
+                prop_row(
+                    crate::i18n::tr("语音码率"),
+                    format!(
+                        "{} kbps",
+                        room.voice_kbps
+                            .unwrap_or(pigeon_protocol::DEFAULT_VOICE_KBPS)
+                    ),
+                )
+            }))
             .child(prop_row(
                 crate::i18n::tr("形态"),
                 if room.category {
@@ -1159,7 +1202,7 @@ impl SubWindow {
                         .small(),
                     )
             }));
-        sub_scroll("channel-info")
+        self.sub_scroll("channel-info", cx)
             .child(summary)
             .child(permissions)
             .child(occupants)
@@ -1314,10 +1357,42 @@ impl SubWindow {
                     )
             }))
             .children((!form.category && !form.text_only).then(|| {
-                field_view(
-                    crate::i18n::tr("人数上限"),
-                    Input::new(self.inputs.capacity.as_ref().unwrap()),
-                )
+                column()
+                    .gap_2()
+                    .child(field_view(
+                        crate::i18n::tr("人数上限"),
+                        Input::new(self.inputs.capacity.as_ref().unwrap()),
+                    ))
+                    .child(field_view(crate::i18n::tr("语音码率"), {
+                        let current = form
+                            .voice_kbps
+                            .unwrap_or(pigeon_protocol::DEFAULT_VOICE_KBPS);
+                        let model = self.workspace.downgrade();
+                        Button::new("voice-bitrate")
+                            .outline()
+                            .label(format!("{current} kbps"))
+                            .icon(icon(IconName::ChevronDown, INK, 15.))
+                            .accessibility_label(crate::i18n::tr("语音码率"))
+                            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                                for &rate in pigeon_protocol::VOICE_KBPS {
+                                    let model = model.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{rate} kbps"))
+                                            .checked(current == rate)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = model.update(cx, |ws, cx| {
+                                                    ws.channel_form.voice_kbps = Some(rate);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            })
+                    }))
+                    .child(secondary(crate::i18n::tr(
+                        "每位发言者的 Opus 目标码率。小队可选 40，带宽紧张时可选 16 或 28。",
+                    )))
             }))
             .child(
                 row()
@@ -1489,7 +1564,7 @@ impl SubWindow {
                 }),
             );
 
-        sub_scroll("channel-editor")
+        self.sub_scroll("channel-editor", cx)
             .child(
                 row()
                     .gap_2()
@@ -1570,14 +1645,16 @@ impl SubWindow {
     fn render_moderate(&self, id: &str, ban: bool, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let Some(member) = ws.member(id).filter(|m| ws.can_manage(m)) else {
-            return sub_scroll("moderation-unavailable").child(empty_state(
-                IconName::Shield,
-                crate::i18n::tr("成员不可管理"),
-                crate::i18n::tr("该成员已离线或权限不足"),
-            ));
+            return self
+                .sub_scroll("moderation-unavailable", cx)
+                .child(empty_state(
+                    IconName::Shield,
+                    crate::i18n::tr("成员不可管理"),
+                    crate::i18n::tr("该成员已离线或权限不足"),
+                ));
         };
         let target = id.to_owned();
-        sub_scroll("confirm-moderation").child(
+        self.sub_scroll("confirm-moderation", cx).child(
             card()
                 .gap_3()
                 .child(
@@ -1651,7 +1728,7 @@ impl SubWindow {
                 crate::i18n::tr("留言可留空。同一服务器上能看到你的成员可以查看此状态。"),
             ),
         };
-        sub_scroll("edit-member-profile").child(
+        self.sub_scroll("edit-member-profile", cx).child(
             card()
                 .gap_3()
                 .child(field_view(
@@ -1685,14 +1762,14 @@ impl SubWindow {
     fn render_poke(&self, id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let Some(member) = ws.member(id).filter(|_| ws.activity_supported()) else {
-            return sub_scroll("poke-unavailable").child(empty_state(
+            return self.sub_scroll("poke-unavailable", cx).child(empty_state(
                 IconName::Bell,
                 crate::i18n::tr("对方当前不可达"),
                 crate::i18n::tr("该成员已离线或服务器不支持戳一戳"),
             ));
         };
         let target = id.to_owned();
-        sub_scroll("poke-member").child(
+        self.sub_scroll("poke-member", cx).child(
             card()
                 .gap_3()
                 .child(prop_row(crate::i18n::tr("收件人"), member.name.clone()))
@@ -1727,7 +1804,7 @@ impl SubWindow {
     fn render_unlock(&self, id: ChannelId, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let title = ws.channel(id).map_or("", |v| v.channel.name.as_str());
-        sub_scroll("unlock-panel").child(
+        self.sub_scroll("unlock-panel", cx).child(
             card()
                 .gap_3()
                 .child(
@@ -1777,53 +1854,97 @@ impl SubWindow {
             .map_or("", |t| t.announcement.as_str())
             .to_owned();
         let reload_text = text.clone();
-        sub_scroll("bulletin")
+        let input = self.inputs.announcement.as_ref().expect("bulletin input");
+        let value = input.read(cx).value().to_string();
+        let (count, error) = announcement_validation(&value);
+        column()
+            .id("bulletin")
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .gap_2()
             .child(
-                card()
-                    .gap_2()
-                    .child(section_title(
-                        IconName::Megaphone,
-                        crate::i18n::tr("当前公告"),
-                    ))
-                    .child(if text.is_empty() {
-                        crate::i18n::tr("暂无公告").to_owned()
-                    } else {
-                        text
-                    }),
+                self.scrolling
+                    .bind(
+                        column().id("bulletin-current").flex_1().min_h_0(),
+                        ("bulletin-current", 0),
+                        self.workspace.read(cx),
+                        cx.entity_id(),
+                    )
+                    .child(
+                        card()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(section_title(
+                                IconName::Megaphone,
+                                crate::i18n::tr("当前公告"),
+                            ))
+                            .child(if text.is_empty() {
+                                crate::i18n::tr("暂无公告").to_owned()
+                            } else {
+                                text
+                            }),
+                    ),
             )
             .children(ws.admin().then(|| {
                 card()
-                    .gap_3()
-                    .child(secondary(crate::i18n::tr(
-                        "所有成员连接后都能看到公告。清空内容并发布即可撤下。",
-                    )))
+                    .flex_shrink_0()
+                    .p_3()
+                    .gap_2()
                     .child(
-                        Textarea::new(self.inputs.announcement.as_ref().unwrap())
+                        row()
+                            .gap_2()
+                            .child(
+                                secondary(error.clone().unwrap_or_else(|| {
+                                    crate::i18n::tr(
+                                        "所有成员连接后都能看到公告。清空内容并发布即可撤下。",
+                                    )
+                                    .into()
+                                }))
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(if error.is_some() { RED } else { MUTED })),
+                            )
+                            .child(
+                                secondary(format!("{count}/{}", pigeon_protocol::MAX_ANNOUNCEMENT))
+                                    .text_color(rgb(if error.is_some() { RED } else { MUTED })),
+                            ),
+                    )
+                    .child(
+                        Textarea::new(input)
+                            .h(px(108.))
                             .aria_label(crate::i18n::tr("公告内容")),
                     )
                     .child(
                         row()
                             .gap_2()
-                            .child(win_action(
-                                "publish",
-                                crate::i18n::tr("发布公告"),
-                                Look::Primary,
-                                cx,
-                                |this, _, cx| {
-                                    let text = this
-                                        .inputs
-                                        .announcement
-                                        .as_ref()
-                                        .map(|i| i.read(cx).value().to_string())
-                                        .unwrap_or_default();
-                                    this.update_ws(cx, |ws, _| {
-                                        ws.request(
-                                            Command::SetAnnouncement { text },
-                                            Some(FollowUp::Announcement),
-                                        );
-                                    });
-                                },
-                            ))
+                            .child(
+                                win_action(
+                                    "publish",
+                                    crate::i18n::tr("发布公告"),
+                                    Look::Primary,
+                                    cx,
+                                    |this, _, cx| {
+                                        let text = this
+                                            .inputs
+                                            .announcement
+                                            .as_ref()
+                                            .map(|i| i.read(cx).value().to_string())
+                                            .unwrap_or_default();
+                                        if announcement_validation(&text).1.is_some() {
+                                            return;
+                                        }
+                                        this.update_ws(cx, |ws, _| {
+                                            ws.notice = None;
+                                            ws.request(
+                                                Command::SetAnnouncement { text },
+                                                Some(FollowUp::Announcement),
+                                            );
+                                        });
+                                    },
+                                )
+                                .disabled(error.is_some()),
+                            )
                             .child(win_action(
                                 "reload-announcement",
                                 crate::i18n::tr("重新载入"),
@@ -1844,7 +1965,7 @@ impl SubWindow {
         let ws = self.workspace.read(cx);
         let (Some(me), Some(tools), Some(state)) = (ws.me(), ws.tools(), ws.snapshot.as_ref())
         else {
-            return sub_scroll("voice-list").child(empty_state(
+            return self.sub_scroll("voice-list", cx).child(empty_state(
                 IconName::Radio,
                 crate::i18n::tr("定向喊话不可用"),
                 crate::i18n::tr("连接支持定向喊话的服务器后可使用"),
@@ -2028,14 +2149,14 @@ impl SubWindow {
                     }),
             );
 
-        sub_scroll("voice-list").child(header).child(list)
+        self.sub_scroll("voice-list", cx).child(header).child(list)
     }
 
     fn render_contacts(&self, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let mut contacts = ws.contacts().into_iter().flatten().collect::<Vec<_>>();
         contacts.sort_by_key(|(id, c)| (!c.favorite, ws.member(id).is_none(), &c.name));
-        sub_scroll("local-contacts")
+        self.sub_scroll("local-contacts", cx)
             .child(secondary(crate::i18n::tr(
                 "收藏、静音与音量随服务器证书保存在本机。右键频道成员可收藏。",
             )))
@@ -2146,198 +2267,6 @@ impl SubWindow {
             }))
     }
 
-    fn render_inbox(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let ws = self.workspace.read(cx);
-        let days = ws.tools().map_or(0, |t| t.mail_days);
-        let can_reply = ws.me().is_some_and(|m| m.role >= Role::Member);
-        sub_scroll("mailbox")
-            .child(secondary(localized!(
-                "已用 {} / 32 · 留言保留 {days} 天，在线私聊不会保存到这里。",
-                "{} / 32 used · Mail expires after {days} days.",
-                ws.letters.len()
-            )))
-            .children(ws.letters.is_empty().then(|| {
-                card()
-                    .child(section_title(IconName::Mail, crate::i18n::tr("暂无留言")))
-                    .child(secondary(if can_reply {
-                        crate::i18n::tr("在私聊窗口点击「留言」，对方离线也能收到。")
-                    } else {
-                        crate::i18n::tr("成为服务器成员后可以发送留言。")
-                    }))
-            }))
-            .children(ws.letters.iter().map(|letter| {
-                let id = letter.id;
-                let sender = letter.sender.clone();
-                let name = letter.name.clone();
-                let confirm = format!("mail-{id}");
-                let armed = ws.confirm.as_ref() == Some(&confirm);
-                card()
-                    .gap_3()
-                    .child(
-                        row()
-                            .gap_2()
-                            .children(
-                                (!letter.read)
-                                    .then(|| badge(crate::i18n::tr("未读"), BLUE, BLUE_BG)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(letter.name.clone()),
-                            )
-                            .child(secondary(local_time(letter.sent_at))),
-                    )
-                    .child(letter.text.clone())
-                    .child(
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .children((!letter.read).then(|| {
-                                win_action(
-                                    ("mail-read", id as usize),
-                                    crate::i18n::tr("标为已读"),
-                                    Look::Soft,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.update_ws(cx, |ws, _| {
-                                            ws.request(
-                                                Command::ReadMail { id },
-                                                Some(FollowUp::Quiet),
-                                            );
-                                        });
-                                    },
-                                )
-                                .small()
-                            }))
-                            .children(can_reply.then(|| {
-                                win_action(
-                                    ("mail-reply", id as usize),
-                                    crate::i18n::tr("回复"),
-                                    Look::Outline,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let sender = sender.clone();
-                                        let name = name.clone();
-                                        this.update_ws(cx, |ws, cx| {
-                                            ws.open_compose_mail_window(sender, name, cx);
-                                        });
-                                    },
-                                )
-                                .small()
-                            }))
-                            .child(
-                                win_action(
-                                    ("mail-delete", id as usize),
-                                    if armed {
-                                        crate::i18n::tr("确认删除")
-                                    } else {
-                                        crate::i18n::tr("删除")
-                                    },
-                                    if armed { Look::Danger } else { Look::Ghost },
-                                    cx,
-                                    move |this, _, cx| {
-                                        let confirm = confirm.clone();
-                                        this.update_ws(cx, |ws, _| {
-                                            if ws.confirm.as_ref() == Some(&confirm) {
-                                                ws.confirm = None;
-                                                ws.request(
-                                                    Command::DeleteMail { id },
-                                                    Some(FollowUp::Quiet),
-                                                );
-                                            } else {
-                                                ws.confirm = Some(confirm);
-                                            }
-                                        });
-                                    },
-                                )
-                                .small(),
-                            )
-                            .children(armed.then(|| {
-                                win_action(
-                                    ("mail-cancel", id as usize),
-                                    crate::i18n::tr("取消"),
-                                    Look::Ghost,
-                                    cx,
-                                    |this, _, cx| {
-                                        this.update_ws(cx, |ws, _| ws.confirm = None);
-                                    },
-                                )
-                                .small()
-                            })),
-                    )
-            }))
-    }
-
-    fn render_compose_mail(&self, id: &str, name: &str, cx: &Context<Self>) -> Stateful<Div> {
-        let ws = self.workspace.read(cx);
-        let target = id.to_owned();
-        let days = ws.tools().map_or(0, |t| t.mail_days);
-        sub_scroll("compose-mail").child(
-            card()
-                .gap_3()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(icon(IconName::Mail, BLUE, 18.))
-                        .child(localized!("收件人 · {name}", "To · {name}")),
-                )
-                .child(secondary(localized!(
-                    "此留言会写入服务器，最多保留 {days} 天。只想在线交谈时请使用私聊。",
-                    "This mail stays on the server for up to {days} days. Use direct messages for live chat."
-                )))
-                .child(
-                    Textarea::new(self.inputs.mail.as_ref().unwrap())
-                        .aria_label(crate::i18n::tr("留言正文"))
-                        .disabled(ws.mail_pending()),
-                )
-                .child(
-                    row().child(
-                        win_action(
-                            "send-mail",
-                            crate::i18n::tr("发送留言"),
-                            Look::Primary,
-                            cx,
-                            move |this, _, cx| {
-                                let target = target.clone();
-                                let text = this
-                                    .inputs
-                                    .mail
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().trim().to_owned())
-                                    .unwrap_or_default();
-                                this.update_ws(cx, |ws, _| {
-                                    if ws.mail_pending() {
-                                        return;
-                                    }
-                                    if !(1..=pigeon_protocol::MAX_TEXT)
-                                        .contains(&text.chars().count())
-                                    {
-                                        ws.inform(crate::i18n::tr("请填写 1–2000 字的留言").into());
-                                        return;
-                                    }
-                                    ws.request(
-                                        Command::SendMail {
-                                            member: target,
-                                            text,
-                                        },
-                                        Some(FollowUp::MailSent),
-                                    );
-                                });
-                            },
-                        )
-                        .disabled(
-                            ws.mail_pending()
-                                || days == 0
-                                || ws.me().is_none_or(|m| m.role < Role::Member),
-                        ),
-                    ),
-                ),
-        )
-    }
-
     fn render_search(&self, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
         let name = ws
@@ -2360,7 +2289,7 @@ impl SubWindow {
                 search.results.len()
             )
         };
-        sub_scroll("search-panel")
+        self.sub_scroll("search-panel", cx)
             .child(
                 card()
                     .gap_2()
@@ -2395,7 +2324,7 @@ impl SubWindow {
             )
             .children(search.results.iter().map(|msg| {
                 let text = msg.text.clone();
-                card().p_3().child(
+                card().id(("search-result", msg.id as usize)).p_3().child(
                     row()
                         .gap_1()
                         .child(div().flex_1().min_w_0().child(message_line(
@@ -2434,7 +2363,7 @@ impl SubWindow {
 
     fn render_transfers(&self, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
-        let mut panel = sub_scroll("transfers");
+        let mut panel = self.sub_scroll("transfers", cx);
         let Some(p) = ws.files.policy.as_ref().filter(|p| p.enabled) else {
             return panel.child(card().child(secondary(
                 ws.file_block().unwrap_or(crate::i18n::tr("文件不可用")),
@@ -2615,10 +2544,6 @@ impl Render for SubWindow {
             SubWindowKind::Bulletin => self.render_bulletin(cx).into_any_element(),
             SubWindowKind::VoiceList => self.render_voice_list(cx).into_any_element(),
             SubWindowKind::Contacts => self.render_contacts(cx).into_any_element(),
-            SubWindowKind::Inbox => self.render_inbox(cx).into_any_element(),
-            SubWindowKind::ComposeMail { member, name } => self
-                .render_compose_mail(member, name, cx)
-                .into_any_element(),
             SubWindowKind::Search => self.render_search(cx).into_any_element(),
             SubWindowKind::Transfers => self.render_transfers(cx).into_any_element(),
         };
@@ -2629,17 +2554,31 @@ impl Render for SubWindow {
             .text_color(rgb(INK))
             .text_size(px(14.))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && !event.is_held
                     && !window.has_active_dialog(cx)
                 {
+                    let slot = this.kind.key().size_slot();
+                    let (default_size, min_size) = this.kind.bounds();
+                    this.workspace.update(cx, |ws, _| {
+                        ws.capture_subwindow_bounds(slot, default_size, min_size, window);
+                        ws.flush_window_bounds();
+                    });
                     window.remove_window();
                     cx.stop_propagation();
                 }
             }))
             .children(self.notice_bar(cx))
             .child(body)
+            .children(
+                self.workspace
+                    .read(cx)
+                    .profile
+                    .preferences
+                    .page_animations
+                    .then(|| self.scrolling.capture(cx.entity_id())),
+            )
     }
 }
 
@@ -2665,15 +2604,18 @@ pub(super) fn win_action(
     }
 }
 
-fn sub_scroll(id: &'static str) -> Stateful<Div> {
-    column()
-        .id(id)
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .overflow_y_scroll()
-        .p_4()
-        .gap_3()
+impl SubWindow {
+    fn sub_scroll(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        self.scrolling
+            .bind(
+                column().id(id).flex_1().min_h_0().min_w_0(),
+                (id, 0),
+                self.workspace.read(cx),
+                cx.entity_id(),
+            )
+            .p_4()
+            .gap_3()
+    }
 }
 
 fn prop_row(label: &'static str, value: String) -> Div {
@@ -2705,11 +2647,7 @@ impl Workspace {
         let (default_size, min_size) = kind.bounds();
         let title = kind.title(self);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                default_size,
-                cx,
-            ))),
+            window_bounds: Some(self.subwindow_bounds(key.size_slot(), default_size, min_size, cx)),
             window_min_size: Some(min_size),
             app_id: Some("PigeonChat".into()),
             ..Default::default()
@@ -2797,6 +2735,7 @@ impl Workspace {
                 .as_ref()
                 .map_or(pigeon_protocol::Access::default(), |room| room.access),
             text_only: room.as_ref().is_some_and(|r| r.text_only),
+            voice_kbps: room.as_ref().and_then(|r| r.voice_kbps),
             category: room.as_ref().map_or(category, |room| room.category),
             lifetime: room
                 .as_ref()
@@ -2863,25 +2802,6 @@ impl Workspace {
     pub fn open_contacts_window(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         self.open_subwindow(SubWindowKind::Contacts, cx);
-    }
-
-    pub fn open_inbox_window(&mut self, cx: &mut Context<Self>) {
-        self.confirm = None;
-        self.notice = None;
-        self.open_subwindow(SubWindowKind::Inbox, cx);
-    }
-
-    pub fn open_compose_mail_window(
-        &mut self,
-        member: MemberId,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mail_pending() {
-            return;
-        }
-        self.notice = None;
-        self.open_subwindow(SubWindowKind::ComposeMail { member, name }, cx);
     }
 
     pub fn open_search_window(&mut self, cx: &mut Context<Self>) {

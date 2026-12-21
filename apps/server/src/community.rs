@@ -82,9 +82,12 @@ pub struct Community {
     locks: HashMap<ChannelId, ServerPassword>,
     channels: BTreeMap<ChannelId, Channel>,
     online: HashMap<MemberId, Session>,
+    draining: bool,
+    directory: Vec<OfflineMember>,
     next_epoch: u64,
     file_revision: u64,
     pub(crate) voice_bytes: [u64; 2],
+    last_voice: Option<Instant>,
 }
 
 struct Session {
@@ -106,6 +109,7 @@ struct Session {
     activity: bool,
     tools: bool,
     files: bool,
+    channel_media: bool,
     priority: bool,
     commander: bool,
     targets: WhisperTargets,
@@ -191,8 +195,11 @@ impl Community {
             name,
             channels,
             online: HashMap::new(),
+            draining: false,
+            directory: Vec::new(),
             file_revision: 0,
             voice_bytes: [0; 2],
+            last_voice: None,
             next_epoch: u64::from_be_bytes(base) >> 2,
         })
     }
@@ -202,12 +209,18 @@ impl Community {
         self.next_epoch
     }
 
+    pub(super) fn drain(&mut self, enabled: bool) -> bool {
+        self.draining = enabled;
+        enabled && self.online.is_empty()
+    }
+
     pub(super) fn admit(
         &mut self,
         credentials: Credentials,
         connection: quinn::Connection,
         outbound: mpsc::Sender<ServerFrame>,
     ) -> Result<u64> {
+        ensure!(!self.draining, "服务器正在维护，请稍后再连接");
         let Credentials {
             id,
             key,
@@ -217,6 +230,7 @@ impl Community {
             initial_channel,
             tools,
             files,
+            channel_media,
             password: _,
         } = credentials;
         ensure!(
@@ -224,6 +238,9 @@ impl Community {
             "服务器人数已满"
         );
         let profile = self.store.enter(&id, &key, &name)?;
+        if self.chat.mail {
+            self.directory = self.store.recent_members()?;
+        }
         let letters = if tools {
             self.store.mailbox(&id)?
         } else {
@@ -277,6 +294,7 @@ impl Community {
                 last_voice_request: None,
                 tools,
                 files,
+                channel_media,
                 priority: false,
                 commander: false,
                 targets: WhisperTargets::default(),
@@ -379,6 +397,15 @@ impl Community {
         }
         Ok(())
     }
+    fn offline(&self, role: Role) -> impl Iterator<Item = &OfflineMember> {
+        self.directory
+            .iter()
+            .filter(move |u| {
+                self.chat.mail && role >= Role::Member && !self.online.contains_key(&u.id)
+            })
+            .take(128)
+    }
+
     fn snapshot(&self, session: &Session) -> Snapshot {
         let role = session.user.role;
         let mut ordered: Vec<_> = self.channels.values().collect();
@@ -426,6 +453,13 @@ impl Community {
         members.sort_by_key(|member| member.voice_id);
         let tools = session.tools.then(|| {
             let mut tools = CommunityTools {
+                sync_history: true,
+                offline: if session.channel_media {
+                    self.offline(role).cloned().collect()
+                } else {
+                    Vec::new()
+                },
+                channel_media: session.channel_media,
                 mail_days: if self.chat.mail {
                     self.store.mail_days()
                 } else {
@@ -1042,6 +1076,11 @@ impl Community {
                 policy.revision += 1;
                 self.store.configure_chat(actor, policy)?;
                 self.chat = policy;
+                self.directory = if policy.mail {
+                    self.store.recent_members()?
+                } else {
+                    Vec::new()
+                };
                 self.index = self.store.text_index()?;
                 self.broadcast_snapshot();
             }
@@ -1171,6 +1210,9 @@ impl Community {
                 let name = name_value(&name, MAX_NAME)?;
                 if who.name != name {
                     self.store.rename(actor, name)?;
+                    if let Some(item) = self.directory.iter_mut().find(|item| item.id == actor) {
+                        item.name = name.into();
+                    }
                     self.online.get_mut(actor).expect("authenticated").user.name = name.into();
                     self.broadcast_snapshot();
                 }
@@ -1236,7 +1278,10 @@ impl Community {
                     self.broadcast_snapshot();
                 }
             }
-            Command::History { channel, before } => {
+            Command::History { channel, before }
+            | Command::SyncHistory {
+                channel, before, ..
+            } => {
                 ensure!(
                     self.readable(role, channel)
                         && (before.is_none() || self.online[actor].reading == Some(channel)),
@@ -1244,23 +1289,54 @@ impl Community {
                 );
                 self.online.get_mut(actor).unwrap().pages.take(12)?;
                 self.page_load.take(120)?;
-                let (messages, more) = self.store.history(channel, before)?;
-                self.budget
-                    .charge(self.chat.out_kbps, page_size(&messages))?;
-                if self.online.get_mut(actor).unwrap().reading.replace(channel) != Some(channel) {
-                    self.file_revision += 1;
-                }
-                self.send_to(
-                    actor,
+                let (mut messages, more) = self.store.history(channel, before)?;
+                let frame = if let Command::SyncHistory { known, .. } = command {
+                    ensure!(
+                        known.len() <= HISTORY_PAGE
+                            && known.iter().all(|tag| files::valid_digest(tag)),
+                        "无效的历史缓存索引"
+                    );
+                    let mut reused = Vec::new();
+                    messages.retain(|m| {
+                        if known.contains(&m.cache_tag()) {
+                            reused.push(m.id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    self.budget.charge(
+                        self.chat.out_kbps,
+                        page_size(&messages) + 128 + reused.len() * 24,
+                    )?;
+                    ServerFrame::HistoryDelta {
+                        request,
+                        channel,
+                        before,
+                        reused,
+                        messages,
+                        more,
+                    }
+                } else {
+                    self.budget
+                        .charge(self.chat.out_kbps, page_size(&messages))?;
                     ServerFrame::History {
                         channel,
                         messages,
                         more,
                         before,
-                    },
-                );
+                    }
+                };
+                if self.online.get_mut(actor).unwrap().reading.replace(channel) != Some(channel) {
+                    self.file_revision += 1;
+                }
+                self.send_to(actor, frame);
             }
-            Command::Say { channel, text } => {
+            Command::Say {
+                channel,
+                text,
+                reply_to,
+            } => {
                 ensure!(
                     self.permitted(role, channel, Action::Chat),
                     "无权向该频道发送消息"
@@ -1284,13 +1360,23 @@ impl Community {
                         })
                         .sum();
                     self.budget.charge(self.chat.out_kbps, cost)?;
-                    if let Some(message) =
-                        self.store.say(actor, &who.name, request, channel, text)?
+                    if let Some(message) = self
+                        .store
+                        .say(actor, &who.name, request, channel, text, reply_to)?
                     {
                         let ids = self.index.entry(channel).or_default();
                         ids.push_back((message.id, message.sent_at));
                         while ids.len() > self.chat.per_channel as usize {
                             ids.pop_front();
+                        }
+                        // The sender has already read their own message; advance their cursor
+                        // immediately so their sidebar never flashes an unread badge.
+                        self.store.mark_read(actor, channel, message.id)?;
+                        if let Some(sender_session) = self.online.get_mut(actor) {
+                            let entry = sender_session.reads.entry(channel).or_insert(0);
+                            if message.id > *entry {
+                                *entry = message.id;
+                            }
                         }
                         for session in self
                             .online
@@ -1344,8 +1430,50 @@ impl Community {
                                 name: who.name.clone(),
                                 text: text.to_owned(),
                                 sent_at,
+                                recalled: false,
+                                recalled_by_admin: false,
+                                reply: None,
                             },
                         });
+                    }
+                }
+            }
+            Command::RecallMessage {
+                channel,
+                message_id,
+            } => {
+                ensure!(
+                    self.readable(role, channel),
+                    "只能在可访问的文字频道中撤回消息"
+                );
+                let Some((sender, sender_role, already_recalled)) =
+                    self.store.message_meta(channel, message_id)?
+                else {
+                    anyhow::bail!("消息不存在或已过期");
+                };
+                ensure!(!already_recalled, "该消息已撤回");
+                let is_self = sender == actor;
+                let by_admin = !is_self;
+                ensure!(
+                    is_self || (role >= Role::Admin && role > sender_role),
+                    "无权撤回此消息"
+                );
+                if self
+                    .store
+                    .recall_message(actor, channel, message_id, by_admin)?
+                {
+                    for session in self
+                        .online
+                        .values()
+                        .filter(|s| self.readable(s.user.role, channel))
+                    {
+                        if session.reading == Some(channel) {
+                            session.send(ServerFrame::MessageRecalled {
+                                channel,
+                                message_id,
+                                by_admin,
+                            });
+                        }
                     }
                 }
             }
@@ -1402,7 +1530,8 @@ impl Community {
                 let text = text_value(&text, 1, self.chat.characters as usize)?;
                 self.budget
                     .charge(self.chat.out_kbps, (text.len() + 512) * 2)?;
-                let known = self.online[actor].contacts.contains(&member)
+                let known = self.offline(role).any(|entry| entry.id == member)
+                    || self.online[actor].contacts.contains(&member)
                     || self.online.get(&member).is_some_and(|other| {
                         other.tools
                             && self.can_see_member(role, other.user.room)
@@ -1416,6 +1545,11 @@ impl Community {
                 ensure!(known, "只能向可见成员或已有会话的联系人留言");
                 self.store
                     .send_mail(actor, &who.name, &member, text, request)?;
+                self.online
+                    .get_mut(actor)
+                    .expect("authenticated")
+                    .contacts
+                    .insert(member.clone());
                 if self.online.get(&member).is_some_and(|other| other.tools) {
                     self.send_to(
                         &member,
@@ -1488,6 +1622,7 @@ impl Community {
                 description,
                 category,
                 text_only,
+                voice_kbps,
             } => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
                 if let Some(id) = channel {
@@ -1532,6 +1667,19 @@ impl Community {
                 let text_only = text_only
                     .or_else(|| existing.map(|c| c.text_only))
                     .unwrap_or(false);
+                ensure!(
+                    voice_kbps.is_none() || (!text_only && !category),
+                    "仅语音频道可设置语音码率"
+                );
+                ensure!(
+                    voice_kbps.is_none_or(|rate| VOICE_KBPS.contains(&rate)),
+                    "请选择有效的语音码率档位"
+                );
+                let voice_kbps = (!text_only && !category).then(|| {
+                    voice_kbps
+                        .or_else(|| existing.and_then(|room| room.voice_kbps))
+                        .unwrap_or(DEFAULT_VOICE_KBPS)
+                });
                 ensure!(
                     existing.is_none_or(|c| c.text_only == text_only),
                     "不能更改已有频道的语音或文字类型"
@@ -1608,6 +1756,7 @@ impl Community {
                     description,
                     category,
                     text_only,
+                    voice_kbps,
                     position,
                 };
                 let lock = match (password, proof) {
@@ -1720,11 +1869,16 @@ impl Community {
                 let other = self.moderator(&who, &member)?;
                 let reason = text_value(&reason, 0, 80)?;
                 self.store.ban(actor, &member, &other.name, reason)?;
+                self.directory.retain(|item| item.id != member);
                 self.eject(&member, &format!("此身份已被封禁。{reason}"));
             }
             Command::Unban { member } => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
                 self.store.unban(actor, role, &member)?;
+                if self.chat.mail {
+                    self.directory = self.store.recent_members()?;
+                    self.broadcast_snapshot();
+                }
                 self.send_to(
                     actor,
                     ServerFrame::Bans {
@@ -1842,6 +1996,11 @@ impl Community {
         }
     }
 
+    pub fn voice_active(&self) -> bool {
+        self.last_voice
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+
     pub fn relay(&mut self, actor: &str, voice_id: u64, mut frame: Voice) {
         let Some(session) = self.online.get_mut(actor) else {
             return;
@@ -1877,6 +2036,7 @@ impl Community {
             return;
         }
         self.voice_bytes[0] += frame.opus.len() as u64 + 20;
+        self.last_voice = Some(Instant::now());
         frame.speaker |= voice_id;
         for target in self.online.values() {
             if target.user.voice_id == voice_id || target.user.deafened {
@@ -1968,6 +2128,7 @@ impl Community {
                         session: s.user.voice_id,
                         reading: s.reading,
                         files: s.files,
+                        channel_media: s.channel_media,
                         name: s.user.name.clone(),
                         role,
                         room,

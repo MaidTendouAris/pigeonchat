@@ -1,5 +1,5 @@
 use crate::{
-    view::{BLUE, DIM, icon, role_name},
+    view::{BLUE, DIM, column, icon, role_name, row, secondary},
     workspace::{FollowUp, ProfileField, Workspace},
 };
 use gpui_kit::{
@@ -8,10 +8,12 @@ use gpui_kit::{
         Sizable,
         button::{Button, ButtonVariants},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        slider::{Slider, SliderEvent, SliderState},
     },
     *,
 };
 use pigeon_protocol::{ChannelId, ChannelOrder, Command, MemberId, Role};
+use uuid::Uuid;
 
 fn item(
     model: &WeakEntity<Workspace>,
@@ -342,6 +344,102 @@ pub fn channel_menu(
     menu
 }
 
+/// Shared by the member context menu and the member details window.
+pub(super) struct MemberVolume {
+    workspace: WeakEntity<Workspace>,
+    member: MemberId,
+    state: Entity<SliderState>,
+    dragging: bool,
+}
+
+impl MemberVolume {
+    pub(super) fn new(workspace: &Entity<Workspace>, id: &str, cx: &mut App) -> Entity<Self> {
+        let volume = workspace.read(cx).contact(id).map_or(100, |c| c.volume());
+        cx.new(|cx| {
+            let state = cx.new(|_| {
+                SliderState::new()
+                    .min(0.)
+                    .max(300.)
+                    .step(1.)
+                    .default_value(f32::from(volume))
+            });
+            cx.subscribe(&state, |this: &mut Self, _, event, cx| {
+                let value = match event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start().round() as u16,
+                };
+                this.dragging = matches!(event, SliderEvent::Change(_));
+                let _ = this.workspace.update(cx, |ws, cx| {
+                    if this.dragging {
+                        if let Some(member) = ws.member(&this.member) {
+                            ws.audio.preview_member_volume(member.voice_id, value);
+                        }
+                    } else {
+                        ws.set_member_volume(&this.member, value);
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            })
+            .detach();
+            cx.observe(workspace, |_, _, cx| cx.notify()).detach();
+            cx.on_release(|this: &mut Self, cx| {
+                if this.dragging {
+                    let _ = this.workspace.update(cx, |ws, _| ws.refresh_audio());
+                }
+            })
+            .detach();
+            Self {
+                workspace: workspace.downgrade(),
+                member: id.to_owned(),
+                state,
+                dragging: false,
+            }
+        })
+    }
+}
+
+impl Render for MemberVolume {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let contact = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).contact(&self.member).cloned())
+            .unwrap_or_default();
+        if !self.dragging && self.state.read(cx).value().start() != f32::from(contact.volume()) {
+            self.state.update(cx, |s, cx| {
+                s.set_value(f32::from(contact.volume()), window, cx)
+            });
+        }
+        let label = crate::i18n::tr("本机播放音量");
+        let value = self.state.read(cx).value().start();
+        column()
+            .id("member-volume-control")
+            .w_full()
+            .py_1()
+            .gap_1()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                row()
+                    .justify_between()
+                    .child(label)
+                    .child(secondary(format!("{value:.0}%"))),
+            )
+            .child(
+                div().id("member-volume").w_full().child(
+                    Slider::new(&self.state)
+                        .accessibility_label(label)
+                        .disabled(contact.muted),
+                ),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .child(secondary("0%"))
+                    .child(secondary("300%")),
+            )
+    }
+}
+
 pub fn member_menu(
     menu: PopupMenu,
     model: &WeakEntity<Workspace>,
@@ -472,9 +570,6 @@ pub fn member_menu(
     let poke = member.id.clone();
     let mute = member.id.clone();
     let locally_muted = workspace.locally_muted(id);
-    let chosen_volume = workspace.contact(id).map_or(100, |entry| entry.volume());
-    let volume_model = model.clone();
-    let volume_member = member.id.clone();
     let moderator = workspace.can_manage(member);
     let mut destinations = Vec::new();
     if moderator {
@@ -568,30 +663,11 @@ pub fn member_menu(
             IconName::VolumeX,
             move |this, _, _| this.toggle_member_mute(&mute),
         ))
-        .submenu_with_icon(
-            Some(icon(IconName::Volume2, DIM, 15.)),
-            crate::i18n::tr("本机播放音量"),
-            window,
-            cx,
-            move |menu, _, _| {
-                [25, 50, 75, 100, 125, 150]
-                    .into_iter()
-                    .fold(menu, |menu, volume| {
-                        let id = volume_member.clone();
-                        menu.item(
-                            item(
-                                &volume_model,
-                                format!("{volume}%"),
-                                IconName::Volume,
-                                move |this, _, _| {
-                                    this.set_member_volume(&id, volume);
-                                },
-                            )
-                            .checked(volume == chosen_volume),
-                        )
-                    })
-            },
-        );
+        .item({
+            let volume = MemberVolume::new(&entity, id, cx);
+            PopupMenuItem::element(move |_, _| div().w(px(196.)).child(volume.clone()))
+                .accessibility_label(crate::i18n::tr("本机播放音量"))
+        });
     if moderator {
         menu = menu.separator();
         if !destinations.is_empty() {
@@ -726,6 +802,453 @@ fn menu_button(id: &'static str, label: &'static str) -> Button {
         .small()
         .accessibility_label(label)
         .tooltip(label)
+}
+
+pub fn message_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    channel: ChannelId,
+    message_id: i64,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx)
+        .trim()
+        .to_owned();
+    let workspace = entity.read(cx);
+    let Some(message) = workspace
+        .messages
+        .get(&channel)
+        .and_then(|log| log.get(&message_id))
+        .cloned()
+    else {
+        return menu;
+    };
+    if message.recalled {
+        let can_reedit = workspace
+            .recalled_drafts
+            .contains_key(&(channel, message_id));
+        if can_reedit {
+            return menu.item(item(
+                model,
+                crate::i18n::tr("重新编辑"),
+                IconName::Pencil,
+                move |this, w, cx| this.reedit_recalled(channel, message_id, w, cx),
+            ));
+        }
+        return menu;
+    }
+    let mine = workspace.me().is_some_and(|me| me.id == message.sender);
+    let sender_online = workspace.member(&message.sender).is_some();
+    let can_chat = workspace.channel(channel).is_some_and(|v| v.can_chat)
+        && (!workspace
+            .channel(channel)
+            .is_some_and(|v| v.channel.text_only)
+            || workspace.text_ready == Some(channel));
+    let can_recall = workspace.can_recall_message(channel, &message);
+
+    let mut menu = menu;
+    if !selected.is_empty() {
+        let chosen = selected.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("复制选中文本"),
+            IconName::Copy,
+            move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
+                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+            },
+        ));
+    }
+    let full_text = message.text.clone();
+    menu = menu.item(item(
+        model,
+        crate::i18n::tr("复制消息"),
+        IconName::Copy,
+        move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
+            this.notice = Some(crate::i18n::tr("已复制消息").into());
+        },
+    ));
+    if can_chat {
+        let reply_msg = message.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("引用回复"),
+            IconName::Quote,
+            move |this, w, cx| this.start_reply(channel, &reply_msg, w, cx),
+        ));
+        if !mine {
+            let mention_name = message.name.clone();
+            menu = menu.item(item(
+                model,
+                localized!("@提及 {}", "@Mention {}", message.name),
+                IconName::UserRound,
+                move |this, w, cx| this.mention_member(&mention_name, w, cx),
+            ));
+        }
+    }
+    if sender_online {
+        let info_id = message.sender.clone();
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("查看发送者信息"),
+            IconName::Info,
+            move |this, _, cx| this.show_member(info_id.clone(), cx),
+        ));
+        if !mine {
+            let dm_id = message.sender.clone();
+            menu = menu.item(item(
+                model,
+                crate::i18n::tr("发送私聊"),
+                IconName::MessagesSquare,
+                move |this, w, cx| this.open_direct(dm_id.clone(), w, cx),
+            ));
+        }
+    } else if !mine
+        && workspace.can_offline_direct()
+        && workspace.can_reach_offline(&message.sender)
+    {
+        let dm_id = message.sender.clone();
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("发送私聊"),
+            IconName::MessagesSquare,
+            move |this, w, cx| this.open_direct(dm_id.clone(), w, cx),
+        ));
+    }
+    if can_recall {
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("撤回消息"),
+            IconName::Undo2,
+            move |this, _, _| this.recall_message(channel, message_id),
+        ));
+    }
+    menu
+}
+
+pub fn direct_message_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    peer: MemberId,
+    message_id: Uuid,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx)
+        .trim()
+        .to_owned();
+    let workspace = entity.read(cx);
+    let Some(message) = workspace
+        .private
+        .get(&peer)
+        .and_then(|thread| thread.messages.iter().find(|m| m.id == message_id))
+        .cloned()
+    else {
+        return menu;
+    };
+    let can_chat = workspace.can_message_peer(&peer);
+    let mut menu = menu;
+    if !selected.is_empty() {
+        let chosen = selected.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("复制选中文本"),
+            IconName::Copy,
+            move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
+                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+            },
+        ));
+    }
+    let full_text = message.text.clone();
+    menu = menu.item(item(
+        model,
+        crate::i18n::tr("复制消息"),
+        IconName::Copy,
+        move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
+            this.notice = Some(crate::i18n::tr("已复制消息").into());
+        },
+    ));
+    if can_chat {
+        let name = message.sender_name.clone();
+        let text = message.text.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("引用回复"),
+            IconName::Quote,
+            move |this, w, cx| this.quote_direct_text(&name, &text, w, cx),
+        ));
+    }
+    if workspace.member(&message.sender).is_some() {
+        let sender_id = message.sender.clone();
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("查看发送者信息"),
+            IconName::Info,
+            move |this, _, cx| this.show_member(sender_id.clone(), cx),
+        ));
+    }
+    menu
+}
+
+pub fn direct_letter_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    peer: MemberId,
+    letter_id: i64,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx)
+        .trim()
+        .to_owned();
+    let workspace = entity.read(cx);
+    let Some(letter) = workspace
+        .letters
+        .iter()
+        .find(|l| l.id == letter_id)
+        .cloned()
+    else {
+        return menu;
+    };
+    let can_chat = workspace.can_message_peer(&peer);
+    let mut menu = menu;
+    if !selected.is_empty() {
+        let chosen = selected.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("复制选中文本"),
+            IconName::Copy,
+            move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
+                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+            },
+        ));
+    }
+    let full_text = letter.text.clone();
+    menu = menu.item(item(
+        model,
+        crate::i18n::tr("复制消息"),
+        IconName::Copy,
+        move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
+            this.notice = Some(crate::i18n::tr("已复制消息").into());
+        },
+    ));
+    if can_chat {
+        let name = letter.name.clone();
+        let text = letter.text.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("引用回复"),
+            IconName::Quote,
+            move |this, w, cx| this.quote_direct_text(&name, &text, w, cx),
+        ));
+    }
+    if workspace.member(&letter.sender).is_some() {
+        let sender_id = letter.sender.clone();
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("查看发送者信息"),
+            IconName::Info,
+            move |this, _, cx| this.show_member(sender_id.clone(), cx),
+        ));
+    }
+    menu.separator().item(item(
+        model,
+        crate::i18n::tr("删除离线留言"),
+        IconName::Trash,
+        move |this, _, _| this.delete_offline_letter(letter_id),
+    ))
+}
+
+pub fn text_channel_feed_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    channel: ChannelId,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx)
+        .trim()
+        .to_owned();
+    let workspace = entity.read(cx);
+    let Some(view) = workspace.channel(channel) else {
+        return menu;
+    };
+    let mut menu = menu;
+    if !selected.is_empty() {
+        let chosen = selected.clone();
+        menu = menu
+            .item(item(
+                model,
+                crate::i18n::tr("复制选中文本"),
+                IconName::Copy,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
+                    this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+                },
+            ))
+            .separator();
+    }
+    menu = menu.label(format!("# {}", view.channel.name));
+    if workspace.can_search() {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("搜索频道记录"),
+            IconName::Search,
+            |this, _, cx| this.open_search_window(cx),
+        ));
+    }
+    if workspace.file_block().is_none() {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("发送附件…"),
+            IconName::Paperclip,
+            |this, w, cx| this.pick_files(w, cx),
+        ));
+    }
+    menu = menu
+        .item(item(
+            model,
+            crate::i18n::tr("文件与传输记录"),
+            IconName::FolderOpen,
+            |this, _, cx| this.open_transfers_window(cx),
+        ))
+        .item(item(
+            model,
+            crate::i18n::tr("滚动到最新消息"),
+            IconName::ArrowDown,
+            |this, _, _| this.jump_to_bottom(),
+        ))
+        .separator()
+        .item(item(
+            model,
+            crate::i18n::tr("频道信息与权限"),
+            IconName::Info,
+            move |this, _, cx| this.open_channel_info_window(channel, cx),
+        ));
+    if workspace.admin() {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("编辑频道…"),
+            IconName::Pencil,
+            move |this, w, cx| this.edit_room(Some(channel), None, w, cx),
+        ));
+    }
+    menu
+}
+
+pub fn media_post_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    id: Uuid,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let workspace = entity.read(cx);
+    let Some(card) = workspace.files.cards.get(&id).cloned() else {
+        return menu;
+    };
+    let mine = workspace.me().is_some_and(|u| u.id == card.sender);
+    let now = chrono::Utc::now().timestamp();
+    let expired = card.expires > 0 && card.expires <= now;
+    let local = workspace.files.local_media(id).is_some();
+    let can_preview = crate::files::previewable(&card.file)
+        && !expired
+        && card.unavailable.is_none()
+        && workspace
+            .files
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.previews_for(&card.file));
+    let is_image =
+        pigeon_protocol::files::media(&card.file.name) == pigeon_protocol::files::Media::Image;
+    let can_save = (!mine || card.file.route == pigeon_protocol::files::Route::Upload)
+        && !expired
+        && card.unavailable.is_none()
+        && card.expires > 0;
+    let can_withdraw = card.unavailable.is_none()
+        && (mine
+            || workspace.me().is_some_and(|m| {
+                workspace.files.policy.as_ref().is_some_and(|p| {
+                    p.allows(
+                        pigeon_protocol::files::Right::Manage,
+                        &m.id,
+                        m.role,
+                        card.file.target.room(),
+                    )
+                })
+            }));
+    let mut menu = menu.label(card.file.name.clone());
+    if can_preview {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("打开查看器"),
+            if is_image {
+                IconName::Image
+            } else {
+                IconName::Play
+            },
+            move |this, _, cx| this.request_viewer_public(id, cx),
+        ));
+    }
+    if is_image && local {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("复制图片"),
+            IconName::Copy,
+            move |this, _, cx| this.copy_local_image(id, cx),
+        ));
+    }
+    if !card.file.caption.is_empty() {
+        let caption = card.file.caption.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("复制附件说明"),
+            IconName::Copy,
+            move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(caption.clone()));
+                this.notice = Some(crate::i18n::tr("已复制附件说明").into());
+            },
+        ));
+    }
+    if can_save {
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("另存为"),
+            IconName::Download,
+            move |this, w, cx| this.save_file(id, w, cx),
+        ));
+    }
+    if can_withdraw {
+        menu = menu.separator().item(item(
+            model,
+            crate::i18n::tr("撤回"),
+            IconName::Undo2,
+            move |this, _, _| {
+                this.file_request(pigeon_protocol::files::FileRequest::Remove { id });
+            },
+        ));
+    }
+    menu
 }
 
 pub fn channel_path(workspace: &Workspace, channel: ChannelId) -> String {

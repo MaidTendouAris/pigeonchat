@@ -2,7 +2,7 @@ use crate::password::ServerPassword;
 use anyhow::{Context, Result, bail, ensure};
 use pigeon_protocol::{
     Access, Avatar, Ban, Channel, ChannelId, ChannelLifetime, ChatPolicy, HISTORY_PAGE, Message,
-    Role,
+    MessageReply, Role,
 };
 use ring::{digest, rand};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -102,6 +102,10 @@ impl Store {
                  id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
                  position INTEGER NOT NULL, category INTEGER NOT NULL DEFAULT 0
              );
+             CREATE TABLE IF NOT EXISTS channel_voice(
+                 id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+                 kbps INTEGER NOT NULL CHECK(kbps BETWEEN 8 AND 128)
+             );
              CREATE TABLE IF NOT EXISTS text_channels(
                  id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE
              );
@@ -147,6 +151,51 @@ impl Store {
                  WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='seeded');
              INSERT OR IGNORE INTO meta VALUES('seeded', X'01');
              COMMIT;",
+        )?;
+        // Older installations predate the bounded offline directory.
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='last_seen')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            db.execute(
+                "ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS recent_members ON users(last_seen DESC,id)",
+            [],
+        )?;
+        for (column, ddl) in [
+            (
+                "recalled",
+                "ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "recalled_by_admin",
+                "ALTER TABLE messages ADD COLUMN recalled_by_admin INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "reply_id",
+                "ALTER TABLE messages ADD COLUMN reply_id INTEGER",
+            ),
+            (
+                "reply_json",
+                "ALTER TABLE messages ADD COLUMN reply_json TEXT",
+            ),
+        ] {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)",
+                [column],
+                |r| r.get::<_, bool>(0),
+            )? {
+                db.execute(ddl, [])?;
+            }
+        }
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS messages_reply ON messages(channel, reply_id)",
+            [],
         )?;
         // Ensure existing pre-upgrade servers also have at least one permanent text channel as entry.
         let text_count: i64 =
@@ -217,8 +266,10 @@ impl Store {
     pub fn channels(&self) -> Result<Vec<Channel>> {
         let mut query = self.db.prepare(
             "SELECT channels.id,parent,name,topic,capacity,access,lifetime,description,
-                    COALESCE(position,channels.id),COALESCE(category,0),text_channels.id IS NOT NULL
+                    COALESCE(position,channels.id),COALESCE(category,0),text_channels.id IS NOT NULL,
+                    channel_voice.kbps
              FROM channels LEFT JOIN channel_details USING(id)
+                           LEFT JOIN channel_voice USING(id)
                            LEFT JOIN channel_layout USING(id) LEFT JOIN text_channels USING(id) ORDER BY channels.id",
         )?;
         let rows = query.query_map([], |row| {
@@ -235,6 +286,7 @@ impl Store {
                     position: row.get(8)?,
                     category: row.get(9)?,
                     text_only: row.get(10)?,
+                    voice_kbps: row.get(11)?,
                 },
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
@@ -242,6 +294,11 @@ impl Store {
         })?;
         rows.map(|row| {
             let (mut channel, access, lifetime) = row?;
+            if !channel.text_only && !channel.category {
+                channel
+                    .voice_kbps
+                    .get_or_insert(pigeon_protocol::DEFAULT_VOICE_KBPS);
+            }
             channel.access = serde_json::from_str(&access)?;
             if let Some(lifetime) = lifetime {
                 channel.lifetime = serde_json::from_str(&lifetime)?;
@@ -296,6 +353,15 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET position=excluded.position,category=excluded.category",
             params![id, channel.position, channel.category],
         )?;
+        if let Some(rate) = channel.voice_kbps {
+            tx.execute(
+                "INSERT INTO channel_voice(id,kbps) VALUES(?1,?2)
+                 ON CONFLICT(id) DO UPDATE SET kbps=excluded.kbps",
+                params![id, rate],
+            )?;
+        } else {
+            tx.execute("DELETE FROM channel_voice WHERE id=?1", [id])?;
+        }
         if channel.text_only {
             tx.execute("INSERT OR IGNORE INTO text_channels VALUES(?1)", [id])?;
         }
@@ -466,6 +532,20 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn recent_members(&self) -> Result<Vec<pigeon_protocol::OfflineMember>> {
+        let mut q = self.db.prepare(
+            "SELECT id,name FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
+            ORDER BY last_seen DESC,id LIMIT 192",
+        )?;
+        Ok(q.query_map([], |row| {
+            Ok(pigeon_protocol::OfflineMember {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn enter(&self, id: &str, key: &[u8], name: &str) -> Result<StoredMember> {
         let banned = self
             .db
@@ -477,8 +557,8 @@ impl Store {
             bail!("此身份已被封禁。{reason}");
         }
         self.db.execute(
-            "INSERT INTO users(id,key,name,role) VALUES(?1,?2,?3,0)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            "INSERT INTO users(id,key,name,role,last_seen) VALUES(?1,?2,?3,0,unixepoch())
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,last_seen=excluded.last_seen",
             params![id, key, name],
         )?;
         let (role, muted, description, avatar) = self.db.query_row(
@@ -762,6 +842,7 @@ impl Store {
         id: Uuid,
         channel: ChannelId,
         text: &str,
+        reply_to: Option<i64>,
     ) -> Result<Option<Message>> {
         let timestamp = now();
         let policy = self.chat_policy()?;
@@ -775,10 +856,46 @@ impl Store {
                 )?,
             "仅文字频道可保存消息"
         );
+        let cutoff = self.cutoff(policy);
         let tx = self.db.unchecked_transaction()?;
+        let (reply, reply_json) = if let Some(target_id) = reply_to {
+            let target: Option<(String, String, String, bool)> = tx
+                .query_row(
+                    "SELECT sender, name, text, recalled FROM messages
+                     WHERE id=?1 AND channel=?2 AND text IS NOT NULL AND sent_at>=?3",
+                    params![target_id, channel, cutoff],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((orig_sender, orig_name, orig_text, orig_recalled)) = target else {
+                bail!("引用的消息不存在或已过期");
+            };
+            ensure!(!orig_recalled, "引用的消息已撤回");
+            let reply = MessageReply {
+                id: target_id,
+                sender: orig_sender,
+                name: orig_name,
+                excerpt: truncate_excerpt(&orig_text, 120),
+                recalled: false,
+            };
+            let encoded = serde_json::to_string(&reply)?;
+            (Some(reply), Some(encoded))
+        } else {
+            (None, None)
+        };
         let changed = tx.execute(
-            "INSERT OR IGNORE INTO messages(sender,client_id,channel,name,text,sent_at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![sender,id.to_string(),channel,name,text,timestamp],
+            "INSERT OR IGNORE INTO messages(sender,client_id,channel,name,text,sent_at,reply_id,reply_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                sender,
+                id.to_string(),
+                channel,
+                name,
+                text,
+                timestamp,
+                reply_to,
+                reply_json
+            ],
         )?;
         let sequence = tx.last_insert_rowid();
         if changed == 1 {
@@ -793,7 +910,82 @@ impl Store {
             name: name.into(),
             text: text.into(),
             sent_at: timestamp,
+            recalled: false,
+            recalled_by_admin: false,
+            reply,
         }))
+    }
+
+    pub(crate) fn message_meta(
+        &self,
+        channel: ChannelId,
+        message_id: i64,
+    ) -> Result<Option<(String, Role, bool)>> {
+        let policy = self.chat_policy()?;
+        if self.history_days == 0 || !policy.text {
+            return Ok(None);
+        }
+        let cutoff = self.cutoff(policy);
+        let row: Option<(String, i64, bool)> = self
+            .db
+            .query_row(
+                "SELECT m.sender, COALESCE(u.role, 0), m.recalled
+                 FROM messages m
+                 LEFT JOIN users u ON u.id = m.sender
+                 WHERE m.id=?1 AND m.channel=?2 AND m.text IS NOT NULL AND m.sent_at>=?3",
+                params![message_id, channel, cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((sender, role_level, recalled)) => {
+                Ok(Some((sender, Role::from_level(role_level)?, recalled)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn recall_message(
+        &self,
+        actor: &str,
+        channel: ChannelId,
+        message_id: i64,
+        by_admin: bool,
+    ) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE messages SET text='', recalled=1, recalled_by_admin=?1
+             WHERE id=?2 AND channel=?3 AND text IS NOT NULL AND recalled=0",
+            params![by_admin, message_id, channel],
+        )?;
+        if changed == 1 {
+            let mut stmt = tx.prepare(
+                "SELECT id, reply_json FROM messages WHERE channel=?1 AND reply_id=?2 AND reply_json IS NOT NULL",
+            )?;
+            let referencing: Vec<(i64, String)> = stmt
+                .query_map(params![channel, message_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            for (row_id, raw) in referencing {
+                if let Ok(mut reply) = serde_json::from_str::<MessageReply>(&raw) {
+                    reply.excerpt.clear();
+                    reply.recalled = true;
+                    let updated = serde_json::to_string(&reply)?;
+                    tx.execute(
+                        "UPDATE messages SET reply_json=?1 WHERE id=?2",
+                        params![updated, row_id],
+                    )?;
+                }
+            }
+            audit(
+                &tx,
+                actor,
+                "recall_message",
+                &format!("{channel}:{message_id}"),
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn reader(&self) -> Result<Self> {
@@ -820,9 +1012,9 @@ impl Store {
         }
         let cutoff = self.cutoff(policy);
         let mut query = self.db.prepare(
-            "SELECT id,client_id,sender,name,text,sent_at FROM messages
+            "SELECT id,client_id,sender,name,text,sent_at,recalled,recalled_by_admin,reply_json FROM messages
              WHERE channel=?1 AND channel IN (SELECT id FROM text_channels) AND id<?2 AND text IS NOT NULL AND sent_at>=?3
-             AND (?5='' OR instr(lower(text),lower(?5))>0 OR instr(lower(name),lower(?5))>0)
+             AND (?5='' OR (recalled=0 AND (instr(lower(text),lower(?5))>0 OR instr(lower(name),lower(?5))>0)))
              ORDER BY id DESC LIMIT ?4",
         )?;
         let mut rows = query.query(params![
@@ -834,6 +1026,10 @@ impl Store {
         ])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
+            let reply_json: Option<String> = row.get(8)?;
+            let reply = reply_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<MessageReply>(raw).ok());
             items.push(Message {
                 id: row.get(0)?,
                 client_id: row.get::<_, String>(1)?.parse()?,
@@ -842,6 +1038,9 @@ impl Store {
                 name: row.get(3)?,
                 text: row.get(4)?,
                 sent_at: row.get(5)?,
+                recalled: row.get(6)?,
+                recalled_by_admin: row.get(7)?,
+                reply,
             });
         }
         let more = items.len() > HISTORY_PAGE;
@@ -877,6 +1076,27 @@ impl Store {
     }
 }
 
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn audit(db: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
     db.execute(
         "INSERT INTO audit(at,actor,action,target) VALUES (?1,?2,?3,?4)",
@@ -905,7 +1125,7 @@ mod tests {
         };
         db.configure_chat("a", policy)?;
         for i in 0..5 {
-            db.say("a", "Alice", Uuid::new_v4(), 2, &i.to_string())?;
+            db.say("a", "Alice", Uuid::new_v4(), 2, &i.to_string(), None)?;
         }
         let log = db.history(2, None)?.0;
         assert_eq!(log.len(), 3);
@@ -974,11 +1194,11 @@ mod tests {
             },
         )?;
         assert!(
-            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_VOICE, "voice")
+            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_VOICE, "voice", None)
                 .is_err()
         );
         for _ in 0..=HISTORY_PAGE {
-            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_TEXT, "abc")?;
+            db.say("a", "Alice", Uuid::new_v4(), DEFAULT_TEXT, "abc", None)?;
         }
         let (page, more) = db.search(DEFAULT_TEXT, None, "aLiCe")?;
         assert!(more);

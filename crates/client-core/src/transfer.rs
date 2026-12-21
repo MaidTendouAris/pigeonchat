@@ -1,7 +1,7 @@
 //! Session-scoped transfer capabilities. Only a local Send / Save decision
 //! installs a path. No path from the network is ever opened.
 use crate::{Identity, LinkEvent, Peer};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use pigeon_protocol::files::*;
 use ring::{digest, signature};
 use std::{
@@ -21,7 +21,41 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const DIRECT: &[u8] = b"pigeonchat/files/1";
+const DIRECT: &[u8] = b"pigeonchat/files-direct/1";
+type Socket = tokio_rustls::TlsStream<tokio::net::TcpStream>;
+enum Ready {
+    Listen(u16, String),
+    Quic,
+}
+
+struct FilePipe {
+    out: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    input: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    _connection: Option<quinn::Connection>,
+    stopped: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+impl FilePipe {
+    fn tcp(socket: Socket) -> Self {
+        let (input, out) = tokio::io::split(socket);
+        Self {
+            input: Box::new(input),
+            out: Box::new(out),
+            _connection: None,
+            stopped: None,
+        }
+    }
+    fn quic(c: quinn::Connection, out: quinn::SendStream, input: quinn::RecvStream) -> Self {
+        let stopped = out.stopped();
+        Self {
+            out: Box::new(out),
+            input: Box::new(input),
+            _connection: Some(c),
+            stopped: Some(Box::pin(async move {
+                let _ = stopped.await;
+            })),
+        }
+    }
+}
 static HASH_SLOTS: Semaphore = Semaphore::const_new(2);
 pub async fn describe(path: &Path, target: Target, route: Route, caption: String) -> Result<Offer> {
     let name = path
@@ -46,6 +80,8 @@ pub async fn describe(path: &Path, target: Target, route: Route, caption: String
         caption,
         size,
         sha256,
+        width: None,
+        height: None,
     })
 }
 async fn open_source(path: &Path) -> Result<tokio::fs::File> {
@@ -137,13 +173,10 @@ impl Transfers {
     }
 }
 
-type Socket = (quinn::Connection, quinn::SendStream, quinn::RecvStream);
-type Pending = Arc<Mutex<HashMap<Uuid, (SocketAddr, oneshot::Sender<Socket>)>>>;
 struct Job {
     task: JoinHandle<()>,
     lease: watch::Sender<(Instant, u32)>,
-    ready: Option<oneshot::Sender<()>>,
-    listener: bool,
+    ready: Option<oneshot::Sender<Ready>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -153,21 +186,13 @@ impl Drop for Job {
 pub(crate) struct Engine {
     pub commands: mpsc::Receiver<(Uuid, FileRequest)>,
     control: Transfers,
-    endpoint: quinn::Endpoint,
     server: quinn::Connection,
     identity: Identity,
     pin: String,
     events: mpsc::Sender<LinkEvent>,
     jobs: HashMap<Uuid, Job>,
-    pending: Pending,
-    listener: Option<JoinHandle<()>>,
     slow: Arc<AtomicBool>,
     network_sample: Option<(u64, u64, u64)>,
-}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.close_listener();
-    }
 }
 impl Engine {
     pub fn new(
@@ -186,14 +211,11 @@ impl Engine {
             Self {
                 commands,
                 control: control.clone(),
-                endpoint: peer.endpoint.clone(),
                 server: peer.connection.clone(),
                 identity,
                 pin,
                 events,
                 jobs: HashMap::new(),
-                pending: Default::default(),
-                listener: None,
                 slow: Default::default(),
                 network_sample: None,
             },
@@ -210,12 +232,6 @@ impl Engine {
             Ordering::Relaxed,
         );
         self.network_sample = Some((base.min(rtt), s.path.sent_packets, s.path.lost_packets));
-    }
-    fn close_listener(&mut self) {
-        if let Some(job) = self.listener.take() {
-            job.abort();
-            self.endpoint.set_server_config(None);
-        }
     }
     pub fn rejected(&self, request: Uuid) {
         // A failed publish/accept will never get a terminal task event.
@@ -241,11 +257,22 @@ impl Engine {
                     }));
                 }
             }
-            FileEvent::Ready { ticket } => {
+            FileEvent::DirectQuic { ticket } => {
                 if let Some(job) = self.jobs.get_mut(ticket)
                     && let Some(tx) = job.ready.take()
                 {
-                    let _ = tx.send(());
+                    let _ = tx.send(Ready::Quic);
+                }
+            }
+            FileEvent::Ready {
+                ticket,
+                port,
+                fingerprint,
+            } => {
+                if let Some(job) = self.jobs.get_mut(ticket)
+                    && let Some(tx) = job.ready.take()
+                {
+                    let _ = tx.send(Ready::Listen(*port, fingerprint.clone()));
                 }
             }
             FileEvent::Lease {
@@ -268,10 +295,6 @@ impl Engine {
                 ..
             } => {
                 self.jobs.remove(ticket);
-                self.pending.lock().expect("pending").remove(ticket);
-                if !self.jobs.values().any(|j| j.listener) {
-                    self.close_listener();
-                }
                 self.control
                     .decisions
                     .lock()
@@ -288,8 +311,6 @@ impl Engine {
             }
             FileEvent::Status { policy, .. } if !policy.enabled => {
                 self.jobs.clear();
-                self.close_listener();
-                self.pending.lock().expect("pending").clear();
                 self.control.decisions.lock().expect("decisions").clear();
             }
             _ => {}
@@ -330,18 +351,7 @@ impl Engine {
                 },
             "传输目标或方式不匹配"
         );
-        let listener = send && route == Route::Direct;
         let (ready, wait) = oneshot::channel();
-        let (incoming, socket) = oneshot::channel();
-        if listener {
-            if self.listener.is_none() {
-                self.listener = Some(listen(&self.endpoint, self.pending.clone())?);
-            }
-            self.pending
-                .lock()
-                .expect("pending")
-                .insert(ticket, (g.peer.context("缺少直连地址")?, incoming));
-        }
         let (lease, rx) = watch::channel((
             Instant::now() + Duration::from_secs(u64::from(g.lease_secs.min(60))),
             g.kbps,
@@ -351,19 +361,21 @@ impl Engine {
             d,
             me,
             identity: self.identity.clone(),
-            server: self.server.clone(),
-            endpoint: self.endpoint.clone(),
+            server_addr: self.server.remote_address(),
             pin: self.pin.clone(),
             events: self.events.clone(),
             control: self.control.clone(),
             slow: self.slow.clone(),
             lease: rx.clone(),
         };
-        let task = tokio::spawn(async move {
+        // The file data path only receives a socket address. The supervisor
+        // watches session lifetime so a disconnect immediately drops the job.
+        let session = self.server.clone();
+        let task = file_runtime()?.spawn(async move {
             let result = tokio::select! {
-                r=transfer.execute(socket,wait)=>r,
+                r=transfer.execute(wait)=>r,
                 _=expired(rx),if route==Route::Direct=>Err(anyhow::anyhow!("直连授权过期，请重新连接并确认")),
-                _=transfer.server.closed()=>Err(anyhow::anyhow!("连接中断，可重新授权续传"))
+                _=session.closed()=>Err(anyhow::anyhow!("连接中断，可重新授权续传"))
             };
             if let Err(error) = result {
                 let _ = transfer
@@ -386,7 +398,6 @@ impl Engine {
                 task,
                 lease,
                 ready: Some(ready),
-                listener,
             },
         );
         Ok(())
@@ -409,9 +420,77 @@ async fn expired(mut lease: watch::Receiver<(Instant, u32)>) {
         }
     }
 }
-fn listen(endpoint: &quinn::Endpoint, pending: Pending) -> Result<JoinHandle<()>> {
+fn tls_binding(socket: &Socket, label: &[u8], context: &[u8]) -> Result<[u8; 32]> {
+    Ok(match socket {
+        Socket::Client(conn) => {
+            conn.get_ref()
+                .1
+                .export_keying_material([0; 32], label, Some(context))?
+        }
+        Socket::Server(conn) => {
+            conn.get_ref()
+                .1
+                .export_keying_material([0; 32], label, Some(context))?
+        }
+    })
+}
+
+fn wildcard(addr: SocketAddr) -> &'static str {
+    if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    }
+}
+
+fn transport_failure(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | TimedOut
+            | UnexpectedEof
+            | HostUnreachable
+            | NetworkUnreachable
+            | AddrNotAvailable
+            | PermissionDenied
+            | BrokenPipe
+    )
+}
+
+// Only transport failures before authentication may select QUIC. A rejected
+// pin, wrong protocol or invalid signature always terminates the transfer.
+async fn try_tcp(address: SocketAddr, pin: &str, protocol: &[u8]) -> Result<Option<Socket>> {
+    match tokio::time::timeout(Duration::from_secs(3), connect_file(address, pin, protocol)).await {
+        Err(_) => Ok(None),
+        Ok(Err(e)) if e.downcast_ref().is_some_and(transport_failure) => Ok(None),
+        Ok(result) => result.map(Some),
+    }
+}
+
+async fn connect_file(address: SocketAddr, pin: &str, protocol: &[u8]) -> Result<Socket> {
+    ensure!(valid_digest(pin), "缺少文件连接指纹");
+    let crypto = crate::peer::tls_config(Some(pin), Default::default(), protocol)?;
+    let tcp = tokio::net::TcpStream::connect(address)
+        .await
+        .context("无法连接文件 TCP 端口，请检查地址与防火墙")?;
+    tcp.set_nodelay(true)?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(crypto))
+        .connect("file.pigeonchat.local".try_into()?, tcp)
+        .await?;
+    ensure!(
+        tls.get_ref().1.alpn_protocol() == Some(protocol),
+        "文件协议不匹配"
+    );
+    Ok(tls.into())
+}
+
+fn direct_config() -> Result<(rustls::ServerConfig, String)> {
     let cert = rcgen::generate_simple_self_signed(vec!["file.pigeonchat.local".into()])?;
-    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let fingerprint = hex::encode(digest::digest(&digest::SHA256, cert.cert.der().as_ref()));
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -420,39 +499,13 @@ fn listen(endpoint: &quinn::Endpoint, pending: Pending) -> Result<JoinHandle<()>
         vec![cert.cert.der().clone()],
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
     )?;
-    crypto.alpn_protocols = vec![DIRECT.to_vec()];
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?,
-    ));
-    config.transport_config(Arc::new(pigeon_protocol::transport()));
-    endpoint.set_server_config(Some(config));
-    let ep = endpoint.clone();
-    Ok(tokio::spawn(async move {
-        while let Some(incoming) = ep.accept().await {
-            let remote = incoming.remote_address();
-            if !pending
-                .lock()
-                .expect("pending")
-                .values()
-                .any(|v| v.0 == remote)
-            {
-                incoming.refuse();
-                continue;
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                let c = incoming.await.ok()?;
-                let (out, mut input) = c.accept_bi().await.ok()?;
-                let ticket = Uuid::from_u128(input.read_u128().await.ok()?);
-                let mut tasks = pending.lock().expect("pending");
-                if tasks.get(&ticket)?.0 == remote {
-                    let (_, tx) = tasks.remove(&ticket)?;
-                    let _ = tx.send((c, out, input));
-                }
-                Some(())
-            })
-            .await;
-        }
-    }))
+    config.alpn_protocols = vec![DIRECT.to_vec()];
+    Ok((config, fingerprint))
+}
+
+fn direct_tcp(socket: Socket, context: &[u8]) -> Result<(FilePipe, [u8; 32])> {
+    let binding = tls_binding(&socket, b"EXPORTER-PigeonChat-Direct-v1", context)?;
+    Ok((FilePipe::tcp(socket), binding))
 }
 
 struct Transfer {
@@ -460,8 +513,7 @@ struct Transfer {
     d: Decision,
     me: String,
     identity: Identity,
-    server: quinn::Connection,
-    endpoint: quinn::Endpoint,
+    server_addr: SocketAddr,
     pin: String,
     events: mpsc::Sender<LinkEvent>,
     control: Transfers,
@@ -469,47 +521,79 @@ struct Transfer {
     lease: watch::Receiver<(Instant, u32)>,
 }
 impl Transfer {
-    async fn direct(
-        &self,
-        socket: oneshot::Receiver<Socket>,
-        wait: oneshot::Receiver<()>,
-    ) -> Result<Socket> {
-        let addr = self.g.peer.context("缺少直连地址")?;
-        let ticket = self.g.ticket;
+    async fn direct(&self, wait: oneshot::Receiver<Ready>) -> Result<FilePipe> {
+        let mut addr = self.g.peer.context("缺少直连地址")?;
         let sender = self.d.from.is_none();
-        let config = crate::peer::client_config(None, Default::default(), DIRECT)?;
-        let (conn, mut out, mut input) = if sender {
-            // Both sides use their existing UDP mapping. A reverse Initial is
-            // only a connectivity probe, never a data or authorization channel.
-            let _probe = self
-                .endpoint
-                .connect_with(config, addr, "file.pigeonchat.local")
-                .ok();
-            self.control.op(FileRequest::Listening { ticket });
-            socket.await?
+        let context = serde_json::to_vec(&(self.g.ticket, &self.g.card, &self.g.receiver))?;
+        let (mut pipe, binding) = if sender {
+            let (config, fingerprint) = direct_config()?;
+            let listener = tokio::net::TcpListener::bind(wildcard(addr)).await.ok();
+            let port = listener
+                .as_ref()
+                .map(|l| l.local_addr())
+                .transpose()?
+                .map_or(0, |a| a.port());
+            self.control.op(FileRequest::Listening {
+                ticket: self.g.ticket,
+                port,
+                fingerprint,
+            });
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config.clone()));
+            let accept = async {
+                let Some(listener) = listener else {
+                    return std::future::pending().await;
+                };
+                loop {
+                    let (tcp, remote) = listener.accept().await?;
+                    if remote.ip().to_canonical() != addr.ip().to_canonical() {
+                        continue;
+                    }
+                    tcp.set_nodelay(true)?;
+                    let tls = match acceptor.accept(tcp).await {
+                        // A reset during the handshake can also cause the
+                        // receiver to request QUIC via the control channel.
+                        Err(e) if transport_failure(&e) => continue,
+                        result => result?,
+                    };
+                    ensure!(
+                        tls.get_ref().1.alpn_protocol() == Some(DIRECT),
+                        "直连协议不匹配"
+                    );
+                    return Ok::<Socket, anyhow::Error>(tls.into());
+                }
+            };
+            tokio::select! {
+                result = accept => direct_tcp(result?, &context)?,
+                ready = wait => {
+                    ensure!(matches!(ready?, Ready::Quic), "直连协商无效");
+                    self.direct_quic(addr, Some(config), None, &context).await?
+                }
+            }
         } else {
-            wait.await?;
-            let conn = self
-                .endpoint
-                .connect_with(config, addr, "file.pigeonchat.local")?
-                .await?;
-            let (mut out, input) = conn.open_bi().await?;
-            out.write_u128(ticket.as_u128()).await?;
-            (conn, out, input)
+            let Ready::Listen(port, fingerprint) = wait.await? else {
+                anyhow::bail!("直连协商无效")
+            };
+            ensure!(port == 0 || port >= 1024, "直连端口无效");
+            addr.set_port(port);
+            if port != 0
+                && let Some(conn) = try_tcp(addr, &fingerprint, DIRECT).await?
+            {
+                direct_tcp(conn, &context)?
+            } else {
+                self.direct_quic(addr, None, Some(&fingerprint), &context)
+                    .await?
+            }
         };
-        // A server certificate is ephemeral. Authenticate BOTH identities over
-        // this TLS exporter before any file data, prefix hash or offset.
-        let context = serde_json::to_vec(&(ticket, &self.g.card, &self.g.receiver))?;
-        let mut binding = [0; 32];
-        conn.export_keying_material(&mut binding, b"pigeonchat/1 file proof", &context)
-            .map_err(|_| anyhow::anyhow!("无法绑定直连身份"))?;
         let proof = |role: bool| [DIRECT, &[u8::from(role)], &binding].concat();
-        out.write_all(self.identity.public_key()).await?;
-        out.write_all(&self.identity.sign(&proof(sender))).await?;
+        pipe.out.write_all(self.identity.public_key()).await?;
+        pipe.out
+            .write_all(&self.identity.sign(&proof(sender)))
+            .await?;
+        pipe.out.flush().await?;
         let mut key = [0; 32];
         let mut sig = [0; 64];
-        input.read_exact(&mut key).await?;
-        input.read_exact(&mut sig).await?;
+        pipe.input.read_exact(&mut key).await?;
+        pipe.input.read_exact(&mut sig).await?;
         let expected = if sender {
             &self.g.receiver
         } else {
@@ -522,31 +606,138 @@ impl Transfer {
         signature::UnparsedPublicKey::new(&signature::ED25519, key)
             .verify(&proof(!sender), &sig)
             .map_err(|_| anyhow::anyhow!("直连签名校验失败"))?;
-        Ok((conn, out, input))
+        Ok(pipe)
     }
-    async fn execute(
+
+    async fn direct_quic(
         &self,
-        socket: oneshot::Receiver<Socket>,
-        wait: oneshot::Receiver<()>,
+        mut addr: SocketAddr,
+        config: Option<rustls::ServerConfig>,
+        pin: Option<&str>,
+        context: &[u8],
+    ) -> Result<(FilePipe, [u8; 32])> {
+        let bind = wildcard(addr).parse()?;
+        let endpoint = if let Some(config) = config {
+            let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(config)?,
+            ));
+            server.transport_config(Arc::new(file_transport()));
+            quinn::Endpoint::server(server, bind)?
+        } else {
+            quinn::Endpoint::client(bind)?
+        };
+        // Discover the peer's mapping from the authenticated file socket.
+        // Never listen on the voice endpoint or silently change to relay.
+        let mut rendezvous = self.server_quic(&endpoint).await?;
+        addr.set_port(rendezvous.input.read_u16().await?);
+        let client = crate::peer::client_config(pin, Default::default(), DIRECT)?;
+        let (conn, out, input) = if pin.is_none() {
+            let _probe = endpoint
+                .connect_with(client, addr, "file.pigeonchat.local")
+                .ok();
+            let conn = loop {
+                let incoming = endpoint.accept().await.context("直连端点关闭")?;
+                if incoming.remote_address() != addr {
+                    incoming.refuse();
+                    continue;
+                }
+                break incoming.await?;
+            };
+            let (out, input) = conn.accept_bi().await?;
+            (conn, out, input)
+        } else {
+            let conn = endpoint
+                .connect_with(client, addr, "file.pigeonchat.local")?
+                .await?;
+            let (out, input) = conn.open_bi().await?;
+            (conn, out, input)
+        };
+        let mut binding = [0; 32];
+        conn.export_keying_material(&mut binding, b"EXPORTER-PigeonChat-Direct-v1", context)
+            .map_err(|_| anyhow::anyhow!("无法绑定直连身份"))?;
+        Ok((FilePipe::quic(conn, out, input), binding))
+    }
+
+    async fn server_quic(&self, endpoint: &quinn::Endpoint) -> Result<FilePipe> {
+        let config = crate::peer::client_config(Some(&self.pin), Default::default(), FILE_QUIC)?;
+        let conn = endpoint
+            .connect_with(config, self.server_addr, "file.pigeonchat.local")?
+            .await?;
+        let (mut out, input) = conn.open_bi().await?;
+        let _ = out.set_priority(-10);
+        let mut proof = [0; 32];
+        conn.export_keying_material(&mut proof, FILE_EXPORTER, self.g.ticket.as_bytes())
+            .map_err(|_| anyhow::anyhow!("无法绑定文件连接"))?;
+        self.identify(&mut out, &proof).await?;
+        Ok(FilePipe::quic(conn, out, input))
+    }
+
+    async fn identify(
+        &self,
+        out: &mut (impl tokio::io::AsyncWrite + Unpin),
+        proof: &[u8],
     ) -> Result<()> {
-        let (_connection, mut out, mut input) = if self.g.route == Route::Direct {
-            tokio::time::timeout(Duration::from_secs(12), self.direct(socket, wait))
+        out.write_u128(self.g.ticket.as_u128()).await?;
+        out.write_all(self.identity.public_key()).await?;
+        out.write_all(&self.identity.sign(proof)).await?;
+        out.flush().await?;
+        Ok(())
+    }
+
+    async fn connect_server(&self) -> Result<FilePipe> {
+        let addr = self.server_addr;
+        if !self.g.quic_only
+            && let Some(mut conn) = try_tcp(addr, &self.pin, FILE_ALPN).await?
+        {
+            let proof = tls_binding(&conn, FILE_EXPORTER, self.g.ticket.as_bytes())?;
+            self.identify(&mut conn, &proof).await?;
+            Ok(FilePipe::tcp(conn))
+        } else {
+            let endpoint = quinn::Endpoint::client(wildcard(addr).parse()?)?;
+            self.server_quic(&endpoint).await
+        }
+    }
+
+    async fn execute(&self, wait: oneshot::Receiver<Ready>) -> Result<()> {
+        if let Some(url) = self.g.r2.as_ref().and_then(r2_url) {
+            if self.g.route == Route::Download && self.save(None, Some(url.clone())).await? {
+                // Acknowledge only after verifying and atomically publishing the file.
+                self.control
+                    .tx
+                    .send((
+                        Uuid::new_v4(),
+                        FileRequest::Report {
+                            ticket: self.g.ticket,
+                            bytes: self.d.file.size,
+                            done: true,
+                        },
+                    ))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("连接中断，可重新授权续传"))?;
+                return Ok(());
+            }
+            if self.g.route == Route::Upload {
+                self.cloud_put(url).await?;
+            }
+        }
+        let mut pipe = if self.g.route == Route::Direct {
+            tokio::time::timeout(Duration::from_secs(12), self.direct(wait))
                 .await
                 .context("直连超时，请重试或双方确认中转")??
         } else {
-            let (mut out, input) =
-                tokio::time::timeout(Duration::from_secs(10), self.server.open_bi())
-                    .await
-                    .context("文件流未获授权")??;
-            let _ = out.set_priority(-10);
-            out.write_u128(self.g.ticket.as_u128()).await?;
-            (self.server.clone(), out, input)
+            tokio::time::timeout(Duration::from_secs(10), self.connect_server())
+                .await
+                .context("文件连接超时，请检查 TCP 和 UDP 端口")??
         };
         if self.d.from.is_none() {
-            self.send(&mut out, &mut input).await
+            self.send(&mut pipe.out, &mut pipe.input).await?;
         } else {
-            self.save(&mut out, &mut input).await
+            self.save(Some(&mut pipe), None).await?;
         }
+        if let Some(stopped) = pipe.stopped.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+        }
+        Ok(())
     }
     fn progress(&self, offset: u64, start: u64, time: Instant, saved: bool) {
         let p = Progress {
@@ -559,7 +750,11 @@ impl Transfer {
         };
         let _ = self.events.try_send(LinkEvent::Progress(p));
     }
-    async fn send(&self, out: &mut quinn::SendStream, input: &mut quinn::RecvStream) -> Result<()> {
+    async fn send(
+        &self,
+        out: &mut (impl tokio::io::AsyncWrite + Unpin),
+        input: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> Result<()> {
         let size = self.d.file.size;
         let direct = self.g.route == Route::Direct;
         let mut file = open_source(&self.d.path).await?;
@@ -632,13 +827,133 @@ impl Transfer {
                 last = Instant::now();
             }
         }
-        out.finish()?;
-        if self.g.route != Route::Upload {
-            ensure!(input.read_u8().await? == 1, "对方尚未校验完成");
+        out.shutdown().await?;
+        ensure!(input.read_u8().await? == 1, "对方尚未校验完成");
+        Ok(())
+    }
+    async fn cloud_put(&self, url: reqwest::Url) -> Result<()> {
+        use tokio::io::AsyncSeekExt;
+        let Ok(client) = r2_http() else { return Ok(()) };
+        let mut file = open_source(&self.d.path).await?;
+        let size = self.d.file.size;
+        {
+            let _slot = HASH_SLOTS.acquire().await?;
+            ensure!(
+                file.metadata().await?.len() == size
+                    && matches_hash(prefix(&mut file, size).await?, &self.d.file.sha256),
+                "原文件内容已变化，请重新发送"
+            );
+            file.rewind().await?;
+        }
+        // The normal authenticated pipe handles verification and fallback.
+        // Never put a presigned URL or an HTTP error containing it in UI events.
+        let at = Instant::now();
+        self.progress(0, 0, at, false);
+        let slow = self.slow.clone();
+        let voice = self.control.pressure.clone();
+        let events = self.events.clone();
+        let id = self.d.file.id;
+        let ticket = self.g.ticket;
+        let result = upload_object(client, url, file, size, slow, voice, move |sent| {
+            let _ = events.try_send(LinkEvent::Progress(Progress {
+                id,
+                ticket,
+                bytes: sent,
+                speed: (sent as f64 / at.elapsed().as_secs_f64().max(0.1)) as u64,
+                error: None,
+                saved: false,
+            }));
+        })
+        .await;
+        match result {
+            Ok(r) if r.status().is_success() => {
+                #[cfg(debug_assertions)]
+                eprintln!("R2 PUT succeeded");
+            }
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                // Only surface known provider error codes. The XML may also
+                // echo a signed request or a credential, so never log it.
+                let body = r.chunk().await.ok().flatten().unwrap_or_default();
+                let xml = String::from_utf8_lossy(&body);
+                let kind = [
+                    "SignatureDoesNotMatch",
+                    "InvalidAccessKeyId",
+                    "AccessDenied",
+                    "ExpiredRequest",
+                    "RequestTimeTooSkewed",
+                    "InvalidRequest",
+                    "InvalidArgument",
+                    "InvalidToken",
+                    "Unauthorized",
+                    "BadDigest",
+                ]
+                .into_iter()
+                .find(|s| xml.contains(s))
+                .unwrap_or("other");
+                eprintln!("R2 PUT HTTP {status} ({kind}), using the fallback transport");
+            }
+            Err(e) => eprintln!(
+                "R2 PUT failed (timeout={}, connect={}), using the fallback transport",
+                e.is_timeout(),
+                e.is_connect()
+            ),
         }
         Ok(())
     }
-    async fn save(&self, out: &mut quinn::SendStream, input: &mut quinn::RecvStream) -> Result<()> {
+
+    async fn cloud_get(
+        &self,
+        url: reqwest::Url,
+        file: &mut tokio::fs::File,
+        mut hash: Hash,
+        start: u64,
+    ) -> Result<Hash> {
+        let size = self.d.file.size;
+        if start == size {
+            return Ok(hash);
+        }
+        let duration = r2_timeout(&url);
+        let mut req = r2_http()?.get(url).timeout(duration);
+        if start > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
+        }
+        let mut response = req.send().await?;
+        ensure!(
+            response.content_length() == Some(size - start)
+                && if start == 0 {
+                    response.status() == reqwest::StatusCode::OK
+                } else {
+                    response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                },
+            "R2 响应无效"
+        );
+        let at = Instant::now();
+        let mut last = at;
+        let mut offset = start;
+        while let Some(buf) = response.chunk().await? {
+            offset += buf.len() as u64;
+            ensure!(offset <= size, "R2 响应无效");
+            pace_cloud(&self.slow, &self.control.pressure, buf.len()).await;
+            file.write_all(&buf).await?;
+            hash.update(&buf);
+            if last.elapsed() >= Duration::from_millis(250) {
+                self.progress(offset, start, at, false);
+                last = Instant::now();
+            }
+        }
+        ensure!(
+            offset == size && matches_hash(hash.clone(), &self.d.file.sha256),
+            "R2 文件校验失败"
+        );
+        Ok(hash)
+    }
+
+    async fn save(
+        &self,
+        mut pipe: Option<&mut FilePipe>,
+        cloud: Option<reqwest::Url>,
+    ) -> Result<bool> {
         let target = &self.d.path;
         let size = self.d.file.size;
         let parent = target.parent().context("请选择下载目录")?;
@@ -691,39 +1006,56 @@ impl Transfer {
             let _slot = HASH_SLOTS.acquire().await?;
             prefix(&mut file, offset).await?
         };
-        send_prefix(out, offset, &hash).await?;
-        let time = Instant::now();
-        let mut last = time;
-        let start = offset;
-        self.progress(offset, start, time, false);
-        let mut buf = vec![0; CHUNK];
-        while offset < size {
-            let max = (size - offset).min(CHUNK as u64) as usize;
-            let Some(n) = input
-                .read(&mut buf[..max])
-                .await
-                .context("下载中断，请重试续传")?
-            else {
-                bail!("文件长度不足，请重试")
-            };
-            file.write_all(&buf[..n])
-                .await
-                .context("本机磁盘不足或无法写入")?;
-            hash.update(&buf[..n]);
-            offset += n as u64;
-            if last.elapsed().as_millis() >= 250 {
-                self.progress(offset, start, time, false);
-                if self.g.route == Route::Direct && last_report(time, last) {
-                    self.control.op(FileRequest::Report {
-                        ticket: self.g.ticket,
-                        bytes: offset,
-                        done: false,
-                    });
+        let initial = offset;
+        let begin = Instant::now();
+        if let Some(url) = cloud {
+            match self.cloud_get(url, &mut file, hash, offset).await {
+                Ok(checked) => {
+                    hash = checked;
                 }
-                last = Instant::now();
+                Err(_) => {
+                    // Preserve only the pre-existing resumable prefix. A corrupt
+                    // or truncated cloud response must never poison local retry.
+                    file.flush().await?;
+                    file.set_len(offset).await?;
+                    return Ok(false);
+                }
             }
         }
-        ensure!(input.read_chunk(1, true).await?.is_none(), "收到超长文件");
+        if let Some(pipe) = pipe.as_mut() {
+            let input = &mut pipe.input;
+            send_prefix(&mut pipe.out, offset, &hash).await?;
+            let time = Instant::now();
+            let mut last = time;
+            let start = offset;
+            self.progress(offset, start, time, false);
+            let mut buf = vec![0; CHUNK];
+            while offset < size {
+                let max = (size - offset).min(CHUNK as u64) as usize;
+                let n = input
+                    .read(&mut buf[..max])
+                    .await
+                    .context("下载中断，请重试续传")?;
+                ensure!(n != 0, "文件长度不足，请重试");
+                file.write_all(&buf[..n])
+                    .await
+                    .context("本机磁盘不足或无法写入")?;
+                hash.update(&buf[..n]);
+                offset += n as u64;
+                if last.elapsed().as_millis() >= 250 {
+                    self.progress(offset, start, time, false);
+                    if self.g.route == Route::Direct && last_report(time, last) {
+                        self.control.op(FileRequest::Report {
+                            ticket: self.g.ticket,
+                            bytes: offset,
+                            done: false,
+                        });
+                    }
+                    last = Instant::now();
+                }
+            }
+            ensure!(input.read(&mut [0; 1]).await? == 0, "收到超长文件");
+        }
         ensure!(
             matches_hash(hash, &self.d.file.sha256),
             "SHA-256 校验失败，未交付，请更换名称重试"
@@ -743,19 +1075,108 @@ impl Transfer {
             Ok(())
         })
         .await??;
-        self.progress(size, start, time, true);
-        out.write_u8(1).await?;
-        out.finish()?;
+        self.progress(size, initial, begin, true);
+        if let Some(pipe) = pipe {
+            pipe.out.write_u8(1).await?;
+            pipe.out.shutdown().await?;
+        }
         if self.g.route == Route::Direct {
             self.control.op(FileRequest::Report {
                 ticket: self.g.ticket,
                 bytes: size,
                 done: true,
             });
-            let _ = tokio::time::timeout(Duration::from_secs(2), out.stopped()).await;
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+async fn upload_object(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    file: tokio::fs::File,
+    size: u64,
+    slow: Arc<AtomicBool>,
+    voice: Arc<AtomicBool>,
+    progress: impl Fn(u64) + Clone + Send + 'static,
+) -> reqwest::Result<reqwest::Response> {
+    let at = Instant::now();
+    let stream =
+        futures_util::stream::try_unfold((file, 0u64, at), move |(mut f, offset, mut last)| {
+            let (slow, voice, progress) = (slow.clone(), voice.clone(), progress.clone());
+            async move {
+                if offset == size {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let n = (size - offset).min(CHUNK as u64) as usize;
+                let mut bytes = vec![0; n];
+                f.read_exact(&mut bytes).await?;
+                pace_cloud(&slow, &voice, n).await;
+                let sent = offset + n as u64;
+                if last.elapsed() >= Duration::from_millis(250) || sent == size {
+                    last = Instant::now();
+                    progress(sent);
+                }
+                Ok(Some((bytes, (f, sent, last))))
+            }
+        });
+    client
+        .put(url.clone())
+        .version(reqwest::Version::HTTP_11)
+        .timeout(r2_timeout(&url))
+        .header(reqwest::header::CONTENT_LENGTH, size)
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+}
+
+// The external HTTPS connection bypasses the server's traffic shaper.
+// Share a single pacing budget across concurrent uploads and downloads while
+// the desktop is in a call. This timer never runs in an audio callback.
+async fn pace_cloud(slow: &AtomicBool, voice: &AtomicBool, n: usize) {
+    let kbps = if slow.load(Ordering::Relaxed) {
+        256
+    } else if voice.load(Ordering::Relaxed) {
+        1024
+    } else {
+        return;
+    };
+    static PACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = PACE.lock().await;
+    tokio::time::sleep(Duration::from_secs_f64(n as f64 / (kbps as f64 * 125.0))).await;
+}
+
+fn r2_url(s: &R2Url) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(&s.0).ok()?;
+    (url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && r2_host(url.host_str()?))
+    .then_some(url)
+}
+fn r2_timeout(url: &reqwest::Url) -> Duration {
+    Duration::from_secs(
+        url.query_pairs()
+            .find(|(k, _)| k == "X-Amz-Expires")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+            .unwrap_or(60)
+            .clamp(30, 900),
+    )
+}
+fn r2_http() -> Result<&'static reqwest::Client> {
+    static HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .read_timeout(Duration::from_secs(10))
+                .build()
+        });
+    HTTP.as_ref()
+        .map_err(|_| anyhow::anyhow!("R2 HTTPS 初始化失败"))
 }
 fn last_report(start: Instant, previous: Instant) -> bool {
     start.elapsed().as_secs() > previous.duration_since(start).as_secs()
@@ -773,6 +1194,75 @@ pub fn upload_key(scope: &str, offer: &Offer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cloud_upload_paces_voice_and_preserves_signed_headers() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let url = reqwest::Url::parse(&format!("http://{addr}/fixture"))?;
+        assert!(r2_url(&R2Url(url.to_string())).is_none());
+        let bytes = vec![0x72; CHUNK + 123];
+        let size = bytes.len() as u64;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("upload");
+        tokio::fs::write(&path, &bytes).await?;
+        let server = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await?.0);
+            let mut headers = String::new();
+            loop {
+                let n = socket.read_line(&mut headers).await?;
+                ensure!(n > 0 && headers.len() < 8192);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = headers.to_ascii_lowercase();
+            ensure!(headers.starts_with("put /fixture http/1.1"));
+            ensure!(headers.contains(&format!("content-length: {size}\r\n")));
+            ensure!(headers.contains("if-none-match: *\r\n") && !headers.contains("chunked"));
+            let mut got = vec![0; bytes.len()];
+            socket.read_exact(&mut got).await?;
+            ensure!(got == bytes);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let t = Instant::now();
+        let result = upload_object(
+            &client,
+            url,
+            tokio::fs::File::open(&path).await?,
+            size,
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+        )
+        .await;
+        server.await??;
+        assert!(result?.status().is_success() && t.elapsed() >= Duration::from_millis(240));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_tcp_pin_mismatch_does_not_select_quic() -> Result<()> {
+        let (config, pin) = direct_config()?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let serve = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(socket).await;
+            }
+        });
+        assert!(try_tcp(addr, &"0".repeat(64), DIRECT).await.is_err());
+        assert!(try_tcp(addr, &pin, DIRECT).await?.is_some());
+        serve.await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_lease_expires_even_with_an_open_control_channel() {
         let (tx, rx) = watch::channel((Instant::now() + Duration::from_millis(40), 256));

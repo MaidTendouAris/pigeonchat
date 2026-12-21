@@ -1,6 +1,7 @@
 //! One bounded mailbox owns policy, reservations, leases and scheduling. The
 //! community lock is only held to copy live authorization, never for file I/O.
 mod budget;
+mod r2;
 mod storage;
 mod streams;
 use crate::{Community, store::now};
@@ -22,6 +23,7 @@ pub(crate) struct User {
     pub session: u64,
     pub reading: Option<ChannelId>,
     pub files: bool,
+    pub channel_media: bool,
     pub name: String,
     pub role: Role,
     pub room: Option<ChannelId>,
@@ -70,7 +72,7 @@ impl View {
 }
 enum Input {
     Command(String, u64, Uuid, Box<FileRequest>),
-    Attach(String, u64, Uuid, Pipe),
+    Attach(String, Uuid, Pipe),
     Credit(Uuid, usize, oneshot::Sender<usize>),
     Finished(Uuid, Result<()>),
     Shutdown(oneshot::Sender<()>),
@@ -78,9 +80,18 @@ enum Input {
 #[derive(Clone)]
 pub(crate) struct Service(mpsc::SyncSender<Input>);
 impl Service {
-    pub fn open(root: &Path, days: u16, community: &Arc<Mutex<Community>>) -> Self {
+    pub fn open(
+        root: &Path,
+        days: u16,
+        community: &Arc<Mutex<Community>>,
+        quic_only: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
-        let handle = Handle::current();
+        let Ok(runtime) = file_runtime() else {
+            eprintln!("文件工作线程启动失败，文件服务已关闭");
+            return Self(tx);
+        };
+        let handle = runtime.handle().clone();
         let Ok((vault, policy)) = Vault::open(root, days) else {
             eprintln!("附件数据库或策略不可用，文件服务已关闭");
             return Self(tx);
@@ -93,6 +104,8 @@ impl Service {
             community: Arc::downgrade(community),
             tx: tx.clone(),
             runtime: handle,
+            cloud: r2::Cloud::open(root, &vault),
+            quic_only,
             policy,
             budget,
             view: View::default(),
@@ -122,21 +135,83 @@ impl Service {
             let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
         }
     }
-    pub async fn accept(&self, c: &quinn::Connection, id: &str, session: u64) -> Result<()> {
-        loop {
-            let (out, mut input) = c.accept_bi().await?;
-            let _ = out.set_priority(-10);
-            if let Ok(Ok(raw)) =
-                tokio::time::timeout(Duration::from_secs(4), input.read_u128()).await
-            {
-                let _ = self.0.try_send(Input::Attach(
-                    id.into(),
-                    session,
-                    Uuid::from_u128(raw),
-                    Pipe { out, input },
-                ));
-            }
-        }
+    // TCP has no implicit QUIC session. Verify the same member identity against
+    // this TLS connection and ticket, then check the live grant in the manager.
+    pub async fn accept_tcp(
+        &self,
+        tls: tokio_rustls::TlsAcceptor,
+        socket: tokio::net::TcpStream,
+    ) -> Result<()> {
+        socket.set_nodelay(true)?;
+        let mut connection = tls.accept(socket).await?;
+        ensure!(
+            connection.get_ref().1.alpn_protocol() == Some(FILE_ALPN),
+            "文件协议不匹配"
+        );
+        let ticket = Uuid::from_u128(connection.read_u128().await?);
+        let proof = connection.get_ref().1.export_keying_material(
+            [0u8; 32],
+            FILE_EXPORTER,
+            Some(ticket.as_bytes()),
+        )?;
+        let (input, out) = tokio::io::split(connection);
+        self.attach_authenticated(
+            ticket,
+            proof,
+            Pipe {
+                out: Box::new(out),
+                input: Box::new(input),
+                quic: None,
+                drain: None,
+            },
+        )
+        .await
+    }
+    pub async fn accept_quic(
+        &self,
+        connection: quinn::Connection,
+        out: quinn::SendStream,
+        mut input: quinn::RecvStream,
+    ) -> Result<()> {
+        connection.set_send_window(u64::from(FILE_WINDOW));
+        connection.set_receive_window(FILE_WINDOW.into());
+        let ticket = Uuid::from_u128(input.read_u128().await?);
+        let mut proof = [0; 32];
+        connection
+            .export_keying_material(&mut proof, FILE_EXPORTER, ticket.as_bytes())
+            .map_err(|_| anyhow::anyhow!("无法绑定文件连接"))?;
+        let _ = out.set_priority(-10);
+        let stopped = out.stopped();
+        self.attach_authenticated(
+            ticket,
+            proof,
+            Pipe {
+                out: Box::new(out),
+                input: Box::new(input),
+                quic: Some(connection),
+                drain: Some(Box::pin(async move {
+                    let _ = stopped.await;
+                })),
+            },
+        )
+        .await
+    }
+    async fn attach_authenticated(
+        &self,
+        ticket: Uuid,
+        proof: [u8; 32],
+        mut pipe: Pipe,
+    ) -> Result<()> {
+        let mut key = [0; 32];
+        let mut signature = [0; 64];
+        pipe.input.read_exact(&mut key).await?;
+        pipe.input.read_exact(&mut signature).await?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(&proof, &signature)
+            .map_err(|_| anyhow::anyhow!("文件连接身份验证失败"))?;
+        let id = hex::encode(ring::digest::digest(&ring::digest::SHA256, &key));
+        let _ = self.0.try_send(Input::Attach(id, ticket, pipe));
+        Ok(())
     }
 }
 
@@ -156,6 +231,8 @@ struct Task {
     renew: Instant,
     progress: u64,
     listener: bool,
+    via_quic: bool,
+    r2: Option<r2::Object>,
     up: Option<Pipe>,
     down: Option<Pipe>,
     job: Option<tokio::task::JoinHandle<()>>,
@@ -224,6 +301,8 @@ struct FileUnread {
 struct Manager {
     community: Weak<Mutex<Community>>,
     runtime: Handle,
+    cloud: r2::Cloud,
+    quic_only: bool,
     tx: mpsc::SyncSender<Input>,
     policy: Policy,
     vault: Vault,
@@ -240,6 +319,8 @@ struct Manager {
 }
 impl Manager {
     fn run(&mut self, rx: mpsc::Receiver<Input>) {
+        let runtime = self.runtime.clone();
+        let _enter = runtime.enter();
         let mut next = Instant::now();
         loop {
             let msg = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
@@ -291,7 +372,7 @@ impl Manager {
                             .try_send(ServerFrame::Result { id: request, error });
                     }
                 }
-                Ok(Input::Attach(id, s, ticket, pipe)) => self.attach(&id, s, ticket, pipe),
+                Ok(Input::Attach(id, ticket, pipe)) => self.attach(&id, ticket, pipe),
                 Ok(Input::Credit(ticket, n, reply)) => {
                     if let Some(t) = self.tasks.iter_mut().find(|t| t.ticket == ticket) {
                         t.credit = Some((n, reply));
@@ -303,13 +384,20 @@ impl Manager {
                         let upload = t.route == Route::Upload;
                         let result = result.and_then(|_| self.valid(t)).and_then(|_| {
                             if upload {
-                                let card = self.vault.commit(id, &self.policy)?;
-                                self.publish(&card);
+                                let cloud = t.r2.as_ref().filter(|o| {
+                                    o.verified.load(std::sync::atomic::Ordering::Relaxed)
+                                });
+                                return self.vault.commit(id, &self.policy, cloud).map(Some);
                             }
-                            Ok(())
+                            Ok(None)
                         });
                         match result {
-                            Ok(()) => self.end(ticket, "已完成", true),
+                            Ok(card) => {
+                                if let Some(c) = card {
+                                    self.publish(&c);
+                                }
+                                self.end(ticket, "已完成", true)
+                            }
                             Err(e) => self.end(ticket, &e.to_string(), false),
                         }
                     }
@@ -328,7 +416,7 @@ impl Manager {
         let u = self.view.get(actor)?;
         let p = &self.policy;
         if existing {
-            p.check_type(&f.name, f.size)?;
+            p.classify(&f.name, f.size, f.target.room().is_some())?;
         } else {
             p.check(f)?
         }
@@ -336,7 +424,9 @@ impl Manager {
         let ok = |right| p.allows(right, actor, u.role, room);
         ensure!(ok(Right::Send), "没有发送文件的权限");
         ensure!(
-            f.size <= mib(p.small_mib) || (p.large && ok(Right::Large)),
+            p.channel_rules(room.is_some()).is_some()
+                || f.size <= mib(p.small_mib)
+                || (p.large && ok(Right::Large)),
             "没有大文件权限"
         );
         if let Some(r) = room {
@@ -350,7 +440,9 @@ impl Manager {
         }
         match f.route {
             Route::Upload => ensure!(
-                p.store && ok(Right::Store) && self.vault.days > 0,
+                (p.store || p.channel_rules(room.is_some()).is_some())
+                    && ok(Right::Store)
+                    && self.vault.days > 0,
                 "留存需要开启历史和留存权限"
             ),
             Route::Relay => ensure!(p.relay && ok(Right::Relay), "未授权中转"),
@@ -402,9 +494,11 @@ impl Manager {
         let p = &self.policy;
         let room = f.target.room();
         let ok = |right| p.allows(right, actor, u.role, room);
-        if p.check_type(&f.name, f.size).is_err()
+        if p.classify(&f.name, f.size, room.is_some()).is_err()
             || !ok(Right::Receive)
-            || (f.size > mib(p.small_mib) && (!p.large || !ok(Right::Large)))
+            || (p.channel_rules(room.is_some()).is_none()
+                && f.size > mib(p.small_mib)
+                && (!p.large || !ok(Right::Large)))
             || (f.route == Route::Relay && (!p.relay || !ok(Right::Relay)))
         {
             return false;
@@ -450,7 +544,7 @@ impl Manager {
         if t.route == Route::Download {
             ensure!(
                 !self.vault.fault
-                    && self.policy.downloads
+                    && self.policy.can_download(f)
                     && self.vault.days > 0
                     && self
                         .vault
@@ -498,6 +592,27 @@ impl Manager {
                 marker,
                 rooms: counts.into_iter().collect(),
             });
+        }
+    }
+    fn staging(&self, c: &Card, cancel: bool) {
+        let Some(room) = c.file.target.room() else {
+            return;
+        };
+        if c.file.route != Route::Upload || (!cancel && self.policy.channel_media.is_none()) {
+            return;
+        }
+        for (id, u) in &self.view.users {
+            if u.channel_media
+                && u.files
+                && *id != c.sender
+                && u.reading == Some(room)
+                && self.can_read(id, c)
+            {
+                u.send(FileEvent::Staging {
+                    card: c.clone(),
+                    cancel,
+                });
+            }
         }
     }
     fn publish(&mut self, c: &Card) {
@@ -617,9 +732,14 @@ impl Manager {
     fn status(&self, actor: &str, inspect: bool) {
         let u = &self.view.users[actor];
         let mut p = self.policy.clone();
+        // Older v2 clients use deny_unknown_fields on Policy.
+        if !u.channel_media && p.channel_media.take().is_some() {
+            p.channel = false;
+        }
         let activity = if u.role == Role::Owner && inspect {
             let (used, reserved) = self.vault.counters();
             let mut a = self.budget.activity(&self.vault);
+            a.r2 = Some(self.cloud.status(&self.vault));
             if self.auto_suspended {
                 a.reason.push_str("　自动清理等待服主确认");
             }
@@ -683,6 +803,12 @@ impl Manager {
                 }
                 return Ok(());
             }
+            R2(command) => {
+                ensure!(owner, "只有服主可修改 R2 配置");
+                self.cloud.command(*command, &self.vault, actor)?;
+                self.status(actor, true);
+                return Ok(());
+            }
             Configure {
                 mut policy,
                 finish_existing,
@@ -691,6 +817,11 @@ impl Manager {
                 ensure!(
                     policy.revision == self.policy.revision,
                     "策略版本已变化，请刷新后重试"
+                );
+                ensure!(
+                    u.channel_media
+                        || (policy.channel_media.is_none() && self.policy.channel_media.is_none()),
+                    "请升级客户端后管理文字频道附件"
                 );
                 policy.validate()?;
                 policy.revision += 1;
@@ -797,8 +928,12 @@ impl Manager {
                     ensure!(self.can_read(to, &card), "对方无接收权限");
                 }
                 if upload {
-                    self.check_slot(actor, Route::Upload, card.file.size)?;
-                    self.vault.reserve(card.clone(), &self.policy)?;
+                    self.check_slot(actor, Route::Upload, &card.file)?;
+                    self.vault.reserve_for(
+                        card.clone(),
+                        &self.policy,
+                        self.cloud.prefer_remote(&self.vault, &card.file),
+                    )?;
                     self.enqueue(card, String::new(), Route::Upload)?;
                 } else {
                     ensure!(
@@ -807,7 +942,7 @@ impl Manager {
                         "在线分享已满，请先撤回旧分享"
                     );
                     if card.file.route == Route::Relay {
-                        self.check_slot(actor, Route::Relay, card.file.size)?;
+                        self.check_slot(actor, Route::Relay, &card.file)?;
                     }
                     if let Target::User(to) = &card.file.target
                         && card.file.route == Route::Direct
@@ -874,7 +1009,7 @@ impl Manager {
                 );
                 ensure!(
                     if c.file.route == Route::Upload {
-                        route == Route::Download && self.policy.downloads
+                        route == Route::Download && self.policy.can_download(&c.file)
                     } else {
                         actor != c.sender && c.file.route == route
                     },
@@ -933,7 +1068,15 @@ impl Manager {
                 }
                 self.end(ticket, "已停止，可重新授权后续传", false);
             }
-            Listening { ticket } => {
+            Listening {
+                ticket,
+                port,
+                fingerprint,
+            } => {
+                ensure!(
+                    (port == 0 || port >= 1024) && valid_digest(&fingerprint),
+                    "直连地址无效"
+                );
                 let t = self
                     .tasks
                     .iter_mut()
@@ -948,9 +1091,11 @@ impl Manager {
                     "直连授权无效"
                 );
                 t.listener = true;
-                self.view
-                    .get(&t.receiver)?
-                    .send(FileEvent::Ready { ticket });
+                self.view.get(&t.receiver)?.send(FileEvent::Ready {
+                    ticket,
+                    port,
+                    fingerprint,
+                });
             }
             Report {
                 ticket,
@@ -964,7 +1109,8 @@ impl Manager {
                     .context("授权已过期")?;
                 ensure!(
                     t.started.is_some()
-                        && t.route == Route::Direct
+                        && (t.route == Route::Direct
+                            || (t.route == Route::Download && t.r2.is_some() && t.job.is_none()))
                         && t.receiver == actor
                         && t.bound(u, actor)
                         && bytes <= t.card.file.size,
@@ -972,6 +1118,9 @@ impl Manager {
                 );
                 t.progress = bytes;
                 if done && bytes == t.card.file.size {
+                    if let Some(o) = &t.r2 {
+                        o.verified.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     self.end(ticket, "对方已校验接收", true);
                 }
             }
@@ -980,7 +1129,7 @@ impl Manager {
         Ok(())
     }
 
-    fn check_slot(&self, actor: &str, route: Route, size: u64) -> Result<()> {
+    fn check_slot(&self, actor: &str, route: Route, file: &Offer) -> Result<()> {
         let p = &self.policy;
         ensure!(
             self.tasks.len() < p.queue as usize + 8
@@ -1000,7 +1149,9 @@ impl Manager {
             }
             if route != Route::Upload {
                 ensure!(
-                    self.budget.remaining(p) >= size,
+                    self.budget.remaining(p) >= file.size
+                        || (route == Route::Download
+                            && self.cloud.download_key(&self.vault, file).is_some()),
                     "当日服务器文件出口余额不足"
                 );
             }
@@ -1018,7 +1169,7 @@ impl Manager {
         );
         let mut lan = false;
         let sender_session = if route != Route::Download {
-            self.check_slot(&card.sender, route, card.file.size)?;
+            self.check_slot(&card.sender, route, &card.file)?;
             let s = self.view.get(&card.sender)?.session;
             if route != Route::Upload {
                 ensure!(self.offers.get(&id).is_some_and(|o| o.1 == s), "分享已失效");
@@ -1029,7 +1180,7 @@ impl Manager {
             0
         };
         let receiver_session = if route != Route::Upload {
-            self.check_slot(&receiver, route, card.file.size)?;
+            self.check_slot(&receiver, route, &card.file)?;
             self.view.get(&receiver)?.session
         } else {
             0
@@ -1052,6 +1203,8 @@ impl Manager {
             started: None,
             renew: Instant::now(),
             listener: false,
+            via_quic: false,
+            r2: None,
             progress: 0,
             up: None,
             down: None,
@@ -1062,23 +1215,43 @@ impl Manager {
         };
         self.valid(&t)?;
         t.tell(&self.view, FileEvent::Queued { ticket, id });
+        if route == Route::Upload {
+            self.staging(&t.card, false);
+        }
         self.tasks.push_back(t);
         Ok(())
     }
-    fn attach(&mut self, id: &str, s: u64, ticket: Uuid, pipe: Pipe) {
+    fn attach(&mut self, id: &str, ticket: Uuid, pipe: Pipe) {
         let Ok(u) = self.view.get(id) else { return };
         let Some(t) = self.tasks.iter().find(|t| t.ticket == ticket) else {
             return;
         };
-        if u.session != s
-            || t.started.is_none()
-            || t.job.is_some()
-            || t.route == Route::Direct
-            || self.valid(t).is_err()
-        {
+        if !t.bound(u, id) || t.started.is_none() || t.job.is_some() || self.valid(t).is_err() {
             return;
         }
         let t = self.tasks.iter_mut().find(|t| t.ticket == ticket).unwrap();
+        if !t.participants().any(|member| member == id) {
+            return;
+        }
+        t.via_quic |= pipe.quic.is_some();
+        if t.route == Route::Direct {
+            let Some(connection) = &pipe.quic else { return };
+            if !t.listener
+                || connection.remote_address().ip().to_canonical()
+                    != u.connection.remote_address().ip().to_canonical()
+            {
+                return;
+            }
+            if t.down_id() == Some(id) && t.down.is_none() {
+                t.down = Some(pipe);
+                self.view.users[&t.card.sender].send(FileEvent::DirectQuic { ticket });
+            } else if t.up_id() == Some(id)
+                && let Some(receiver) = t.down.take()
+            {
+                t.job = Some(self.runtime.spawn(streams::rendezvous(pipe, receiver)));
+            }
+            return;
+        }
         if t.up_id() == Some(id) && t.up.is_none() {
             t.up = Some(pipe);
         } else if t.down_id() == Some(id) && t.down.is_none() {
@@ -1094,6 +1267,13 @@ impl Manager {
                 .map(|r| self.vault.path(r.blob, r.ready));
             let transfer = streams::Transfer {
                 meter: self.budget.meter.clone(),
+                cloud: t.r2.as_ref().and_then(|o| self.cloud.fetch(o)),
+                remote_only: self
+                    .vault
+                    .records
+                    .get(&t.card.file.id)
+                    .is_some_and(|r| self.vault.cloud_only.contains(&r.blob)),
+                min_free: mib(self.policy.free_mib),
                 tx: self.tx.clone(),
                 ticket,
                 file: t.card.file.clone(),
@@ -1107,6 +1287,10 @@ impl Manager {
     fn end(&mut self, ticket: Uuid, text: &str, success: bool) {
         if let Some(i) = self.tasks.iter().position(|t| t.ticket == ticket) {
             let t = self.tasks.remove(i).unwrap();
+            self.cloud.finished(&t, success);
+            if t.route == Route::Upload && !success {
+                self.staging(&t.card, true);
+            }
             let id = t.card.file.id;
             t.tell(
                 &self.view,
@@ -1141,14 +1325,17 @@ impl Manager {
                 .get(id)
                 .is_some_and(|u| u.session == state.session)
         });
-        let changed = self.budget.sample(&self.view, &self.vault, &self.policy);
-        if changed && !self.policy.enabled {
-            for u in self.view.users.values() {
-                if u.files {
-                    u.connection.set_max_concurrent_bi_streams(1u8.into());
+        if self.cloud.tick(&self.vault, &self.tasks) {
+            for (id, u) in &self.view.users {
+                if u.role == Role::Owner && u.files {
+                    self.status(id, true);
                 }
             }
         }
+        let quic_files = self.tasks.iter().any(|t| t.via_quic);
+        let changed = self
+            .budget
+            .sample(&self.view, &self.vault, &self.policy, quic_files);
         if !self.policy.enabled && (!self.tasks.is_empty() || !self.offers.is_empty()) {
             self.stop();
         }
@@ -1196,11 +1383,19 @@ impl Manager {
                 .is_none_or(|n| n < mib(self.policy.free_mib));
         let mut stop = vec![];
         for t in &self.tasks {
-            if t.route == Route::Upload && disk_low {
+            if t.route == Route::Upload
+                && disk_low
+                && !t.r2.as_ref().map_or_else(
+                    || self.cloud.prefer_remote(&self.vault, &t.card.file),
+                    |o| !o.keep_local,
+                )
+            {
                 stop.push((t.ticket, "服务器磁盘安全余量不足，请稍后重试".into()));
             } else if let Err(e) = self.valid(t) {
                 stop.push((t.ticket, e.to_string()));
-            } else if t.started.is_some_and(|s| s.elapsed().as_secs() > 30)
+            } else if t
+                .started
+                .is_some_and(|s| s.elapsed().as_secs() > t.r2.as_ref().map_or(30, |o| o.deadline))
                 && (if t.route == Route::Direct {
                     !t.listener
                 } else {
@@ -1267,6 +1462,7 @@ impl Manager {
             active.insert(t.ticket);
         }
         let mut overflow = vec![];
+        let mut offline = vec![];
         for t in &mut self.tasks {
             let ticket = t.ticket;
             let direct = t.route == Route::Direct;
@@ -1275,6 +1471,8 @@ impl Manager {
             }
             let text = if !active.contains(&ticket) {
                 "并发限额，排队中"
+            } else if direct && t.via_quic && self.budget.voice_blocked() {
+                "语音保护暂停，网络稳定后恢复"
             } else if !direct && !self.budget.reason.is_empty() {
                 self.budget.reason.as_str()
             } else {
@@ -1300,10 +1498,15 @@ impl Manager {
                     .max()
                     .unwrap_or(1)
                     .max(1);
-                if !active.contains(&ticket) {
+                if !active.contains(&ticket) || (t.via_quic && self.budget.voice_blocked()) {
                     0
                 } else {
-                    p.direct_kbps.min((p.direct_total_kbps / max).max(1))
+                    let rate = p.direct_kbps.min((p.direct_total_kbps / max).max(1));
+                    if t.via_quic && self.budget.voice_active() {
+                        rate.min(256)
+                    } else {
+                        rate
+                    }
                 }
             } else {
                 0
@@ -1316,14 +1519,23 @@ impl Manager {
                     (t.route, t.up_id().unwrap_or(&t.receiver).to_owned()),
                     Instant::now(),
                 );
+                t.r2 = self.cloud.grant(&self.vault, t);
+                if t.route == Route::Download
+                    && t.r2.is_none()
+                    && self
+                        .vault
+                        .records
+                        .get(&t.card.file.id)
+                        .is_some_and(|r| self.vault.cloud_only.contains(&r.blob))
+                {
+                    offline.push(ticket);
+                    continue;
+                }
                 t.started = Some(Instant::now());
                 t.renew = Instant::now();
                 t.rate = kbps;
                 for id in t.participants() {
                     let u = &self.view.users[id];
-                    if !direct {
-                        u.connection.set_max_concurrent_bi_streams(9u8.into());
-                    }
                     let peer = direct.then(|| {
                         self.view.users[if id == t.card.sender {
                             &t.receiver
@@ -1339,6 +1551,8 @@ impl Manager {
                         route: t.route,
                         receiver: t.receiver.clone(),
                         peer,
+                        quic_only: self.quic_only,
+                        r2: t.r2.as_ref().map(|o| o.url.clone()),
                         lease_secs: p.lease_secs,
                         kbps,
                     }));
@@ -1365,6 +1579,9 @@ impl Manager {
             .allocate(&mut self.tasks, &active, &self.vault, p)
         {
             overflow.push(ticket);
+        }
+        for ticket in offline {
+            self.end(ticket, "R2 暂不可用，此附件没有本地副本，请稍后重试", false);
         }
         for ticket in overflow {
             self.end(ticket, "当日额度用尽或账本不可写，请稍后重试", false);

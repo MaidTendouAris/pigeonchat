@@ -60,7 +60,7 @@ pub(crate) fn client(
         move |window, cx| {
             let mut profile = Profile {
                 name: "Local".into(),
-                address: "127.0.0.1:49000".into(),
+                address: "127.0.0.1:32579".into(),
                 ..Default::default()
             };
             profile
@@ -208,10 +208,10 @@ fn sidebar_navigation_preserves_the_call_and_restores_the_conversation(cx: &mut 
         window.click(("rail-bookmark", 0usize), cx);
         assert!(window.find("server-preview").visible());
         assert_eq!(model.read(cx).current_room(), Some(1));
-        assert_eq!(model.read(cx).profile.address, "127.0.0.1:49000");
+        assert_eq!(model.read(cx).profile.address, "127.0.0.1:32579");
         assert_eq!(
             model.read(cx).fields.address.read(cx).value().as_str(),
-            "127.0.0.1:49000"
+            "127.0.0.1:32579"
         );
         window.click("dock-settings", cx);
         window.click("settings-back", cx);
@@ -425,8 +425,17 @@ fn channel_management_and_bookmark_default_are_discoverable(cx: &mut TestAppCont
     });
     with_subwindow(visual, &model, &SubWindowKey::ChannelEditor, |w, cx| {
         assert!(w.find("save-channel").visible());
+        assert!(w.try_find("voice-bitrate").is_none());
         w.click(("channel-kind", 0usize), cx);
         assert!(!model.read(cx).channel_form.category);
+        w.render_frame(cx);
+        w.click("voice-bitrate", cx);
+    });
+    with_subwindow(visual, &model, &SubWindowKey::ChannelEditor, |w, cx| {
+        assert!(w.find("popup-menu").visible());
+        w.press("down", cx);
+        w.press("enter", cx);
+        assert_eq!(model.read(cx).channel_form.voice_kbps, Some(8));
     });
     visual.update(|window, cx| {
         model.update(cx, |this, cx| {
@@ -697,6 +706,7 @@ fn snapshot() -> Snapshot {
                     description: String::new(),
                     category: false,
                     text_only: false,
+                    voice_kbps: None,
                     position: id,
                 },
                 can_join: true,
@@ -823,63 +833,139 @@ fn drag_self_respects_locked_rooms_and_prevents_cycle_reparenting(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn inbox_and_composer_are_separate_from_live_chat(cx: &mut TestAppContext) {
+fn offline_mail_is_unified_with_direct_messages(cx: &mut TestAppContext) {
     let (model, visual, _temp, _runtime) = client(cx);
-    visual.simulate_resize(size(px(790.), px(510.)));
+    visual.simulate_resize(size(px(1120.), px(690.)));
     visual.update(|window, cx| {
         model.update(cx, |this, cx| {
             let state = this.snapshot.as_mut().unwrap();
+            state.chat.mail = true;
             state.tools.as_mut().unwrap().mail_days = 7;
             state.members[0].role = Role::Member;
-            this.letters.push(pigeon_protocol::Letter {
-                id: 9,
-                sender: "remote".into(),
-                name: "Remote".into(),
-                text: "你好".into(),
-                read: false,
-                sent_at: 1,
+            state
+                .tools
+                .as_mut()
+                .unwrap()
+                .offline
+                .push(pigeon_protocol::OfflineMember {
+                    id: "offline-peer".into(),
+                    name: "OfflinePeer".into(),
+                });
+            this.control(pigeon_protocol::ServerFrame::Mailbox {
+                letters: vec![pigeon_protocol::Letter {
+                    id: 9,
+                    sender: "offline-peer".into(),
+                    name: "OfflinePeer".into(),
+                    text: "离线留言内容".into(),
+                    read: false,
+                    sent_at: 1,
+                }],
             });
-            this.open_direct("remote".into(), window, cx);
-            this.set_compose("online only", window, cx);
             cx.notify();
         });
         window.render_frame(cx);
-        window.click("leave-mail", cx);
+        // No standalone inbox button in toolbar; unread badge lives on unified Directs rail button.
+        assert!(window.try_find("mail-button").is_none());
+        assert!(window.find("dock-directs-badge").visible());
+        assert_eq!(model.read(cx).total_direct_unread(), 1);
+        window.click("private-nav-offline-peer", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            model.read(cx).private_active.as_deref(),
+            Some("offline-peer")
+        );
+        assert!(window.try_find("leave-mail").is_none());
+        assert!(window.find("letter-row-9").visible());
+        assert_eq!(model.read(cx).total_direct_unread(), 0);
+        assert!(window.try_find("dock-directs-badge").is_none());
+        // Right-clicking the offline letter opens the DM context menu.
+        window.right_click("letter-row-9", cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn receive_agc_toggle_and_member_slider_persist(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point};
+    let (model, visual, temp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(790.)));
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("member-remote", cx);
+    });
+    visual.run_until_parked();
+    let bar = visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("slider-bar-container").visible());
+        window.find("slider-bar-container").bounds()
+    });
+    assert!(bar.size.width > px(110.));
+    let pos = |fraction: f32| point(bar.origin.x + bar.size.width * fraction, bar.center().y);
+    visual.simulate_mouse_down(pos(1.0 / 3.0), MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(pos(0.4), Some(MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(pos(0.9), Some(MouseButton::Left), Default::default());
+    visual.simulate_mouse_up(pos(0.9), MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        let actual = model.read(cx).contact("remote").unwrap().volume();
+        assert!(
+            (255..=290).contains(&actual),
+            "unexpected slider volume {actual}"
+        );
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("escape", cx);
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("member-remote", cx);
     });
     with_subwindow(
         visual,
         &model,
-        &SubWindowKey::ComposeMail("remote".into()),
+        &SubWindowKey::Member("remote".into()),
         |w, cx| {
-            w.click("send-mail", cx);
-            assert!(model.read(cx).notice.as_ref().unwrap().contains("2000"));
-            w.press("escape", cx);
+            assert!(w.find("slider-bar-container").visible());
+            w.click("slider-bar-container", cx);
+            w.render_frame(cx);
+            w.press("home", cx);
+        },
+    );
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member("remote".into()),
+        |w, cx| {
+            assert_eq!(model.read(cx).contact("remote").unwrap().volume(), 0);
+            w.press("end", cx);
         },
     );
     visual.run_until_parked();
-    visual.update(|window, cx| {
-        window.click("mail-button", cx);
-    });
-    with_subwindow(visual, &model, &SubWindowKey::Inbox, |w, cx| {
-        w.click(("mail-delete", 9usize), cx);
-        assert_eq!(model.read(cx).letters.len(), 1);
-        w.click(("mail-cancel", 9usize), cx);
-        w.click(("mail-reply", 9usize), cx);
-    });
-    with_subwindow(
-        visual,
-        &model,
-        &SubWindowKey::ComposeMail("remote".into()),
-        |w, _| {
-            assert!(w.find("send-mail").visible());
-        },
-    );
     visual.update(|_, cx| {
-        assert_eq!(
-            model.read(cx).fields.compose.read(cx).value().as_str(),
-            "online only"
-        );
+        assert_eq!(model.read(cx).contact("remote").unwrap().volume(), 300);
     });
+    visual.update(|w, cx| {
+        w.click("dock-settings", cx);
+        w.click(("settings-page", SettingsPage::Output as usize), cx);
+        assert!(voice_options(&model.read(cx).profile.preferences).receive_agc);
+        w.click("receive-agc", cx);
+        assert!(!voice_options(&model.read(cx).profile.preferences).receive_agc);
+    });
+    let saved = ProfileStore::open(temp.path().into())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert!(!saved.preferences.receive_agc);
+    assert_eq!(
+        saved.contacts["local-test-fingerprint"]["remote"].volume(),
+        300
+    );
 }
 
 #[gpui_kit::test]
@@ -977,6 +1063,8 @@ fn file_controls_cards_keyboard_and_privacy(cx: &mut TestAppContext) {
                         route: Route::Direct,
                         caption: "测试说明".into(),
                         sha256: "a".repeat(64),
+                        width: None,
+                        height: None,
                     },
                     author: "Remote".into(),
                     sender: "remote".into(),
@@ -1039,7 +1127,7 @@ fn file_controls_cards_keyboard_and_privacy(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
-    use gpui_kit::WindowVisibility;
+    use gpui_kit::{Focusable, WindowVisibility};
     use pigeon_protocol::{Command, files::*};
     use std::{
         sync::Arc,
@@ -1122,6 +1210,7 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
                     description: None,
                     category: None,
                     text_only: Some(true),
+                    voice_kbps: None,
                 },
                 None,
             );
@@ -1183,11 +1272,18 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
     wait(visual, &|w| w.files.states.values().any(|s| s == "已完成"));
     visual.update(|w, cx| {
         w.render_frame(cx);
-        let height = w.find(("expand-image", 0usize)).bounds().size.height;
         w.click(("expand-image", 0usize), cx);
+    });
+    with_subwindow(visual, &model, &SubWindowKey::Media, |w, cx| {
+        assert!(w.find("viewer-canvas").visible());
+        w.click("zoom-in", cx);
         w.render_frame(cx);
-        assert!(w.find(("expand-image", 0usize)).bounds().size.height > height);
-        w.click(("expand-image", 0usize), cx);
+        assert!(w.find("zoom-fit").visible());
+        w.click("media-close", cx);
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
         w.click(("save-file", 0usize), cx);
     });
     assert!(visual.did_prompt_for_new_path());
@@ -1197,6 +1293,93 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
     wait(visual, &|_| dest.exists());
     visual.simulate_visibility_change(WindowVisibility::Visible);
     assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&src).unwrap());
+    visual.update(|_, cx| {
+        model.update(cx, |this, _| {
+            let mut policy = this.files.policy.clone().unwrap();
+            policy.channel_media = Some(ChannelMedia {
+                images: true,
+                ..Default::default()
+            });
+            policy.store = false;
+            policy.downloads = false;
+            policy.previews = false;
+            this.file_request(FileRequest::Configure {
+                policy: Box::new(policy),
+                finish_existing: false,
+            });
+        })
+    });
+    wait(visual, &|ws| {
+        ws.files
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.channel_media.is_some())
+    });
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.set_compose("cached post", w, cx);
+            ws.send_text(w, cx);
+        })
+    });
+    wait(visual, &|ws| {
+        ws.messages
+            .get(&3)
+            .is_some_and(|m| m.values().any(|m| m.text == "cached post"))
+    });
+    // Re-enter the text channel in a fresh connection. No local source,
+    // path prompt or explicit file accept should be needed for the thumbnail.
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.disconnect(w, cx);
+            let db = dir.path().join("channel-cache.sqlite3");
+            assert!(db.is_file());
+            this.cache = crate::cache::Cache::new(db, 2048);
+            set(&this.fields.address, &addr, w, cx);
+            this.connect_fields(w, cx);
+        })
+    });
+    wait(visual, &|ws| {
+        ws.channel(3).is_some() && ws.files.policy.is_some()
+    });
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.select_channel(3, w, cx);
+            cx.notify();
+        })
+    });
+    wait(visual, &|ws| !ws.files.previews.is_empty());
+    visual.update(|w, cx| {
+        let files = &model.read(cx).files;
+        assert!(files.sources.is_empty());
+        assert!(
+            files
+                .progress
+                .values()
+                .any(|p| p.saved && p.ticket.is_nil()),
+            "expected local hit, cache failed={}",
+            model.read(cx).cache.failed
+        );
+        assert!(
+            model
+                .read(cx)
+                .messages
+                .get(&3)
+                .is_some_and(|log| log.values().any(|m| m.text == "cached post"))
+        );
+        w.render_frame(cx);
+        let media = w.find(("expand-image", 0usize));
+        assert!(media.visible());
+        let bounds = media.bounds();
+        assert!(
+            bounds.size.width > px(220.) && bounds.size.height > px(100.),
+            "{bounds:?}"
+        );
+        assert!(
+            (f32::from(bounds.size.width) / f32::from(bounds.size.height) - 4. / 3.).abs() < 0.03,
+            "{bounds:?}"
+        );
+    });
+    assert!(!visual.did_prompt_for_new_path());
     let position = visual.update(|w, cx| {
         model.update(cx, |this, cx| {
             this.open_community();
@@ -1211,7 +1394,9 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
     });
     visual.simulate_event(gpui_kit::FileDropEvent::Pending { position });
     visual.simulate_event(gpui_kit::FileDropEvent::Submit { position });
-    wait(visual, &|w| w.panel == Panel::Chat);
+    wait(visual, &|w| {
+        w.panel == Panel::Chat && w.files.drafts.len() == 2
+    });
     visual.update(|w, cx| {
         w.press("escape", cx);
         let mut png = std::io::Cursor::new(vec![]);
@@ -1220,7 +1405,20 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
             .unwrap();
         let screenshot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png.into_inner());
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&screenshot));
+        model
+            .read(cx)
+            .fields
+            .compose
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        w.render_frame(cx);
         w.press("ctrl-v", cx);
+        assert_eq!(
+            model.read(cx).files.busy + model.read(cx).files.drafts.len(),
+            3,
+            "paste event did not stage screenshot"
+        );
     });
     wait(visual, &|w| w.panel == Panel::Chat);
     let start = Instant::now();
@@ -1232,9 +1430,57 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
         }) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(4));
+        if start.elapsed() > Duration::from_secs(6) {
+            visual.update(|_, cx| {
+                let ws = model.read(cx);
+                panic!(
+                    "missing drafts, count {}, busy {}, reason {:?}",
+                    ws.files.drafts.len(),
+                    ws.files.busy,
+                    ws.files.problem
+                );
+            });
+        }
         std::thread::sleep(Duration::from_millis(15));
     }
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| this.set_compose("album\n\ncaption", w, cx));
+        w.render_frame(cx);
+        w.click("send", cx);
+    });
+    wait(visual, &|ws| {
+        ws.files.drafts.is_empty()
+            && ws
+                .files
+                .cards
+                .values()
+                .filter(|c| c.file.caption == "album\n\ncaption" && c.expires > 0)
+                .count()
+                == 3
+    });
+    // Revoking a media type must evict its existing auto-download and thumbnail,
+    // even when other channel file types are still permitted.
+    let preview_path = visual.update(|_, cx| {
+        model.update(cx, |ws, _| {
+            let cached = *ws.files.progress.iter().find(|(_, p)| p.saved).unwrap().0;
+            let path = ws.files.local_media(cached).unwrap().clone();
+            assert!(path.is_file());
+            let mut policy = ws.files.policy.clone().unwrap();
+            policy.channel_media = Some(ChannelMedia {
+                files: true,
+                ..Default::default()
+            });
+            ws.file_request(FileRequest::Configure {
+                policy: Box::new(policy),
+                finish_existing: false,
+            });
+            path
+        })
+    });
+    wait(visual, &|ws| {
+        ws.files.cards.is_empty() && ws.files.previews.is_empty()
+    });
+    assert!(!preview_path.exists());
     visual.update(|w, cx| model.update(cx, |this, cx| this.disconnect(w, cx)));
     rt.block_on(server.shutdown());
     serve.abort();
@@ -1842,6 +2088,9 @@ fn text_view_directs_emoji_and_language_do_not_interrupt_voice(cx: &mut TestAppC
                 name: "Remote".into(),
                 text: "hello".into(),
                 sent_at: 1,
+                recalled: false,
+                recalled_by_admin: false,
+                reply: None,
             };
             this.control(ServerFrame::History {
                 channel: 3,
@@ -1985,7 +2234,10 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
                     downloads: true,
                     ..Default::default()
                 }),
-                activity: Some(Box::default()),
+                activity: Some(Box::new(pigeon_protocol::files::Activity {
+                    r2: Some(Box::default()),
+                    ..Default::default()
+                })),
             }));
             this.bans.push(pigeon_protocol::Ban {
                 id: "banned-id".into(),
@@ -2026,7 +2278,7 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
         assert!(w.find(("unban", 0usize)).visible());
     });
 
-    // Exercise the redesigned Current Server Settings sub-window (3 sections + 5 File Transfer tabs).
+    // Exercise the redesigned Current Server Settings sub-window (3 sections + 6 advanced File Transfer tabs).
     with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
         // Section 0: Overview & Access.
         assert!(w.find("save-server-password").visible());
@@ -2037,7 +2289,7 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
         assert!(w.find(("chat-toggle", 0usize)).visible());
         assert!(w.find(("chat-step", 0usize)).visible());
 
-        // Section 2: File Transfer (5 segmented tabs).
+        // Section 2: File Transfer and owner-only R2 settings.
         w.click(("srv-nav", 2usize), cx);
         w.render_frame(cx);
         assert!(w.find("preset-direct-only").visible());
@@ -2074,6 +2326,14 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
         w.render_frame(cx);
         assert!(w.find("inspect-files").visible());
         assert!(w.try_find("preview-clean").is_some());
+        w.click(("file-tab", 5usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("r2-enabled").is_some());
+        assert!(w.try_find("r2-room-limits").is_some());
+        assert!(w.try_find("r2-store-limits").is_some());
+        assert!(w.try_find("r2-capacity").is_some());
+        assert!(w.try_find("r2-local").is_some());
+        assert!(w.try_find("r2-save").is_some());
 
         // Discard draft clears the sticky bar, and Escape closes the sub-window.
         w.click("discard-files", cx);
@@ -2195,6 +2455,229 @@ fn fresh_server_enters_main_text_channel_without_voice_and_blocks_deleting_last_
         w.current_room() == Some(DEFAULT_VOICE)
     });
 
+    // A second real QUIC client joins the call, then exits without sending LeaveVoice.
+    use pigeon_client::{
+        Link, LinkEvent,
+        transfer::{Progress, describe},
+    };
+    use pigeon_protocol::{ServerFrame, files::*};
+    let identity = Identity::generate().unwrap();
+    let peer = identity.fingerprint();
+    let mut guest = Link::start(
+        rt.handle(),
+        addr.clone(),
+        "Guest".into(),
+        identity,
+        Some(server.fingerprint.clone()),
+        false,
+        Default::default(),
+    );
+    let control = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if let LinkEvent::Files(control) = guest.events.recv().await.unwrap() {
+                    break control;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    assert!(guest.request(
+        uuid::Uuid::new_v4(),
+        Command::Join {
+            channel: DEFAULT_VOICE
+        }
+    ));
+    wait_until(&mut *visual, "guest in call", &|w| {
+        w.snapshot.as_ref().is_some_and(|s| {
+            s.members
+                .iter()
+                .filter(|m| m.room == Some(DEFAULT_VOICE))
+                .count()
+                == 2
+        })
+    });
+    visual.update(|_, cx| {
+        model.update(cx, |this, _| {
+            this.request(
+                Command::SaveChannel {
+                    channel: None,
+                    parent: None,
+                    password: None,
+                    name: "Operations".into(),
+                    topic: String::new(),
+                    capacity: 0,
+                    access: Access::default(),
+                    lifetime: None,
+                    description: None,
+                    category: None,
+                    text_only: Some(false),
+                    voice_kbps: None,
+                },
+                None,
+            );
+        });
+    });
+    wait_until(&mut *visual, "second voice channel", &|w| {
+        w.snapshot
+            .as_ref()
+            .unwrap()
+            .channels
+            .iter()
+            .any(|v| v.channel.name == "Operations")
+    });
+    let ops = visual.update(|_, cx| {
+        model
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .channels
+            .iter()
+            .find(|v| v.channel.name == "Operations")
+            .unwrap()
+            .channel
+            .id
+    });
+    // Recreate the timeout card, then exercise both relay approvals and a real
+    // 162 KiB transfer. The TCP rejection path is covered by network::blocked_direct.
+    visual.update(|_, cx| {
+        model.update(cx, |this, _| {
+            this.request(
+                FileRequest::Configure {
+                    policy: Box::new(Policy {
+                        enabled: true,
+                        relay: true,
+                        documents: true,
+                        ..Default::default()
+                    }),
+                    finish_existing: false,
+                }
+                .into(),
+                None,
+            );
+        })
+    });
+    wait_until(visual, "relay enabled", &|ws| {
+        ws.files.policy.as_ref().is_some_and(|p| p.relay)
+    });
+    let src = dir.path().join("retry.txt");
+    let dest = dir.path().join("saved.txt");
+    std::fs::write(&src, vec![42_u8; 162 * 1024]).unwrap();
+    let file = rt
+        .block_on(describe(
+            &src,
+            Target::User(peer.clone()),
+            Route::Direct,
+            "caption".into(),
+        ))
+        .unwrap();
+    let id = file.id;
+    let ticket = uuid::Uuid::new_v4();
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.open_direct(peer, w, cx);
+            let me = this.me().unwrap().clone();
+            this.files.sources.insert(id, src.clone());
+            this.file_event(FileEvent::Published(Card {
+                file,
+                sender: me.id,
+                author: me.name,
+                created: 1,
+                expires: i64::MAX,
+                unavailable: None,
+            }));
+            this.file_event(FileEvent::Queued { id, ticket });
+            let mut p = Progress {
+                id,
+                ticket,
+                bytes: 0,
+                speed: 0,
+                error: None,
+                saved: false,
+            };
+            this.file_progress(p.clone());
+            p.error = Some("直连超时".into());
+            this.file_progress(p);
+            this.file_event(FileEvent::State {
+                id,
+                ticket,
+                text: "已取消".into(),
+                ended: true,
+                success: false,
+            });
+            assert_eq!(this.files.states[&id], "直连超时");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("retry-relay", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.find(("cancel-relay", 0usize)).visible());
+        assert_eq!(model.read(cx).files.cards.len(), 1);
+        w.click(("retry-relay", 0usize), cx);
+    });
+    let offered = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let LinkEvent::Control(ServerFrame::Files { event }) =
+                    guest.events.recv().await.unwrap()
+                    && let FileEvent::Published(card) = *event
+                {
+                    break card;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    assert_ne!(offered.file.id, id);
+    assert_eq!(offered.file.caption, "caption");
+    assert_eq!(offered.file.route, Route::Relay);
+    assert!(!dest.exists());
+    control.receive(&offered, dest.clone()).unwrap();
+    wait_until(visual, "relay saved", &|ws| {
+        dest.exists()
+            && ws
+                .files
+                .states
+                .get(&offered.file.id)
+                .is_some_and(|s| s == "已完成")
+    });
+    assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dest).unwrap());
+    drop(control);
+    drop(guest);
+    wait_until(&mut *visual, "guest removed", &|w| {
+        w.snapshot.as_ref().unwrap().members.len() == 1
+    });
+    visual.update(|window, cx| {
+        model.update(cx, |this, cx| {
+            this.profile.preferences.voice_mode = pigeon_client::VoiceMode::Continuous;
+            this.mic_muted = false;
+            this.deafened = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click(("room", ops as usize), cx);
+        window.render_frame(cx);
+        assert_eq!(model.read(cx).current_room(), Some(DEFAULT_VOICE));
+        window.click("mute-before-join", cx);
+        assert!(model.read(cx).mic_muted);
+        window.render_frame(cx);
+        window.click("join-room", cx);
+        assert!(model.read(cx).voice_change_pending());
+    });
+    wait_until(&mut *visual, "switch directly via details", &|w| {
+        w.current_room() == Some(ops) && !w.voice_change_pending()
+    });
+    visual.update(|window, cx| {
+        assert!(model.read(cx).join_error.is_none());
+        window.render_frame(cx);
+        window.click(("room", DEFAULT_TEXT as usize), cx);
+    });
+    wait_until(&mut *visual, "text reopened after peer quit", &|w| {
+        w.text_ready == Some(DEFAULT_TEXT) && w.text_loading.is_none()
+    });
     visual.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.find("current-voice-room").visible());
@@ -2293,6 +2776,7 @@ fn channel_drag_drop_places_before_into_after_and_root_end(cx: &mut TestAppConte
                     description: None,
                     category: Some(true),
                     text_only: None,
+                    voice_kbps: None,
                 },
                 None,
             );
@@ -2310,6 +2794,7 @@ fn channel_drag_drop_places_before_into_after_and_root_end(cx: &mut TestAppConte
                         description: None,
                         category: None,
                         text_only: None,
+                        voice_kbps: None,
                     },
                     None,
                 );
@@ -2403,4 +2888,1420 @@ fn channel_drag_drop_places_before_into_after_and_root_end(cx: &mut TestAppConte
     visual.update(|window, cx| model.update(cx, |this, cx| this.disconnect(window, cx)));
     rt.block_on(server.shutdown());
     serve.abort();
+}
+
+#[gpui_kit::test]
+fn english_narrow_sidebar_and_accessible_chat(cx: &mut TestAppContext) {
+    use pigeon_client::Language;
+    use pigeon_protocol::{Letter, Message, TextState};
+    let (model, visual, _temp, _rt) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(690.)));
+    visual.simulate_accessibility_activation();
+    visual.update(|_, cx| {
+        model.update(cx, |this, cx| {
+            this.profile.preferences.sidebar_width = 218;
+            this.profile.preferences.page_animations = false;
+            this.profile.preferences.language = Language::English;
+            crate::i18n::apply(Language::English);
+            let state = this.snapshot.as_mut().unwrap();
+            state.server = "PigeonChat 社区".into();
+            state.channels[0].channel.name = "大厅".into();
+            state.channels[1].channel.text_only = true;
+            state.tools.as_mut().unwrap().mail_days = 7;
+            state.unread.push(TextState {
+                channel: 2,
+                unread: 7,
+                oldest: 1,
+                latest: 7,
+            });
+            this.letters.push(Letter {
+                id: 1,
+                sender: "remote".into(),
+                name: "Remote".into(),
+                text: "Mail".into(),
+                read: false,
+                sent_at: 1,
+            });
+            this.messages.entry(1).or_default().insert(
+                1,
+                Message {
+                    id: 1,
+                    channel: 1,
+                    client_id: uuid::Uuid::new_v4(),
+                    sender: "remote".into(),
+                    name: "Remote".into(),
+                    text: "Accessible chat message".into(),
+                    sent_at: 1,
+                    recalled: false,
+                    recalled_by_admin: false,
+                    reply: None,
+                },
+            );
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let tree = w.debug_a11y_tree_json().expect("accessibility tree");
+        crate::i18n::apply(Language::SimplifiedChinese);
+        for name in [
+            "PigeonChat 社区, 2 online, 2 channels",
+            "Direct messages, 1 unread",
+            "Collapse 大厅",
+            "Voice channel · 大厅",
+            "Text channel · Room · 7 unread",
+            "Remote ·",
+            "Accessible chat message",
+            "Whisper",
+        ] {
+            assert!(tree.contains(name), "missing accessibility node {name}");
+        }
+        let header = w.find("server-heading").bounds();
+        for id in ["bulletin-button", "voice-list-button", "contacts-button"] {
+            let bounds = w.find(id).bounds();
+            assert!(
+                bounds.left() >= header.left() && bounds.right() <= header.right(),
+                "{id} outside sidebar"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn long_bulletin_keeps_actions_in_view_and_validation_local(cx: &mut TestAppContext) {
+    let (model, visual, _temp, _rt) = client(cx);
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            let state = this.snapshot.as_mut().unwrap();
+            state.members[0].role = Role::Owner;
+            state.tools.as_mut().unwrap().announcement = "原".repeat(512);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("bulletin-button", cx);
+    });
+    with_subwindow(visual, &model, &SubWindowKey::Bulletin, |w, cx| {
+        let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
+        let sub = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<crate::subwindows::SubWindow>()
+            .ok()
+            .unwrap();
+        let input = sub.read(cx).inputs.announcement.clone().unwrap();
+        let before = model.read(cx).center.unread;
+        for (text, invalid) in [
+            ("新".repeat(513), true),
+            ("🙂".repeat(512), false),
+            ("x\u{7}y".to_owned(), true),
+        ] {
+            input.update(cx, |ta, cx| ta.set_value(text, w, cx));
+            sub.update(cx, |_, cx| cx.notify());
+            w.render_frame(cx);
+            for button in ["publish", "reload-announcement"] {
+                let action = w.find(button);
+                assert!(action.visible());
+                assert!(action.bounds().bottom() <= w.viewport_size().height);
+            }
+            assert_eq!(w.find("publish").disabled().unwrap_or_default(), invalid);
+            if invalid {
+                w.click("publish", cx);
+            }
+            assert_eq!(model.read(cx).center.unread, before);
+        }
+        w.click("reload-announcement", cx);
+        assert_eq!(input.read(cx).value().as_str(), "原".repeat(512));
+    });
+}
+
+// Use a separate runtime so the server can stop processing packets without
+// closing QUIC or sending a disconnect. The client and UI keep running.
+#[gpui_kit::test]
+fn sync_failure_watchdog_clears_stale_presence_and_reopens_history(cx: &mut TestAppContext) {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    let (model, visual, temp, _client_rt) = client(cx);
+    let server_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = server_rt.block_on(async {
+        let server = Arc::new(
+            pigeon_server::Server::open(&temp.path().join("stall"), "127.0.0.1:0".parse().unwrap())
+                .unwrap(),
+        );
+        let worker = server.clone();
+        tokio::spawn(async move { worker.serve().await });
+        server
+    });
+    let addr = server.local_addr().unwrap().to_string();
+    let wait_for =
+        |visual: &mut VisualTestContext, serve: bool, check: &dyn Fn(&Workspace) -> bool| {
+            let until = Instant::now() + Duration::from_secs(16);
+            loop {
+                if serve {
+                    server_rt.block_on(async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(65));
+                }
+                visual.executor().advance_clock(Duration::from_millis(70));
+                visual.run_until_parked();
+                if visual.update(|_, cx| check(model.read(cx))) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "timed out waiting for client, server running = {serve}"
+                );
+            }
+        };
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.disconnect(w, cx);
+            this.set_auto_reconnect(true);
+            this.profile.preferences.page_animations = false;
+            this.profile
+                .pins
+                .insert(addr.clone(), server.fingerprint.clone());
+            set(&this.fields.address, &addr, w, cx);
+            set(&this.fields.name, "Recover", w, cx);
+            this.connect_fields(w, cx);
+            cx.notify();
+        });
+    });
+    let synced = |ws: &Workspace| {
+        ws.text_ready == Some(DEFAULT_TEXT) && ws.text_loading.is_none() && ws.network.is_some()
+    };
+    wait_for(visual, true, &synced);
+    // Model a server rejecting the first history page, then use the actual retry button.
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.change_text(this.text_room());
+            let id = this.text_loading.unwrap().1;
+            this.control(pigeon_protocol::ServerFrame::Result {
+                id,
+                error: Some("History unavailable".into()),
+            });
+            assert!(this.text_loading.is_none());
+            assert_eq!(this.text_error.as_deref(), Some("History unavailable"));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("retry-text", cx);
+        assert!(model.read(cx).text_error.is_none());
+        assert!(model.read(cx).text_loading.is_some());
+    });
+    wait_for(
+        visual,
+        false,
+        &|ws| matches!(&ws.connection,Connection::Retry(reason) if reason.contains("控制请求超时")),
+    );
+    visual.update(|_, cx| {
+        let ws = model.read(cx);
+        assert!(ws.snapshot.is_none() && ws.network.is_none() && ws.text_loading.is_none());
+    });
+    wait_for(visual, true, &synced);
+    visual.update(|w, cx| {
+        assert_eq!(model.read(cx).snapshot.as_ref().unwrap().members.len(), 1);
+        model.update(cx, |this, cx| this.disconnect(w, cx));
+    });
+    server_rt.block_on(server.shutdown());
+}
+
+#[gpui_kit::test]
+fn offline_member_opens_direct_and_media_limits_are_editable(cx: &mut TestAppContext) {
+    let (model, visual, _tmp, _rt) = client(cx);
+    visual.simulate_resize(size(px(1200.), px(810.)));
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            let snapshot = this.snapshot.as_mut().unwrap();
+            snapshot.members[0].role = Role::Owner;
+            snapshot.chat.mail = true;
+            snapshot.channels[1].channel.text_only = true;
+            let tools = snapshot.tools.as_mut().unwrap();
+            tools.mail_days = 7;
+            tools.channel_media = true;
+            tools.offline.push(pigeon_protocol::OfflineMember {
+                id: "recipient".into(),
+                name: "Recipient".into(),
+            });
+            this.selected = Some(2);
+            this.text_ready = Some(2);
+            this.files.policy = Some(Default::default());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("offline-recipient", cx);
+        w.render_frame(cx);
+        assert_eq!(model.read(cx).private_active.as_deref(), Some("recipient"));
+        assert_eq!(model.read(cx).private["recipient"].name, "Recipient");
+        assert!(model.read(cx).can_message_peer("recipient"));
+    });
+    visual.update(|_, cx| model.update(cx, |this, cx| this.open_server_settings(cx)));
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        w.click(("srv-nav", 2usize), cx);
+        w.render_frame(cx);
+        w.click("room-images", cx);
+        w.render_frame(cx);
+        w.click("lim-inc-room.image_mib", cx);
+        let policy = model.read(cx).files.edit.as_ref().unwrap();
+        assert!(policy.enabled && policy.channel && !policy.private);
+        let rules = policy.channel_media.unwrap();
+        assert!(rules.images && !rules.videos && !rules.files);
+        assert_eq!(rules.image_mib, 9);
+    });
+}
+
+#[gpui_kit::test]
+fn media_history_reaches_older_cached_pages_without_another_download(cx: &mut TestAppContext) {
+    use pigeon_protocol::files::*;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.update(|_, cx| {
+        model.update(cx, |ws, _| {
+            ws.snapshot.as_mut().unwrap().channels[1].channel.text_only = true;
+            ws.selected = Some(2);
+            for page in 0..7 {
+                let cards = (0..PAGE)
+                    .map(|i| Card {
+                        file: Offer {
+                            id: uuid::Uuid::new_v4(),
+                            name: "log.txt".into(),
+                            target: Target::Room(2),
+                            size: 1,
+                            route: Route::Upload,
+                            caption: String::new(),
+                            sha256: "0".repeat(64),
+                            width: None,
+                            height: None,
+                        },
+                        created: (200 - page * PAGE - i) as i64,
+                        expires: i64::MAX,
+                        unavailable: None,
+                        author: "A".into(),
+                        sender: "remote".into(),
+                    })
+                    .collect();
+                ws.file_event(FileEvent::Page {
+                    room: Some(2),
+                    cards,
+                    first: page == 0,
+                    more: page != 6,
+                });
+            }
+            assert_eq!(ws.files.chat_offset, 40);
+            assert!(!ws.has_older_media());
+            ws.files.chat_offset = 0;
+            assert!(ws.has_older_media());
+            ws.older_media();
+            assert_eq!(ws.files.chat_offset, 20);
+            ws.older_media();
+            assert!(!ws.has_older_media());
+            ws.selected = Some(1);
+            ws.clear_room_cards();
+            assert_eq!(ws.files.chat_offset, 0);
+            assert!(ws.files.cards.is_empty());
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn cache_capacity_setting_is_persistent_and_rejects_bad_input(cx: &mut TestAppContext) {
+    let (model, visual, temp, _rt) = client(cx);
+    visual.simulate_resize(size(px(1270.), px(1040.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.open_settings(SettingsPage::Appearance);
+            assert_eq!(ws.profile.preferences.cache_mib, 2048);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("cache-apply").visible());
+        for (value, expected) in [("384", 384), ("12", 384), ("0", 0)] {
+            model.update(cx, |ws, cx| set(&ws.fields.cache_size, value, w, cx));
+            w.click("cache-apply", cx);
+            assert_eq!(model.read(cx).profile.preferences.cache_mib, expected);
+            let profile = ProfileStore::open(temp.path().to_owned())
+                .unwrap()
+                .profile()
+                .unwrap();
+            assert_eq!(profile.preferences.cache_mib, expected);
+        }
+        w.click("cache-default", cx);
+        assert_eq!(model.read(cx).profile.preferences.cache_mib, 2048);
+        w.click("cache-clear", cx);
+        w.click("cache-clear", cx);
+        assert!(model.read(cx).confirm.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(740.)));
+    let (position, scroll) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().channels[1].channel.text_only = true;
+            ws.selected = Some(2);
+            ws.text_ready = Some(2);
+            ws.profile.preferences.page_animations = true;
+            let log = ws.messages.entry(2).or_default();
+            for id in 1..=30 {
+                log.insert(
+                    id,
+                    pigeon_protocol::Message {
+                        id,
+                        channel: 2,
+                        client_id: uuid::Uuid::new_v4(),
+                        sender: "remote".into(),
+                        name: "Remote".into(),
+                        text: format!("line {id}"),
+                        sent_at: id,
+                        recalled: false,
+                        recalled_by_admin: false,
+                        reply: None,
+                    },
+                );
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let handle = model.read(cx).scroll.clone();
+        assert!(handle.max_offset().y > px(200.));
+        handle.set_offset(point(px(0.), px(-100.)));
+        w.render_frame(cx);
+        model.read(cx).scrolling.sample_message_scroll(0);
+        (w.find("message-feed").bounds().center(), handle)
+    });
+    let step = || ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..Default::default()
+    };
+    visual.simulate_event(step());
+    let initial = scroll.offset().y;
+    assert!(
+        (initial - px(-100.)).abs() < px(1.),
+        "wheel jumped {initial:?}"
+    );
+    visual.update(|w, cx| {
+        model.read(cx).scrolling.sample_message_scroll(35);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+    });
+    let middle = scroll.offset().y;
+    assert!(middle < initial, "no scroll {middle:?}");
+    visual.update(|w, cx| {
+        model.read(cx).scrolling.sample_message_scroll(205);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        assert!(scroll.offset().y < middle);
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
+    });
+    let previous = scroll.offset().y;
+    visual.simulate_event(step());
+    assert!(scroll.offset().y < previous);
+}
+
+#[gpui_kit::test]
+fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut TestAppContext) {
+    use pigeon_protocol::{Message, ServerFrame, TextState};
+
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.channels[0].channel.text_only = true;
+            state.channels[1].channel.text_only = true;
+            state.room = None;
+            state.unread = vec![
+                TextState {
+                    channel: 1,
+                    oldest: 1,
+                    latest: 20,
+                    unread: 1, // Even if a stale unread tick arrives while reading at bottom, it must not flash.
+                },
+                TextState {
+                    channel: 2,
+                    oldest: 1,
+                    latest: 5,
+                    unread: 3,
+                },
+            ];
+            ws.selected = Some(1);
+            ws.text_ready = Some(1);
+            ws.focused = true;
+            ws.new_below = 0;
+            ws.profile.preferences.page_animations = true;
+            let log = ws.messages.entry(1).or_default();
+            for id in 1..=20 {
+                let mine = id % 2 == 0;
+                log.insert(
+                    id,
+                    Message {
+                        id,
+                        channel: 1,
+                        client_id: uuid::Uuid::new_v4(),
+                        sender: if mine { "local" } else { "remote" }.into(),
+                        name: if mine { "Local" } else { "Remote" }.into(),
+                        text: format!("message {id}"),
+                        sent_at: id,
+                        recalled: false,
+                        recalled_by_admin: false,
+                        reply: None,
+                    },
+                );
+            }
+            ws.jump_to_bottom();
+            cx.notify();
+        });
+        w.render_frame(cx);
+
+        // Active text channel at bottom never flashes an unread badge.
+        assert!(w.try_find(("room-unread", 1usize)).is_none());
+        // Other channel shows a compact gray unread pill (height <= 18px).
+        let other_unread = w.find(("room-unread", 2usize));
+        assert!(other_unread.visible());
+        assert!(
+            other_unread.bounds().size.height <= px(18.),
+            "expected compact unread badge, got {:?}",
+            other_unread.bounds()
+        );
+
+        // Discord layout: own and peer messages share the exact same left reading edge.
+        let feed = w.find("message-feed").bounds();
+        let peer_msg = w.find(("channel-text", 19usize)).bounds();
+        let own_msg = w.find(("channel-text", 20usize)).bounds();
+        assert!(
+            (own_msg.left() - peer_msg.left()).abs() <= px(2.),
+            "expected shared Discord left edge: own={own_msg:?} peer={peer_msg:?}"
+        );
+        assert!(
+            own_msg.left() < feed.center().x && peer_msg.left() < feed.center().x,
+            "feed={feed:?} own={own_msg:?} peer={peer_msg:?}"
+        );
+
+        // New message at bottom smoothly eases scroll in sync with entrance animation,
+        // without teleporting on frame 0 or inflating max_offset.
+        let scroll = model.read(cx).scroll.clone();
+        let before_max = scroll.max_offset().y;
+        let before_offset = scroll.offset().y;
+        assert!(before_max > px(100.));
+        assert!((before_offset + before_max).abs() <= px(2.));
+
+        model.update(cx, |ws, cx| {
+            ws.control(ServerFrame::Message {
+                message: Message {
+                    id: 21,
+                    channel: 1,
+                    client_id: uuid::Uuid::new_v4(),
+                    sender: "local".into(),
+                    name: "Local".into(),
+                    text: "newly sent animated line".into(),
+                    sent_at: 21,
+                    recalled: false,
+                    recalled_by_admin: false,
+                    reply: None,
+                },
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let max_during = scroll.max_offset().y;
+        let offset_frame0 = scroll.offset().y;
+        assert!(
+            max_during > before_max + px(20.),
+            "new message should grow content: before={before_max:?} during={max_during:?}"
+        );
+        assert!(
+            (offset_frame0 - before_offset).abs() <= px(2.),
+            "scroll should not teleport on frame 0: before={before_offset:?} frame0={offset_frame0:?}"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        let offset_mid = scroll.offset().y;
+        assert!(
+            offset_mid < before_offset - px(4.),
+            "scroll should ease downward in sync: before={before_offset:?} mid={offset_mid:?}"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        let max_after = scroll.max_offset().y;
+        let offset_after = scroll.offset().y;
+        assert!(
+            (max_during - max_after).abs() <= px(1.),
+            "scroll max_offset jumped during send animation: during={max_during:?} after={max_after:?}"
+        );
+        assert!(
+            (offset_after + max_after).abs() <= px(1.5),
+            "scroll should settle at exact bottom: offset={offset_after:?} max={max_after:?}"
+        );
+        assert_eq!(model.read(cx).new_below, 0);
+
+        // With reduced motion (page_animations = false), scroll snaps to bottom immediately.
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.control(ServerFrame::Message {
+                message: Message {
+                    id: 22,
+                    channel: 1,
+                    client_id: uuid::Uuid::new_v4(),
+                    sender: "local".into(),
+                    name: "Local".into(),
+                    text: "instant bottom line".into(),
+                    sent_at: 22,
+                    recalled: false,
+                    recalled_by_admin: false,
+                    reply: None,
+                },
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(
+            (scroll.offset().y + scroll.max_offset().y).abs() <= px(1.5),
+            "reduced motion should snap to bottom immediately: offset={:?} max={:?}",
+            scroll.offset().y,
+            scroll.max_offset().y
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn text_channel_selection_context_menu_quote_and_recall_work(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    use pigeon_protocol::{Message, ServerFrame, TextState};
+
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    let (msg1_bounds, feed_empty_point) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.channels[0].channel.text_only = true;
+            state.room = None;
+            state.unread = vec![TextState {
+                channel: 1,
+                oldest: 1,
+                latest: 2,
+                unread: 0,
+            }];
+            ws.selected = Some(1);
+            ws.text_ready = Some(1);
+            ws.profile.preferences.page_animations = false;
+            let log = ws.messages.entry(1).or_default();
+            log.insert(
+                1,
+                Message {
+                    id: 1,
+                    channel: 1,
+                    client_id: uuid::Uuid::new_v4(),
+                    sender: "remote".into(),
+                    name: "Remote".into(),
+                    text: "selectable hello world".into(),
+                    sent_at: 1,
+                    recalled: false,
+                    recalled_by_admin: false,
+                    reply: None,
+                },
+            );
+            log.insert(
+                2,
+                Message {
+                    id: 2,
+                    channel: 1,
+                    client_id: uuid::Uuid::new_v4(),
+                    sender: "local".into(),
+                    name: "Local".into(),
+                    text: "my own replyable post".into(),
+                    sent_at: 2,
+                    recalled: false,
+                    recalled_by_admin: false,
+                    reply: None,
+                },
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let b1 = w.find(("channel-text", 1usize)).bounds();
+        let messages = w.find("messages").bounds();
+        (b1, point(messages.center().x, messages.bottom() - px(24.)))
+    });
+
+    // Drag-select text inside the Discord message row and verify TextSelection captures it.
+    let start = point(msg1_bounds.left() + px(4.), msg1_bounds.center().y);
+    let end = point(msg1_bounds.left() + px(160.), msg1_bounds.center().y);
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let selected = gpui_kit::base::TextSelection::selected_text(w, cx);
+        assert!(
+            selected.contains("hello") || selected.contains("selectable"),
+            "expected selectable message text, got {selected:?}"
+        );
+    });
+
+    // Right-click a message opens context menu.
+    visual.update(|w, cx| {
+        w.right_click(("message-row", 1usize), cx);
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("escape", cx);
+    });
+
+    // Right-click empty text channel feed opens feed context menu.
+    visual.simulate_mouse_down(feed_empty_point, MouseButton::Right, Modifiers::default());
+    visual.simulate_mouse_up(feed_empty_point, MouseButton::Right, Modifiers::default());
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("escape", cx);
+    });
+
+    // Start quote reply -> preview bar appears above composer, Escape cancels it.
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let msg = ws.messages[&1][&1].clone();
+            ws.start_reply(1, &msg, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("reply-preview-bar").visible());
+        assert_eq!(model.read(cx).active_reply().map(|r| r.id), Some(1));
+        w.click("cancel-reply", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("reply-preview-bar").is_none());
+    });
+
+    // Recall own message -> tombstone + Re-edit restores text into composer.
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.recalled_drafts
+                .insert((1, 2), "my own replyable post".into());
+            ws.control(ServerFrame::MessageRecalled {
+                channel: 1,
+                message_id: 2,
+                by_admin: false,
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(("channel-recalled", 2usize)).visible());
+        w.click(("reedit-recalled", 2usize), cx);
+        assert_eq!(
+            model.read(cx).fields.compose.read(cx).value().as_str(),
+            "my own replyable post"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn media_viewer_supports_light_theme_drag_pan_wheel_zoom_and_rotate(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point};
+    use pigeon_protocol::files::*;
+    use std::time::{Duration, Instant};
+
+    let (model, visual, dir, _rt) = client(cx);
+    // MediaViewer decodes full-resolution images on the Tokio runtime and wakes GPUI.
+    visual.executor().allow_parking();
+    let img_path = dir.path().join("wide.png");
+    image::RgbaImage::new(800, 400).save(&img_path).unwrap();
+    let offer = _rt
+        .block_on(pigeon_client::transfer::describe(
+            &img_path,
+            Target::Room(1),
+            Route::Upload,
+            String::new(),
+        ))
+        .unwrap();
+    let file_id = offer.id;
+
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                previews: true,
+                images: true,
+                ..Default::default()
+            });
+            ws.files.sources.insert(file_id, img_path.clone());
+            ws.files.cards.insert(
+                file_id,
+                Card {
+                    file: offer,
+                    sender: "local".into(),
+                    author: "Local".into(),
+                    created: 1,
+                    expires: i64::MAX,
+                    unavailable: None,
+                },
+            );
+            ws.request_viewer_public(file_id, cx);
+            cx.notify();
+        });
+    });
+
+    // Wait for async full-resolution image decode in the Media sub-window.
+    let start = Instant::now();
+    loop {
+        visual.run_until_parked();
+        let ready = visual
+            .update(|_, cx| model.read(cx).subwindows.get(&SubWindowKey::Media).copied())
+            .and_then(|handle| {
+                visual
+                    .update_window(handle, |_, w, cx| {
+                        w.render_frame(cx);
+                        w.try_find("viewer-image").is_some()
+                    })
+                    .ok()
+            })
+            .unwrap_or(false);
+        if ready {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "media viewer did not load"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let handle = visual.update(|_, cx| model.read(cx).subwindows[&SubWindowKey::Media]);
+
+    // 1. Initial aspect ratio ~2:1 (800x400), zoom buttons & toolbar present.
+    let (canvas_center, initial_img) = visual
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("zoom-out").visible());
+            assert!(w.find("zoom-fit").visible());
+            assert!(w.find("zoom-in").visible());
+            assert!(w.find("zoom-actual").visible());
+            assert!(w.find("media-rotate").visible());
+            assert!(w.find("media-copy").visible());
+            assert!(w.find("viewer-save").visible());
+            assert!(w.find("media-more").visible());
+            let c = w.find("viewer-canvas").bounds();
+            let i = w.find("viewer-image").bounds();
+            assert!(
+                i.size.width > i.size.height,
+                "expected landscape image: {i:?}"
+            );
+            (c.center(), i)
+        })
+        .unwrap();
+
+    // 2. Mouse wheel scroll UP zooms IN; scroll DOWN zooms OUT.
+    visual
+        .update_window(handle, |_, w, cx| {
+            w.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(ScrollEvent {
+                    position: canvas_center,
+                    delta: ScrollDelta::Lines(point(0., 2.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.render_frame(cx);
+            let zoomed_in = w.find("viewer-image").bounds();
+            assert!(
+                zoomed_in.size.width > initial_img.size.width + px(20.),
+                "wheel up should zoom in: before={initial_img:?} after={zoomed_in:?}"
+            );
+            w.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(ScrollEvent {
+                    position: canvas_center,
+                    delta: ScrollDelta::Lines(point(0., -1.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.render_frame(cx);
+            let zoomed_back = w.find("viewer-image").bounds();
+            assert!(
+                zoomed_back.size.width < zoomed_in.size.width,
+                "wheel down should zoom out: in={zoomed_in:?} back={zoomed_back:?}"
+            );
+        })
+        .unwrap();
+
+    // 3. Left-click drag pans the image smoothly.
+    visual
+        .update_window(handle, |_, w, cx| {
+            let before = w.find("viewer-image").bounds();
+            w.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    position: canvas_center,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: Modifiers::default(),
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: point(canvas_center.x + px(55.), canvas_center.y + px(35.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    position: point(canvas_center.x + px(55.), canvas_center.y + px(35.)),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            w.render_frame(cx);
+            let after = w.find("viewer-image").bounds();
+            assert!(
+                after.origin.x > before.origin.x + px(40.)
+                    && after.origin.y > before.origin.y + px(25.),
+                "drag pan should move image: before={before:?} after={after:?}"
+            );
+
+            // 4. 1:1 button sets exact 100% scale (800x400), Rotate flips orientation to portrait!
+            w.click("zoom-actual", cx);
+            w.render_frame(cx);
+            let actual = w.find("viewer-image").bounds();
+            assert!(
+                (actual.size.width - px(800.)).abs() < px(4.)
+                    && (actual.size.height - px(400.)).abs() < px(4.),
+                "1:1 should show 800x400, got {actual:?}"
+            );
+
+            w.click("media-rotate", cx);
+            w.render_frame(cx);
+            let rotated = w.find("viewer-image").bounds();
+            assert!(
+                rotated.size.height > rotated.size.width,
+                "90° rotation should flip 800x400 to portrait: {rotated:?}"
+            );
+
+            w.click("media-close", cx);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_media_posts_size_tightly_across_window_and_image_dimensions(cx: &mut TestAppContext) {
+    use gpui_kit::RenderImage;
+    use pigeon_protocol::files::*;
+    use std::sync::Arc;
+
+    let (model, visual, dir, _rt) = client(cx);
+    let make_render = |w: u32, h: u32| {
+        Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(w, h),
+        )]))
+    };
+    let dummy_path = dir.path().join("img.png");
+    std::fs::write(&dummy_path, b"stub").unwrap();
+
+    // Insert 4 inline image posts: wide landscape, tall portrait, small square, unloaded placeholder.
+    struct Case {
+        name: &'static str,
+        dims: Option<(u32, u32)>,
+        ratio: f32,
+        max_w: f32,
+        max_h: f32,
+    }
+    let cases = [
+        Case {
+            name: "wide.png",
+            dims: Some((720, 405)),
+            ratio: 720. / 405.,
+            max_w: 688.,
+            max_h: 387.,
+        },
+        Case {
+            name: "tall.png",
+            dims: Some((270, 480)),
+            ratio: 270. / 480.,
+            max_w: 241.875,
+            max_h: 430.,
+        },
+        Case {
+            name: "small.png",
+            dims: Some((200, 200)),
+            ratio: 1.0,
+            max_w: 200.,
+            max_h: 200.,
+        },
+        Case {
+            name: "unloaded.png",
+            dims: None,
+            ratio: 16. / 9.,
+            max_w: 320.,
+            max_h: 180.,
+        },
+    ];
+
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.channels[0].channel.text_only = true;
+            state.room = None;
+            ws.selected = Some(1);
+            ws.text_ready = Some(1);
+            ws.profile.preferences.page_animations = false;
+            ws.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                images: true,
+                previews: true,
+                store: true,
+                downloads: true,
+                ..Default::default()
+            });
+            for (idx, case) in cases.iter().enumerate() {
+                let id = uuid::Uuid::from_u128(100 + idx as u128);
+                ws.files.cards.insert(
+                    id,
+                    Card {
+                        file: Offer {
+                            id,
+                            target: Target::Room(1),
+                            route: Route::Upload,
+                            name: case.name.into(),
+                            size: 1024,
+                            sha256: "0".repeat(64),
+                            caption: String::new(),
+                            width: None,
+                            height: None,
+                        },
+                        sender: "local".into(),
+                        author: "Local".into(),
+                        created: 10 + idx as i64,
+                        expires: i64::MAX,
+                        unavailable: None,
+                    },
+                );
+                if let Some((w, h)) = case.dims {
+                    ws.files.sources.insert(id, dummy_path.clone());
+                    ws.files.previews.insert(id, make_render(w, h));
+                }
+            }
+            cx.notify();
+        });
+    });
+
+    for (win_w, win_h) in [(2560., 1440.), (1920., 1080.), (1080., 720.), (790., 540.)] {
+        visual.simulate_resize(size(px(win_w), px(win_h)));
+        visual.update(|w, cx| {
+            w.render_frame(cx);
+            for (idx, case) in cases.iter().enumerate() {
+                let img_bounds = w.find(("expand-image", idx)).bounds();
+                let row_bounds = w.find(("media-post-row", idx)).bounds();
+                let iw = f32::from(img_bounds.size.width);
+                let ih = f32::from(img_bounds.size.height);
+                let rh = f32::from(row_bounds.size.height);
+                assert!(
+                    iw > 10. && ih > 10.,
+                    "win=({win_w}x{win_h}) {} collapsed: img={img_bounds:?}",
+                    case.name
+                );
+                assert!(
+                    iw <= case.max_w + 1.5 && ih <= case.max_h + 1.5,
+                    "win=({win_w}x{win_h}) {} exceeded max ({}x{}): img={img_bounds:?}",
+                    case.name,
+                    case.max_w,
+                    case.max_h
+                );
+                assert!(
+                    (ih - iw / case.ratio).abs() <= 2.5,
+                    "win=({win_w}x{win_h}) {} aspect ratio distorted (ratio={}): img={img_bounds:?}",
+                    case.name,
+                    case.ratio
+                );
+                // Loaded inline posts use floating hover actions (author meta + padding ~35px);
+                // unloaded placeholders also render the inline action bar (~28px) underneath.
+                let overhead = if case.dims.is_some() { 45. } else { 80. };
+                assert!(
+                    rh <= ih + overhead,
+                    "win=({win_w}x{win_h}) {} post row has excess vertical gap: row_h={rh} img_h={ih}",
+                    case.name
+                );
+            }
+            // The next post must sit directly below the image with no blank void.
+            let img0 = w.find(("expand-image", 0usize)).bounds();
+            let row1 = w.find(("media-post-row", 1usize)).bounds();
+            let gap = f32::from(row1.top() - img0.bottom());
+            assert!(
+                (0. ..=24.).contains(&gap),
+                "win=({win_w}x{win_h}) excessive void below image: gap={gap}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn window_size_memory_persists_main_and_subwindows_and_resets(cx: &mut TestAppContext) {
+    use pigeon_client::WindowState;
+
+    let (model, visual, temp, _rt) = client(cx);
+
+    // 1. Resizing main window records new dimensions and ignores degenerate minimized sizes.
+    visual.simulate_resize(size(px(1360.), px(840.)));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            model.read(cx).profile.preferences.window,
+            WindowState {
+                width: 1360,
+                height: 840,
+                maximized: false,
+            }
+        );
+    });
+    // Degenerate 0x0 resize (e.g. minimized window) must NOT overwrite remembered dimensions.
+    visual.simulate_resize(size(px(0.), px(0.)));
+    visual.update(|_, cx| {
+        assert_eq!(
+            model.read(cx).profile.preferences.window,
+            WindowState {
+                width: 1360,
+                height: 840,
+                maximized: false,
+            }
+        );
+    });
+    visual.simulate_resize(size(px(1360.), px(840.)));
+
+    // Flushing writes remembered main window size to ProfileStore on disk.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, _| ws.flush_window_bounds());
+    });
+    let saved = ProfileStore::open(temp.path().to_owned())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert_eq!(
+        saved.preferences.window,
+        WindowState {
+            width: 1360,
+            height: 840,
+            maximized: false,
+        }
+    );
+
+    // 2. restore_window_bounds respects Windowed / Maximized and clamps oversized dimensions to display.
+    visual.update(|_, cx| {
+        let normal = crate::workspace::restore_window_bounds(
+            WindowState {
+                width: 1000,
+                height: 620,
+                maximized: false,
+            },
+            crate::workspace::main_min_size(),
+            cx,
+        );
+        assert!(matches!(normal, gpui_kit::WindowBounds::Windowed(_)));
+        assert_eq!(normal.get_bounds().size, size(px(1000.), px(620.)));
+
+        let maxed = crate::workspace::restore_window_bounds(
+            WindowState {
+                width: 5000,
+                height: 4000,
+                maximized: true,
+            },
+            crate::workspace::main_min_size(),
+            cx,
+        );
+        assert!(matches!(maxed, gpui_kit::WindowBounds::Maximized(_)));
+        if let Some(display) = cx.primary_display() {
+            let avail = display.visible_bounds().size;
+            assert!(maxed.get_bounds().size.width <= avail.width);
+            assert!(maxed.get_bounds().size.height <= avail.height);
+        }
+    });
+
+    // 3. Sub-window resize is captured, persisted on close, and restored when reopened.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().members[0].role = Role::Owner;
+            ws.open_bans_window(cx);
+        });
+    });
+    visual.run_until_parked();
+    let bans_handle = visual.update(|_, cx| model.read(cx).subwindows[&SubWindowKey::Bans]);
+    visual
+        .update_window(bans_handle, |_, w, cx| {
+            w.resize(size(px(720.), px(560.)));
+            w.render_frame(cx);
+        })
+        .unwrap();
+    // Simulate closing sub-window via Escape -> triggers cx.on_release -> flushes bounds.
+    with_subwindow(visual, &model, &SubWindowKey::Bans, |w, cx| {
+        w.press("escape", cx);
+    });
+    visual.run_until_parked();
+    let saved_after_sub = ProfileStore::open(temp.path().to_owned())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert_eq!(
+        saved_after_sub
+            .preferences
+            .subwindow_sizes
+            .get("bans")
+            .copied(),
+        Some(WindowState {
+            width: 720,
+            height: 560,
+            maximized: false,
+        })
+    );
+
+    // Reopening Bans sub-window restores the remembered 720x560 size!
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| ws.open_bans_window(cx));
+    });
+    visual.run_until_parked();
+    with_subwindow(visual, &model, &SubWindowKey::Bans, |w, _| {
+        assert_eq!(w.viewport_size(), size(px(720.), px(560.)));
+    });
+    with_subwindow(visual, &model, &SubWindowKey::Bans, |w, cx| {
+        w.press("escape", cx);
+    });
+    visual.run_until_parked();
+
+    // 4. Settings -> Appearance "恢复默认大小" button resets both main and sub-window sizes.
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Appearance);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("reset-window-size", cx);
+        w.render_frame(cx);
+        let prefs = &model.read(cx).profile.preferences;
+        assert_eq!(prefs.window, WindowState::default());
+        assert!(prefs.subwindow_sizes.is_empty());
+    });
+    let reset = ProfileStore::open(temp.path().to_owned())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert_eq!(reset.preferences.window, WindowState::default());
+    assert!(reset.preferences.subwindow_sizes.is_empty());
+}
+
+#[gpui_kit::test]
+fn channel_switch_preserves_image_layout_without_reflow(cx: &mut TestAppContext) {
+    use pigeon_protocol::{Message, TextState, files::*};
+
+    let make_render = |w: u32, h: u32| {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([0x40, 0x80, 0xc0, 0xff]));
+        std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(img)]))
+    };
+
+    let (model, visual, temp, _rt) = client(cx);
+    visual.simulate_resize(size(px(1600.), px(960.)));
+    let img_id = uuid::Uuid::from_u128(9001);
+    let cold_id = uuid::Uuid::from_u128(9002);
+    let dummy_path = temp.path().join("warm.png");
+    std::fs::write(&dummy_path, b"png").unwrap();
+
+    // Setup two text channels: room 1 (with text + warm image) and room 2 (with text + cold known-dim image).
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            let state = ws.snapshot.as_mut().unwrap();
+            state.channels[0].channel.text_only = true;
+            state.channels[1].channel.text_only = true;
+            state.unread = vec![
+                TextState {
+                    channel: 1,
+                    oldest: 1,
+                    latest: 2,
+                    unread: 0,
+                },
+                TextState {
+                    channel: 2,
+                    oldest: 1,
+                    latest: 1,
+                    unread: 0,
+                },
+            ];
+            ws.selected = Some(1);
+            ws.text_ready = Some(1);
+            ws.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                images: true,
+                previews: true,
+                store: true,
+                downloads: true,
+                ..Default::default()
+            });
+            for (id, text, at) in [(1, "before image", 10), (2, "after image", 30)] {
+                ws.messages.entry(1).or_default().insert(
+                    id,
+                    Message {
+                        id,
+                        client_id: uuid::Uuid::new_v4(),
+                        channel: 1,
+                        sender: "local".into(),
+                        name: "Local".into(),
+                        text: text.into(),
+                        sent_at: at,
+                        recalled: false,
+                        recalled_by_admin: false,
+                        reply: None,
+                    },
+                );
+            }
+            ws.files.cards.insert(
+                img_id,
+                Card {
+                    file: Offer {
+                        id: img_id,
+                        target: Target::Room(1),
+                        route: Route::Upload,
+                        name: "warm.png".into(),
+                        size: 4096,
+                        sha256: "0".repeat(64),
+                        caption: String::new(),
+                        width: None,
+                        height: None,
+                    },
+                    sender: "local".into(),
+                    author: "Local".into(),
+                    created: 20,
+                    expires: i64::MAX,
+                    unavailable: None,
+                },
+            );
+            ws.files.sources.insert(img_id, dummy_path.clone());
+            ws.files.previews.insert(img_id, make_render(720, 405));
+            ws.files.cache_dims(img_id, 720, 405);
+            cx.notify();
+        });
+        w.render_frame(cx);
+    });
+
+    // Record exact warm image & post bounds before switching channels.
+    let (warm_img_before, warm_row_before) = visual.update(|w, cx| {
+        w.render_frame(cx);
+        (
+            w.find(("expand-image", 0usize)).bounds(),
+            w.find(("media-post-row", 0usize)).bounds(),
+        )
+    });
+
+    // Switch to room 2 (with a cold image carrying Offer width/height), then verify zero reflow on decode.
+    let (cold_img_loading, cold_row_loading) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.select_channel(2, w, cx);
+            ws.text_ready = Some(2);
+            ws.file_event(FileEvent::Page {
+                room: Some(2),
+                cards: vec![Card {
+                    file: Offer {
+                        id: cold_id,
+                        target: Target::Room(2),
+                        route: Route::Upload,
+                        name: "cold.png".into(),
+                        size: 4096,
+                        sha256: "0".repeat(64),
+                        caption: String::new(),
+                        width: Some(1920),
+                        height: Some(1080),
+                    },
+                    sender: "remote".into(),
+                    author: "Remote".into(),
+                    created: 50,
+                    expires: i64::MAX,
+                    unavailable: None,
+                }],
+                more: false,
+                first: true,
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        (
+            w.find(("expand-image", 0usize)).bounds(),
+            w.find(("media-post-row", 0usize)).bounds(),
+        )
+    });
+    // Now finish decoding the cold image -> dimensions and row height must stay identical (0px reflow).
+    let (cold_img_loaded, cold_row_loaded) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.files.sources.insert(cold_id, dummy_path.clone());
+            ws.files.previews.insert(cold_id, make_render(720, 405));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        (
+            w.find(("expand-image", 0usize)).bounds(),
+            w.find(("media-post-row", 0usize)).bounds(),
+        )
+    });
+    assert!(
+        (f32::from(cold_img_loading.size.width) - f32::from(cold_img_loaded.size.width)).abs()
+            < 1.0
+            && (f32::from(cold_img_loading.size.height) - f32::from(cold_img_loaded.size.height))
+                .abs()
+                < 1.0,
+        "cold image box shifted on decode: {cold_img_loading:?} -> {cold_img_loaded:?}"
+    );
+    assert!(
+        (f32::from(cold_row_loading.size.height) - f32::from(cold_row_loaded.size.height)).abs()
+            < 1.0,
+        "cold media row shifted height on decode: {cold_row_loading:?} -> {cold_row_loaded:?}"
+    );
+
+    // Switch back to room 1: even BEFORE FileEvent::Page returns, cached messages + card + decoded preview
+    // must render immediately at the exact same bounds with zero reflow!
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.select_channel(1, w, cx);
+            assert!(ws.files.previews.contains_key(&img_id));
+            assert!(ws.messages.contains_key(&1));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let warm_img_after = w.find(("expand-image", 0usize)).bounds();
+        let warm_row_after = w.find(("media-post-row", 0usize)).bounds();
+        assert!(
+            (f32::from(warm_img_before.size.width) - f32::from(warm_img_after.size.width)).abs()
+                < 1.0
+                && (f32::from(warm_img_before.size.height) - f32::from(warm_img_after.size.height))
+                    .abs()
+                    < 1.0,
+            "warm image box changed across channel switch: {warm_img_before:?} -> {warm_img_after:?}"
+        );
+        assert!(
+            (f32::from(warm_row_before.size.height) - f32::from(warm_row_after.size.height)).abs()
+                < 1.0,
+            "warm media row height changed across channel switch: {warm_row_before:?} -> {warm_row_after:?}"
+        );
+    });
 }

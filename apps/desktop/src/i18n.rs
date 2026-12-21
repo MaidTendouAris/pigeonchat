@@ -31,6 +31,8 @@ pub fn system(message: &str) -> String {
     // Multi-argument service diagnostics have fixed separators. Keep server addresses,
     // OS errors and numeric limits unchanged.
     for template in [
+        "版本不匹配，请使用与服务端相同的客户端版本 {}（协议 v{}）或联系服主。",
+        "服务端版本不匹配或缺少版本信息，请联系服主。当前客户端 {}（协议 v{}）",
         "文本长度须为 {min}–{max} 字",
         "无法解析服务器地址 {address}：{e}",
         "无法连接 {address}。请检查服务器是否运行及 UDP 端口是否可达。{last}",
@@ -126,6 +128,35 @@ macro_rules! localized {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_ui_keys_have_english_translations() {
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut missing = std::collections::BTreeSet::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for call in source.split("tr(").skip(1) {
+                    if let Some(start) = call.trim_start().strip_prefix('"')
+                        && let Some((key, _)) = start.split_once('"')
+                        && key.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                        && !EN.contains_key(key)
+                    {
+                        missing.insert(format!("{} · {key}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     #[test]
     fn language_resolution_and_catalog() {
         assert!(resolve(Language::System, false));

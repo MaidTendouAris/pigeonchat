@@ -1,3 +1,4 @@
+use crate::scrolling::SmoothList as _;
 mod audio_tools;
 mod connections;
 
@@ -43,6 +44,7 @@ pub enum SettingsPage {
     Server,
     Identity,
     Diagnostics,
+    Updates,
 }
 
 impl SettingsPage {
@@ -67,7 +69,10 @@ impl SettingsPage {
             ],
         ),
         ("书签与服务器", &[Self::Connections, Self::Server]),
-        ("安全与诊断", &[Self::Identity, Self::Diagnostics]),
+        (
+            "安全与诊断",
+            &[Self::Identity, Self::Diagnostics, Self::Updates],
+        ),
     ];
 
     fn title(self) -> &'static str {
@@ -85,6 +90,7 @@ impl SettingsPage {
             Self::Server => crate::i18n::tr("当前服务器"),
             Self::Identity => crate::i18n::tr("本机身份"),
             Self::Diagnostics => crate::i18n::tr("通话诊断"),
+            Self::Updates => crate::i18n::tr("软件更新"),
         }
     }
 
@@ -107,6 +113,7 @@ impl SettingsPage {
             }
             Self::Identity => crate::i18n::tr("查看设备身份指纹，导出或导入加密身份备份。"),
             Self::Diagnostics => crate::i18n::tr("实时查看网络连接质量与本地音频缓冲统计。"),
+            Self::Updates => crate::i18n::tr("检查 GitHub 上的正式版，选择何时更新桌面端。"),
         }
     }
 
@@ -125,6 +132,7 @@ impl SettingsPage {
             Self::Server => IconName::Network,
             Self::Identity => IconName::Shield,
             Self::Diagnostics => IconName::Activity,
+            Self::Updates => IconName::Download,
         }
     }
 }
@@ -374,6 +382,7 @@ pub fn voice_options(prefs: &Preferences) -> VoiceOptions {
         input_gain: prefs.input_gain,
         application_volume: prefs.application_volume,
         output_volume: prefs.output_volume,
+        receive_agc: prefs.receive_agc,
         activation_db: prefs.activation_db,
         processing: ProcessingOptions {
             noise: match prefs.noise_reduction {
@@ -394,7 +403,7 @@ impl Workspace {
         let online = self.snapshot.is_some();
         let mut list = column()
             .id("settings-navigation")
-            .overflow_y_scroll()
+            .smooth_list(self, "settings-nav", cx)
             .flex_1()
             .min_h_0()
             .gap_0p5();
@@ -462,13 +471,14 @@ impl Workspace {
             SettingsPage::Server => self.server_settings(cx),
             SettingsPage::Identity => self.identity_settings(cx),
             SettingsPage::Diagnostics => self.diagnostics_settings(cx),
+            SettingsPage::Updates => self.update_settings(cx),
         };
         column()
             .id(("settings-content", page as usize))
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
+            .smooth_list(self, "settings-content", cx)
             .items_center()
             .p_5()
             .child(
@@ -766,6 +776,23 @@ impl Workspace {
                             .child(secondary(test_hint)),
                     ),
             )
+            .child(group(crate::i18n::tr("接收端自动增益")).child(
+                row()
+                    .gap_3()
+                    .justify_between()
+                    .child(secondary(crate::i18n::tr("分别平衡其他成员的声音，再应用你为每个人设置的音量。不会改变你的麦克风音量。")))
+                    .child(
+                        Switch::new("receive-agc")
+                            .accessibility_label(crate::i18n::tr("接收端自动增益"))
+                            .checked(self.profile.preferences.receive_agc)
+                            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                                this.profile.preferences.receive_agc = *enabled;
+                                this.apply_voice_options();
+                                this.persist();
+                                cx.notify();
+                            })),
+                    ),
+            ))
             .child(group(crate::i18n::tr("播放设备")).child(self.devices(false, cx)))
     }
 
@@ -858,7 +885,7 @@ impl Workspace {
             ))
             .child(notification_switch(
                 "sounds-direct",
-                crate::i18n::tr("收到未读私聊或留言"),
+                crate::i18n::tr("收到未读私聊消息"),
                 prefs.direct,
                 prefs.enabled,
                 cx,
@@ -1350,6 +1377,23 @@ impl Workspace {
     fn appearance_settings(&self, cx: &Context<Self>) -> Div {
         let prefs = &self.profile.preferences;
         let default_width = Preferences::default().sidebar_width;
+        let default_window = pigeon_client::WindowState::default();
+        let window_label = if prefs.window.maximized {
+            localized!(
+                "窗口大小 · {} × {}（最大化）",
+                "Window size · {} × {} (Maximized)",
+                prefs.window.width,
+                prefs.window.height
+            )
+        } else {
+            localized!(
+                "窗口大小 · {} × {}",
+                "Window size · {} × {}",
+                prefs.window.width,
+                prefs.window.height
+            )
+        };
+        let window_is_default = prefs.window == default_window && prefs.subwindow_sizes.is_empty();
         group(crate::i18n::tr("窗口布局"))
             .child(row().gap_2().flex_wrap().child("Language / 语言").children([
                 (pigeon_client::Language::System,crate::i18n::tr("跟随系统")),
@@ -1445,8 +1489,151 @@ impl Workspace {
                         .disabled(prefs.sidebar_width == default_width),
                     ),
             )
+            .child(
+                row()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .gap_1()
+                            .child(window_label)
+                            .child(secondary(localized!(
+                                "默认 {} × {}，关闭或调整主窗口与子窗口后自动记忆尺寸。",
+                                "Default {} × {}. Main and sub-window sizes are saved automatically.",
+                                default_window.width,
+                                default_window.height
+                            ))),
+                    )
+                    .child(
+                        action(
+                            "reset-window-size",
+                            crate::i18n::tr("恢复默认大小"),
+                            Look::Outline,
+                            cx,
+                            |this, w, _| {
+                                this.reset_window_sizes(w);
+                            },
+                        )
+                        .disabled(window_is_default),
+                    ),
+            )
+            .child(self.cache_settings(cx))
     }
 
+    fn cache_settings(&self, cx: &Context<Self>) -> Div {
+        let limit = self.profile.preferences.cache_mib;
+        let used = crate::files::size(self.cache.used);
+        let status = if self.cache.failed {
+            crate::i18n::tr("本地缓存不可用，已改为从服务器加载").to_owned()
+        } else if limit == 0 {
+            crate::i18n::tr("缓存已关闭").to_owned()
+        } else {
+            localized!(
+                "已使用 {used} · 上限 {limit} MiB",
+                "{used} used · {limit} MiB limit"
+            )
+        };
+        column()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::i18n::tr("本地聊天缓存")),
+                    )
+                    .child(secondary(status)),
+            )
+            .child(secondary(crate::i18n::tr(
+                "仅缓存文字频道的消息和已加载媒体。默认 2 GiB，空间不足时先清理最久未使用的内容。",
+            )))
+            .child(secondary(crate::i18n::tr(
+                "大小可设为 64–32768 MiB。填 0 关闭并清空缓存，另存的文件不受影响。",
+            )))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().w(px(110.)).child(
+                        Input::new(&self.fields.cache_size).aria_label(crate::i18n::tr("缓存大小")),
+                    ))
+                    .child(secondary("MiB"))
+                    .child(
+                        action(
+                            "cache-apply",
+                            crate::i18n::tr("应用"),
+                            Look::Primary,
+                            cx,
+                            |this, _, cx| {
+                                let value = this
+                                    .fields
+                                    .cache_size
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .parse::<u32>();
+                                match value {
+                                    Ok(limit) if limit == 0 || (64..=32768).contains(&limit) => {
+                                        this.cache_limit(limit, false);
+                                        this.confirm = None;
+                                    }
+                                    _ => this.form_error(
+                                        crate::i18n::tr("缓存大小须为 64–32768 MiB，或填 0 关闭")
+                                            .into(),
+                                    ),
+                                }
+                            },
+                        )
+                        .small(),
+                    )
+                    .child(
+                        action(
+                            "cache-default",
+                            crate::i18n::tr("恢复默认"),
+                            Look::Outline,
+                            cx,
+                            |this, w, cx| {
+                                set(&this.fields.cache_size, "2048", w, cx);
+                                this.cache_limit(2048, false);
+                                this.confirm = None;
+                            },
+                        )
+                        .small(),
+                    )
+                    .child(
+                        action(
+                            "cache-clear",
+                            if self.confirm.as_deref() == Some("cache-clear") {
+                                crate::i18n::tr("确认清空缓存")
+                            } else {
+                                crate::i18n::tr("清空缓存")
+                            },
+                            Look::Ghost,
+                            cx,
+                            |this, _, _| {
+                                if this.confirm.as_deref() == Some("cache-clear") {
+                                    this.cache_limit(this.profile.preferences.cache_mib, true);
+                                    this.confirm = None;
+                                } else {
+                                    this.confirm = Some("cache-clear".into());
+                                }
+                            },
+                        )
+                        .small(),
+                    ),
+            )
+    }
     fn identity_settings(&self, cx: &Context<Self>) -> Div {
         let linked = self.has_link();
         let import_mode = self.settings.identity_import;
@@ -1658,9 +1845,12 @@ impl Workspace {
             |stats| format!("{} / {}", stats.voice_sent, stats.voice_received),
         );
         let queue = localized!("{} 帧", "{} frames", status.jitter_frames);
+        let bitrate = status
+            .encoder_kbps
+            .map_or_else(|| "—".into(), |rate| format!("{rate} kbps"));
         let summary = localized!(
-            "PigeonChat 通话诊断\n往返延迟 {rtt}\nQUIC 出站丢包估计 {loss}\n语音数据报发送/接收 {datagrams}\n抖动缓冲当前最大深度 {queue}\n丢帧补偿 {}\n播放欠载 {}",
-            "PigeonChat call diagnostics\nRound trip {rtt}\nEstimated QUIC outgoing loss {loss}\nVoice sent/received {datagrams}\nMax jitter buffer {queue}\nConcealed frames {}\nUnderruns {}",
+            "PigeonChat 通话诊断\n往返延迟 {rtt}\nQUIC 出站丢包估计 {loss}\n语音数据报发送/接收 {datagrams}\n编码目标码率 {bitrate}\n抖动缓冲当前最大深度 {queue}\n丢帧补偿 {}\n播放欠载 {}",
+            "PigeonChat call diagnostics\nRound trip {rtt}\nEstimated QUIC outgoing loss {loss}\nVoice sent/received {datagrams}\nEncoder target {bitrate}\nMax jitter buffer {queue}\nConcealed frames {}\nUnderruns {}",
             status.concealed_frames,
             status.output_underruns
         );
@@ -1723,6 +1913,7 @@ impl Workspace {
                         row()
                             .gap_2()
                             .flex_wrap()
+                            .child(metric(crate::i18n::tr("编码目标码率"), bitrate))
                             .child(metric(crate::i18n::tr("单个说话者最大排队深度"), queue))
                             .child(metric(
                                 crate::i18n::tr("丢帧补偿"),
@@ -2041,9 +2232,6 @@ impl Workspace {
         });
         self.fields.compose.update(cx, |input, cx| {
             input.set_placeholder(crate::i18n::tr("输入消息，Shift + Enter 换行"), w, cx)
-        });
-        self.fields.mail.update(cx, |input, cx| {
-            input.set_placeholder(crate::i18n::tr("填写留言，最多 2000 字"), w, cx)
         });
         self.fields.announcement.update(cx, |input, cx| {
             input.set_placeholder(crate::i18n::tr("输入服务器公告，最多 512 字"), w, cx)

@@ -20,7 +20,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
@@ -34,13 +34,14 @@ pub struct Device {
 #[derive(Clone, Default)]
 pub struct Route {
     pub epoch: u64,
+    pub voice_kbps: Option<u16>,
     pub can_talk: bool,
     pub deafened: bool,
     pub speakers: HashSet<u64>,
     pub whisper_senders: HashSet<u64>,
     pub priority: HashSet<u64>,
     pub whisper_ready: bool,
-    pub volumes: std::collections::HashMap<u64, u8>,
+    pub volumes: std::collections::HashMap<u64, u16>,
     pub outgoing: Option<tokio::sync::mpsc::Sender<Voice>>,
 }
 
@@ -75,8 +76,22 @@ pub struct VoiceOptions {
     pub input_gain: u16,
     pub application_volume: u8,
     pub output_volume: u8,
+    pub receive_agc: bool,
     pub activation_db: i8,
     pub processing: ProcessingOptions,
+}
+
+fn configure_encoder(encoder: &mut opus::Encoder, kbps: Option<u16>) -> opus::Result<u16> {
+    let rate = kbps
+        .filter(|rate| pigeon_protocol::VOICE_KBPS.contains(rate))
+        .unwrap_or(pigeon_protocol::DEFAULT_VOICE_KBPS);
+    encoder.set_bitrate(opus::Bitrate::Bits(i32::from(rate) * 1000))?;
+    encoder.set_complexity(if rate > pigeon_protocol::DEFAULT_VOICE_KBPS {
+        10
+    } else {
+        5
+    })?;
+    Ok(rate)
 }
 
 #[derive(Default)]
@@ -130,6 +145,8 @@ pub struct Status {
     pub whispering: bool,
     pub incoming_whispers: HashSet<u64>,
     pub speakers: HashSet<u64>,
+    /// Target applied to the encoder, distinct from measured network usage.
+    pub encoder_kbps: Option<u16>,
     pub concealed_frames: u64,
     // Open microphones can send packets throughout a silent interval.
     // Keep display activity separate from the transport and mixer controls.
@@ -158,6 +175,7 @@ impl WhisperGate {
 }
 
 enum Command {
+    Attach(tokio::sync::mpsc::Receiver<Voice>),
     Devices(Option<String>, Option<String>),
     Options(VoiceOptions),
     TestMicrophone(bool),
@@ -166,7 +184,6 @@ enum Command {
 
 pub struct Audio {
     control: mpsc::Sender<Command>,
-    player: SyncSender<Voice>,
     route: Arc<Mutex<Arc<Route>>>,
     status: Arc<Mutex<Status>>,
     ptt: Arc<Mutex<(u16, bool, bool)>>,
@@ -182,7 +199,6 @@ impl Audio {
         options: VoiceOptions,
     ) -> Result<Self> {
         let (control, commands) = mpsc::channel();
-        let (player, incoming) = mpsc::sync_channel(64);
         let route = Arc::new(Mutex::new(Arc::new(Route::default())));
         let status = Arc::new(Mutex::new(Status::default()));
         let ptt = Arc::new(Mutex::new((key, false, false)));
@@ -190,7 +206,7 @@ impl Audio {
         let cues = Arc::new(CueBus::new(options.output_volume));
         let worker = Worker {
             commands,
-            incoming,
+            incoming: None,
             shared_route: route.clone(),
             shared_status: status.clone(),
             ptt: ptt.clone(),
@@ -205,7 +221,6 @@ impl Audio {
             .spawn(move || worker.run())?;
         Ok(Self {
             control,
-            player,
             route,
             status,
             ptt,
@@ -299,6 +314,14 @@ impl Audio {
         *self.route.lock().expect("audio route lock") = Arc::new(route);
     }
 
+    /// Preview while dragging. The normal route snapshot takes over on release.
+    pub fn preview_member_volume(&self, voice_id: u64, volume: u16) {
+        let mut route = self.route.lock().expect("audio route lock");
+        Arc::make_mut(&mut route)
+            .volumes
+            .insert(voice_id, volume.min(300));
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().expect("audio status lock").clone()
     }
@@ -307,14 +330,14 @@ impl Audio {
         (*current != *previous).then(|| current.clone())
     }
 
-    pub fn receive(&self, packet: Voice) {
-        let _ = self.player.try_send(packet);
+    pub fn attach(&self, packets: tokio::sync::mpsc::Receiver<Voice>) {
+        let _ = self.control.send(Command::Attach(packets));
     }
 }
 
 struct Worker {
     commands: Receiver<Command>,
-    incoming: Receiver<Voice>,
+    incoming: Option<tokio::sync::mpsc::Receiver<Voice>>,
     shared_route: Arc<Mutex<Arc<Route>>>,
     shared_status: Arc<Mutex<Status>>,
     ptt: Arc<Mutex<(u16, bool, bool)>>,
@@ -326,6 +349,27 @@ struct Worker {
 }
 
 impl Worker {
+    fn next_command(&self, active: bool) -> Result<Command, mpsc::RecvTimeoutError> {
+        const PERIOD: Duration = Duration::from_millis(4);
+        if cfg!(windows) && active {
+            // Windows channel timeouts can round 4 ms up to a full system tick.
+            // Thread sleep uses a high resolution wait without changing system timers.
+            match self.commands.try_recv() {
+                Ok(command) => return Ok(command),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(PERIOD),
+            }
+            self.commands.try_recv().map_err(|e| match e {
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+            })
+        } else {
+            self.commands.recv_timeout(PERIOD)
+        }
+    }
+
     fn run(self) {
         let host = cpal::default_host();
         let streams = Streams::new(
@@ -349,8 +393,7 @@ impl Worker {
                 .input_error = Some("无法初始化 Opus 编码器".into());
             return;
         };
-        let _ = encoder.set_bitrate(opus::Bitrate::Bits(28_000));
-        let _ = encoder.set_complexity(5);
+        let mut encoder_kbps = configure_encoder(&mut encoder, None).ok();
         let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
         let mut sequence = 0u32;
         let mut last_route = Arc::new(Route::default());
@@ -358,6 +401,7 @@ impl Worker {
         let mut directed = false;
         let mut incoming_whispers = std::collections::HashMap::<u64, Instant>::new();
         let mut mixer = Mixer::default();
+        mixer.set_auto_gain(self.options.receive_agc);
         let mut next_playout = Instant::now();
         let mut next_publish = Instant::now();
         let mut next_desktop_check = Instant::now();
@@ -373,12 +417,21 @@ impl Worker {
         let mut processor: Option<Processor> = None;
         let mut check = mic_test::MicTest::default();
         let mut sharing = sharing::Sharing::default();
+        let inventory = devices::monitor();
 
         loop {
             let mut reset_processing = false;
             let mut stop_test = false;
             let mut start_test = false;
-            match self.commands.recv_timeout(Duration::from_millis(4)) {
+            match self.next_command(last_route.epoch != 0 || check.status.active()) {
+                Ok(Command::Attach(packets)) => {
+                    self.incoming = Some(packets);
+                    mixer.reset();
+                    incoming_whispers.clear();
+                    if let Some(output) = &mut streams.playback {
+                        output.clear();
+                    }
+                }
                 Ok(Command::TestMicrophone(start)) => {
                     start_test = start;
                     stop_test = !start;
@@ -426,6 +479,7 @@ impl Worker {
                         gate.voice_until = None;
                     }
                     self.cues.set_output_volume(options.output_volume);
+                    mixer.set_auto_gain(options.receive_agc);
                     self.options = options;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -436,16 +490,26 @@ impl Worker {
                 desktop = unlocked();
                 next_desktop_check = now + Duration::from_millis(80);
             }
-            if now >= next_recovery {
+            let mut input_change = false;
+            let mut output_change = false;
+            if let Ok(scan) = inventory.try_recv() {
+                input_change = self.input.is_none()
+                    && scan.default_input.is_some()
+                    && streams
+                        .capture
+                        .as_ref()
+                        .is_some_and(|capture| scan.default_input != capture.device_id);
+                output_change = self.output.is_none()
+                    && scan.default_output.is_some()
+                    && streams
+                        .playback
+                        .as_ref()
+                        .is_some_and(|playback| scan.default_output != playback.device_id);
+                streams.inputs = scan.inputs;
+                streams.outputs = scan.outputs;
+            }
+            if input_change || output_change || now >= next_recovery {
                 next_recovery = now + Duration::from_secs(2);
-                let input_change = self.input.is_none()
-                    && streams.capture.as_ref().is_some_and(|capture| {
-                        devices::default_changed(&host, true, capture.device_id.as_deref())
-                    });
-                let output_change = self.output.is_none()
-                    && streams.playback.as_ref().is_some_and(|playback| {
-                        devices::default_changed(&host, false, playback.device_id.as_deref())
-                    });
                 if input_change || streams.capture.is_none() || streams.input_fault.get().is_some()
                 {
                     stop_test |= check.status.active();
@@ -472,11 +536,12 @@ impl Worker {
                         self.options.processing.echo_cancellation && streams.playback.is_some();
                     mixer.reset();
                 }
-                streams.inputs = devices::list(&host, true);
-                streams.outputs = devices::list(&host, false);
             }
 
             let route = self.shared_route.lock().expect("audio route lock").clone();
+            if last_route.voice_kbps != route.voice_kbps {
+                encoder_kbps = configure_encoder(&mut encoder, route.voice_kbps).ok();
+            }
             if last_route.epoch != route.epoch
                 || last_route.deafened != route.deafened
                 || (!Arc::ptr_eq(&last_route, &route)
@@ -685,7 +750,7 @@ impl Worker {
             let transmitting =
                 capture_enabled && (mode != CaptureMode::VoiceActivation || gate.voice_open(now));
 
-            while let Ok(mut packet) = self.incoming.try_recv() {
+            while let Some(mut packet) = self.incoming.as_mut().and_then(|rx| rx.try_recv().ok()) {
                 if route.accepts(&packet) {
                     if packet.speaker & WHISPER_BIT != 0 {
                         packet.speaker &= !WHISPER_BIT;
@@ -745,6 +810,7 @@ impl Worker {
                     .retain(|_, last| now.duration_since(*last) < Duration::from_millis(450));
                 status.incoming_whispers = incoming_whispers.keys().copied().collect();
                 status.speakers = mixer.talking(now);
+                status.encoder_kbps = if route.epoch == 0 { None } else { encoder_kbps };
                 status.concealed_frames = mixer.concealed;
                 status.output_underruns = streams.playback.as_ref().map_or(0, Playback::underruns);
                 status.jitter_frames = mixer.buffered_frames();
@@ -809,8 +875,8 @@ impl Streams {
             output_fault,
             input_error,
             output_error,
-            inputs: devices::list(host, true),
-            outputs: devices::list(host, false),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -903,6 +969,36 @@ fn desktop_unlocked() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_quality_can_change_without_restarting_the_stream() {
+        let mut encoder =
+            opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono).unwrap();
+        let mut pcm = [0.1; FRAME_SAMPLES];
+        let mut packet = [0; 480];
+        for (kbps, rate, complexity) in [
+            (None, 28_000, 5),
+            (Some(8), 8_000, 5),
+            (Some(40), 40_000, 10),
+            (Some(128), 128_000, 10),
+            (Some(129), 28_000, 5),
+        ] {
+            assert_eq!(
+                i32::from(configure_encoder(&mut encoder, kbps).unwrap()) * 1000,
+                rate
+            );
+            assert_eq!(encoder.get_bitrate().unwrap(), opus::Bitrate::Bits(rate));
+            assert_eq!(encoder.get_complexity().unwrap(), complexity);
+            let len = encoder.encode_float(&pcm, &mut packet).unwrap();
+            assert_eq!(
+                decoder
+                    .decode_float(&packet[..len], &mut pcm, false)
+                    .unwrap(),
+                FRAME_SAMPLES
+            );
+        }
+    }
 
     #[test]
     fn directed_key_never_falls_through_to_open_mic() {

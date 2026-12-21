@@ -204,6 +204,9 @@ fn only_live_incoming_frames_reach_the_overlay(cx: &mut TestAppContext) {
                 client_id: Uuid::new_v4(),
                 text: "集合".into(),
                 sent_at: 0,
+                recalled: false,
+                recalled_by_admin: false,
+                reply: None,
             };
             w.control(ServerFrame::History {
                 channel: 1,

@@ -6,11 +6,16 @@ rust-version = "1.100"
 
 [dependencies]
 anyhow.workspace = true
+pigeon-releases.workspace = true
+ring.workspace = true
+same-file = "1"
+serde.workspace = true
 serde_json.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled", "blob"] }
 tempfile = "3"
 chrono = "0.4"
 gpui-kit = "=1.0.0"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 pigeon-audio.workspace = true
 pigeon-client.workspace = true
 pigeon-protocol.workspace = true
@@ -18,7 +23,9 @@ tokio.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle="0.6.2"
 windows = { version = "0.62.2", features = [
+    "Win32_Media_MediaFoundation","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_System_Ole",
     "Storage_FileProperties","Storage_Streams","System","Win32_Globalization","Win32_System_WinRT",
     "Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
@@ -33,6 +40,9 @@ image = { version = "0.25.10", default-features = false, features = ["ico"] }
 resvg = { version = "0.46", default-features = false }
 
 [dev-dependencies]
+hex.workspace = true
+semver = "1"
+pigeon-releases = { workspace = true, features = ["test-support"] }
 pigeon-server = { path = "../server" }
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }
 

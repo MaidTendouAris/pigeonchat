@@ -221,7 +221,7 @@ impl Workspace {
         if !older {
             let query = raw_query.trim().to_owned();
             if !(1..=80).contains(&query.chars().count()) {
-                self.inform(crate::i18n::tr("搜索内容须为 1–80 字").into());
+                self.form_error(crate::i18n::tr("搜索内容须为 1–80 字").into());
                 return;
             }
             self.search = Search {
@@ -272,17 +272,5 @@ impl Workspace {
 
     pub fn whisper_key_name(&self) -> String {
         key_name(pigeon_audio::whisper_key(self.key()))
-    }
-}
-
-impl Workspace {
-    pub fn open_letter(
-        &mut self,
-        member: String,
-        name: String,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_compose_mail_window(member, name, cx);
     }
 }

@@ -5770,7 +5770,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pigeon-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5787,39 +5787,49 @@ dependencies = [
 
 [[package]]
 name = "pigeon-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
  "dirs 6.0.0",
+ "futures-util",
  "hex",
  "pigeon-protocol",
  "quinn",
  "rcgen",
+ "reqwest",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "pigeon-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
  "embed-resource",
  "gpui-kit",
+ "hex",
  "image",
  "pigeon-audio",
  "pigeon-client",
  "pigeon-protocol",
+ "pigeon-releases",
  "pigeon-server",
+ "raw-window-handle",
  "resvg 0.46.0",
+ "ring",
+ "rusqlite",
+ "same-file",
+ "semver",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5829,7 +5839,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5846,16 +5856,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "pigeon-releases"
+version = "0.1.1"
+dependencies = [
+ "hex",
+ "http",
+ "pigeon-protocol",
+ "reqwest",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "pigeon-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "futures-util",
  "hex",
  "pigeon-client",
  "pigeon-protocol",
  "quinn",
  "rcgen",
+ "reqwest",
  "ring",
  "rusqlite",
  "rustls",
@@ -5863,8 +5892,26 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pigeon-update"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "pigeon-protocol",
+ "pigeon-releases",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

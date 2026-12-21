@@ -1,11 +1,16 @@
+use crate::scrolling::SmoothList as _;
 use crate::{
     view::{
         BLUE, BLUE_BG, Look, RED, RED_BG, action, badge, card, column, local_time, panel_scroll,
         row, secondary,
     },
-    workspace::{FollowUp, Panel, Workspace},
+    workspace::{Panel, Workspace},
 };
-use gpui_kit::{assets::IconName, component::Sizable, *};
+use gpui_kit::{
+    assets::IconName,
+    component::{Sizable, button::ButtonVariants},
+    *,
+};
 use pigeon_protocol::{Command, TextState};
 use std::collections::VecDeque;
 
@@ -35,6 +40,10 @@ impl Center {
     }
 }
 impl Workspace {
+    // Input validation is shown in the open form and never added to the notification history.
+    pub(crate) fn form_error(&mut self, msg: String) {
+        self.notice = Some(msg);
+    }
     pub(crate) fn inform(&mut self, msg: String) {
         self.center.push(msg.clone());
         self.notice = Some(msg);
@@ -67,24 +76,18 @@ impl Workspace {
     }
     pub(crate) fn change_text(&mut self, old: Option<i64>) {
         self.search = Default::default();
+        self.cache.close_room();
+        self.motion.clear_live_messages();
         self.text_ready = None;
         self.text_loading = None;
+        self.text_error = None;
         self.read_pending = None;
-        if let Some(channel) = old {
-            self.messages.remove(&channel);
-            self.history_more.remove(&channel);
+        if old.is_some() {
             self.request(Command::CloseText, None);
         }
-        self.clear_room_cards();
+        self.switch_room_files();
         if let Some(channel) = self.text_room() {
-            self.text_loading = Some(channel);
-            self.request(
-                Command::History {
-                    channel,
-                    before: None,
-                },
-                Some(FollowUp::Quiet),
-            );
+            self.load_history(channel, None);
         }
     }
     pub(crate) fn acknowledge_visible(&mut self) {
@@ -97,10 +100,11 @@ impl Workspace {
         if self.panel != Panel::Chat || self.new_below != 0 {
             return;
         }
-        if let Some(peer) = &self.private_active
-            && let Some(chat) = self.private.get_mut(peer)
-        {
-            chat.unread = 0;
+        if let Some(peer) = self.private_active.clone() {
+            if let Some(chat) = self.private.get_mut(&peer) {
+                chat.unread = 0;
+            }
+            self.mark_direct_letters_read(&peer);
         }
         let Some(channel) = self.text_ready else {
             return;
@@ -156,7 +160,7 @@ impl Workspace {
             .id("notifications")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .smooth_list(self, "notifications", cx)
             .p_4()
             .gap_3()
             .child(
@@ -226,16 +230,45 @@ impl Workspace {
     }
     pub(crate) fn direct_view(&self, cx: &Context<Self>) -> Stateful<Div> {
         let state = self.snapshot.as_ref().unwrap();
-        panel_scroll("directs", crate::i18n::tr("私聊"), cx)
-            .child(secondary(crate::i18n::tr(
-                "选择在线成员发送私聊消息或一对一文件。",
-            )))
+        let can_offline = self.can_offline_direct();
+        let mut extra_peers: Vec<(String, String)> = Vec::new();
+        for (id, thread) in &self.private {
+            let is_online = state.members.iter().any(|m| m.id == *id);
+            let is_in_offline = self
+                .tools()
+                .is_some_and(|t| t.offline.iter().any(|u| u.id == *id));
+            if !is_online && !is_in_offline {
+                extra_peers.push((id.clone(), thread.name.clone()));
+            }
+        }
+        for letter in &self.letters {
+            let is_online = state.members.iter().any(|m| m.id == letter.sender);
+            let is_in_offline = self
+                .tools()
+                .is_some_and(|t| t.offline.iter().any(|u| u.id == letter.sender));
+            if !is_online
+                && !is_in_offline
+                && !extra_peers.iter().any(|(id, _)| id == &letter.sender)
+            {
+                extra_peers.push((letter.sender.clone(), letter.name.clone()));
+            }
+        }
+        let has_offline_dir = self
+            .tools()
+            .is_some_and(|t| !t.offline.is_empty() && t.mail_days > 0);
+        panel_scroll(self, "directs", crate::i18n::tr("私聊"), cx)
+            .child(secondary(if can_offline {
+                crate::i18n::tr("选择成员发起私聊或一对一文件；对方离线时自动转为离线留言。")
+            } else {
+                crate::i18n::tr("选择在线成员发送私聊消息或一对一文件。")
+            }))
             .children(
-                (!state.chat.direct)
+                (!state.chat.direct && !can_offline)
                     .then(|| badge(crate::i18n::tr("服主未开启私聊消息"), RED, RED_BG)),
             )
             .children(
-                (state.members.len() < 2).then(|| secondary(crate::i18n::tr("暂无其他在线成员"))),
+                (state.members.len() < 2 && !has_offline_dir && extra_peers.is_empty())
+                    .then(|| secondary(crate::i18n::tr("暂无其他在线成员"))),
             )
             .children(
                 state
@@ -245,7 +278,7 @@ impl Workspace {
                     .enumerate()
                     .map(|(i, m)| {
                         let id = m.id.clone();
-                        let unread = self.private.get(&id).map_or(0, |c| c.unread);
+                        let unread = self.direct_unread_for(&id);
                         let file = id.clone();
                         row()
                             .gap_2()
@@ -263,6 +296,11 @@ impl Workspace {
                                     cx,
                                     move |this, w, cx| this.open_direct(id.clone(), w, cx),
                                 )
+                                .accessibility_label(localized!(
+                                    "私聊 {}，{unread} 条未读",
+                                    "Message {}, {unread} unread",
+                                    m.name
+                                ))
                                 .small(),
                             )
                             .child(
@@ -280,11 +318,119 @@ impl Workspace {
                                         }
                                     },
                                 )
+                                .accessibility_label(localized!(
+                                    "发送文件给 {}",
+                                    "Send file to {}",
+                                    m.name
+                                ))
                                 .small(),
                             )
                     }),
             )
+            .children((!extra_peers.is_empty()).then(|| {
+                let mut list = column()
+                    .gap_1()
+                    .pt_3()
+                    .child(secondary(crate::i18n::tr("离线会话")).font_weight(FontWeight::BOLD));
+                for (id, name) in extra_peers {
+                    let unread = self.direct_unread_for(&id);
+                    let open_id = id.clone();
+                    let label = if unread > 0 {
+                        localized!(
+                            "私聊 {name}，{unread} 条未读",
+                            "Message {name}, {unread} unread"
+                        )
+                    } else {
+                        localized!("私聊 {name}（离线）", "Message {name} (offline)")
+                    };
+                    list = list.child(
+                        gpui_kit::component::button::Button::new(SharedString::from(format!(
+                            "direct-extra-{id}"
+                        )))
+                        .ghost()
+                        .w_full()
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap_2()
+                                .child(crate::view::icon(
+                                    IconName::MessagesSquare,
+                                    crate::view::DIM,
+                                    15.,
+                                ))
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .children(
+                                    (unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.open_direct(open_id.clone(), w, cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                list
+            }))
+            .children(self.offline_rows(cx))
     }
+
+    pub(crate) fn offline_rows(&self, cx: &Context<Self>) -> Option<Div> {
+        let tools = self.tools()?;
+        if tools.offline.is_empty() || tools.mail_days == 0 {
+            return None;
+        }
+        let mut list = column().gap_1().pt_3().child(
+            secondary(localized!("离线 · {}", "Offline · {}", tools.offline.len()))
+                .font_weight(FontWeight::BOLD),
+        );
+        for member in &tools.offline {
+            let id = member.id.clone();
+            let name = member.name.clone();
+            let suffix = id.get(..6).unwrap_or(&id);
+            let unread = self.direct_unread_for(&id);
+            let label = if unread > 0 {
+                localized!(
+                    "私聊 {name}（离线留言，{unread} 条未读）· {suffix}",
+                    "Message {name} (offline, {unread} unread) · {suffix}"
+                )
+            } else {
+                localized!(
+                    "私聊 {name}（离线留言）· {suffix}",
+                    "Message {name} (offline) · {suffix}"
+                )
+            };
+            list = list.child(
+                gpui_kit::component::button::Button::new(SharedString::from(format!(
+                    "offline-{id}"
+                )))
+                .ghost()
+                .w_full()
+                .accessibility_label(label.clone())
+                .tooltip(label)
+                .child(
+                    row()
+                        .w_full()
+                        .gap_2()
+                        .child(crate::view::icon(
+                            IconName::MessagesSquare,
+                            crate::view::DIM,
+                            15.,
+                        ))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .children((unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG)))
+                        .child(secondary(suffix.to_owned())),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.open_direct(id.clone(), w, cx);
+                    cx.notify();
+                })),
+            );
+        }
+        Some(list)
+    }
+
     pub(crate) fn emoji_picker(&self, cx: &Context<Self>) -> Div {
         let mut picker = row().gap_1().flex_wrap().px_3().py_2();
         for (i,emoji) in "😀 😄 😂 🥹 😅 😎 😍 🤣 🤔 😭 😡 😴 🥳 😱 🙏 💪 👍 👎 👏 🤝 🫡 🫶 ❤️ 💔 🔥 ✨ 🎉 🚀 🎮 👀 ✅ ❌ 💯 🕊️ 🐱 🍻".split_whitespace().enumerate(){

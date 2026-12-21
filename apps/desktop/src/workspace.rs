@@ -14,7 +14,7 @@ use gpui_kit::{
 use pigeon_audio::{Audio, Route, Sound, Status};
 use pigeon_client::{
     Bookmark, Identity, Link, LinkEvent, NetworkStats, Profile, ProfileStore, SessionOptions,
-    normalize_address,
+    WindowState, normalize_address,
 };
 use pigeon_protocol::Role;
 use pigeon_protocol::*;
@@ -27,6 +27,73 @@ use std::{
 use uuid::Uuid;
 
 pub const DEFAULT_PTT: u16 = 0x77;
+
+pub fn main_min_size() -> Size<Pixels> {
+    size(
+        px(f32::from(WindowState::MIN_WIDTH)),
+        px(f32::from(WindowState::MIN_HEIGHT)),
+    )
+}
+
+/// Compute initial `WindowBounds` from a persisted `WindowState`, clamped to the
+/// primary display's visible area so the window always opens fully on-screen.
+pub fn restore_window_bounds(saved: WindowState, min_size: Size<Pixels>, cx: &App) -> WindowBounds {
+    let min_w = f32::from(min_size.width).max(200.);
+    let min_h = f32::from(min_size.height).max(160.);
+    let mut w = f32::from(saved.width).max(min_w);
+    let mut h = f32::from(saved.height).max(min_h);
+    if let Some(display) = cx.primary_display() {
+        let mut avail = display.visible_bounds().size;
+        if avail.width <= px(0.) || avail.height <= px(0.) {
+            avail = display.bounds().size;
+        }
+        let avail_w = f32::from(avail.width);
+        let avail_h = f32::from(avail.height);
+        if avail_w > 0. && avail_h > 0. {
+            w = w.min(avail_w).max(min_w.min(avail_w));
+            h = h.min(avail_h).max(min_h.min(avail_h));
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(w.round()), px(h.round())), cx);
+    if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
+/// Extract a valid `WindowState` from a live window, ignoring minimized/degenerate
+/// viewports where size collapses below 100px.
+pub fn read_window_state(window: &Window, min_size: Size<Pixels>) -> Option<WindowState> {
+    let vp = window.viewport_size();
+    if vp.width < px(100.) || vp.height < px(100.) {
+        return None;
+    }
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) => (b, true),
+        WindowBounds::Fullscreen(b) => (b, false),
+    };
+    let raw_w = f32::from(bounds.size.width).round();
+    let raw_h = f32::from(bounds.size.height).round();
+    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 100. || raw_h < 100. {
+        return None;
+    }
+    let min_w = f32::from(min_size.width)
+        .round()
+        .clamp(200., f32::from(WindowState::MAX_WIDTH)) as u16;
+    let min_h = f32::from(min_size.height)
+        .round()
+        .clamp(160., f32::from(WindowState::MAX_HEIGHT)) as u16;
+    Some(
+        WindowState {
+            width: raw_w.clamp(0., f32::from(u16::MAX)) as u16,
+            height: raw_h.clamp(0., f32::from(u16::MAX)) as u16,
+            maximized,
+        }
+        .clamp_to(min_w, min_h),
+    )
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Panel {
@@ -66,6 +133,7 @@ pub struct ChannelForm {
     pub lifetime: ChannelLifetime,
     pub category: bool,
     pub text_only: bool,
+    pub voice_kbps: Option<u16>,
     pub remove_password: bool,
 }
 
@@ -82,7 +150,6 @@ pub struct Fields {
     pub unlock: Entity<InputState>,
     pub search: Entity<InputState>,
     pub announcement: Entity<TextareaState>,
-    pub mail: Entity<TextareaState>,
     pub topic: Entity<InputState>,
     pub channel_description: Entity<TextareaState>,
     pub capacity: Entity<InputState>,
@@ -92,6 +159,7 @@ pub struct Fields {
     pub file_filter: Entity<InputState>,
     pub file_author: Entity<InputState>,
     pub file_caption: Entity<InputState>,
+    pub cache_size: Entity<InputState>,
     pub file_value: Entity<InputState>,
     pub file_subject: Entity<InputState>,
     pub filter: Entity<InputState>,
@@ -109,7 +177,9 @@ pub struct PrivateChat {
 pub struct PendingText {
     pub channel: Option<ChannelId>,
     pub direct: Option<MemberId>,
+    pub offline: bool,
     pub text: String,
+    pub reply: Option<MessageReply>,
     pub error: Option<String>,
 }
 
@@ -120,7 +190,6 @@ pub enum FollowUp {
     Search,
     Targets,
     Announcement,
-    MailSent,
     DeleteChannel,
     SaveProfile,
     Moderated,
@@ -130,7 +199,10 @@ pub enum FollowUp {
         address: String,
         password: Option<String>,
     },
+    OpenText,
+    VoiceChange(Option<ChannelId>),
     Quiet,
+    Silent,
     Generic,
 }
 
@@ -138,6 +210,7 @@ type BackupResult = Result<Option<Identity>, String>;
 
 pub struct Workspace {
     pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) updates: crate::updates::Updates,
     pub(crate) files: crate::files::Files,
     store: ProfileStore,
     pub profile: Profile,
@@ -167,6 +240,7 @@ pub struct Workspace {
     pub(crate) audio_hover: crate::view::AudioHover,
     pub(crate) channel_drop: Option<crate::community::ChannelDropZone>,
     pub(crate) main_window: AnyWindowHandle,
+    window_bounds_dirty: Option<std::time::Instant>,
     pub(crate) subwindows: HashMap<SubWindowKey, AnyWindowHandle>,
     pending_close_subwindows: Vec<SubWindowKey>,
     close_server_subwindows_pending: bool,
@@ -181,10 +255,14 @@ pub struct Workspace {
     pub(crate) chat_edit: Option<ChatPolicy>,
     pub(crate) read_pending: Option<(i64, i64, std::time::Instant)>,
     pub(crate) text_ready: Option<i64>,
-    pub(crate) text_loading: Option<i64>,
+    pub(crate) text_loading: Option<(ChannelId, Uuid)>,
+    pub(crate) text_error: Option<String>,
+    pub(crate) join_error: Option<(ChannelId, String)>,
+    last_network_tick: std::time::Instant,
     pub(crate) preferred_text_channel: Option<ChannelId>,
     pub(crate) focused: bool,
     pub pokes: VecDeque<(String, String)>,
+    pub(crate) cache: crate::cache::Cache,
     pub messages: HashMap<ChannelId, BTreeMap<i64, Message>>,
     pub history_more: HashMap<ChannelId, bool>,
     pub search: crate::community::Search,
@@ -194,7 +272,13 @@ pub struct Workspace {
     pub private_active: Option<MemberId>,
     pub show_members: bool,
     pub private_delivered: HashSet<Uuid>,
+    pub private_offline: HashSet<Uuid>,
+    letter_read_pending: HashSet<i64>,
     pub pending: BTreeMap<Uuid, PendingText>,
+    pub(crate) reply_to: HashMap<ChannelId, MessageReply>,
+    pub(crate) recalled_drafts: HashMap<(ChannelId, i64), String>,
+    pub(crate) highlight_message: Option<(ChannelId, i64, usize)>,
+    pub(crate) highlight_rev: usize,
     actions: HashMap<Uuid, FollowUp>,
     pub bans: Vec<Ban>,
     pub mic_muted: bool,
@@ -207,6 +291,7 @@ pub struct Workspace {
     pub record_focus: FocusHandle,
     pub root_focus: FocusHandle,
     pub scroll: ScrollHandle,
+    pub(crate) scrolling: crate::scrolling::Scrolling,
     pub new_below: usize,
     pub confirm: Option<String>,
     pub backup_busy: bool,
@@ -224,8 +309,9 @@ impl Workspace {
         identity: Identity,
         audio: Audio,
     ) -> Self {
+        let default_addr = format!("127.0.0.1:{}", pigeon_protocol::DEFAULT_PORT);
         let addr = if profile.address.is_empty() {
-            "127.0.0.1:49000"
+            &default_addr
         } else {
             &profile.address
         };
@@ -276,11 +362,6 @@ impl Workspace {
                 "",
                 false,
             ),
-            mail: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(5)
-                    .placeholder(crate::i18n::tr("填写留言，最多 2000 字"))
-            }),
             announcement: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(4)
@@ -303,6 +384,13 @@ impl Workspace {
                 cx,
                 crate::i18n::tr("添加附件说明（可选）"),
                 "",
+                false,
+            ),
+            cache_size: field(
+                window,
+                cx,
+                "MiB",
+                &profile.preferences.cache_mib.to_string(),
                 false,
             ),
             file_value: field(window, cx, crate::i18n::tr("输入新的正整数限额"), "", false),
@@ -338,6 +426,29 @@ impl Workspace {
                     cx.notify();
                 }
             }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if this.capture_main_window_bounds(window)
+                && this.panel == Panel::Settings
+                && this.settings_page == SettingsPage::Appearance
+            {
+                cx.notify();
+            }
+        })
+        .detach();
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .update(cx, |this, _| {
+                    this.capture_main_window_bounds(window);
+                    this.flush_window_bounds();
+                    !this.updates.installing()
+                })
+                .unwrap_or(true)
+        });
+        cx.on_release(|this, _| {
+            this.flush_window_bounds();
         })
         .detach();
         cx.subscribe(&fields.filter, |this, input, event, cx| {
@@ -483,7 +594,12 @@ impl Workspace {
                     })
                     .is_err()
                 {
-                    break;
+                    // A transient window update failure must not permanently stop
+                    // draining control events. Stop only after the view is gone.
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
+                    interval = 100;
                 }
             }
         })
@@ -502,7 +618,9 @@ impl Workspace {
 
         Self {
             files: Default::default(),
+            updates: crate::updates::Updates::new(store.update_path()),
             runtime,
+            cache: crate::cache::Cache::new(store.cache_path(), profile.preferences.cache_mib),
             store,
             nickname: profile.name.clone(),
             bookmark_nickname: false,
@@ -531,6 +649,7 @@ impl Workspace {
             audio_hover: Default::default(),
             channel_drop: None,
             main_window,
+            window_bounds_dirty: None,
             subwindows: HashMap::new(),
             pending_close_subwindows: Vec::new(),
             close_server_subwindows_pending: false,
@@ -546,6 +665,9 @@ impl Workspace {
             read_pending: None,
             text_ready: None,
             text_loading: None,
+            text_error: None,
+            join_error: None,
+            last_network_tick: std::time::Instant::now(),
             preferred_text_channel: None,
             focused: true,
             pokes: VecDeque::new(),
@@ -558,7 +680,13 @@ impl Workspace {
             private_active: None,
             show_members: true,
             private_delivered: HashSet::new(),
+            private_offline: HashSet::new(),
+            letter_read_pending: HashSet::new(),
             pending: BTreeMap::new(),
+            reply_to: HashMap::new(),
+            recalled_drafts: HashMap::new(),
+            highlight_message: None,
+            highlight_rev: 0,
             actions: HashMap::new(),
             bans: Vec::new(),
             mic_muted: false,
@@ -571,6 +699,7 @@ impl Workspace {
             record_focus: cx.focus_handle(),
             root_focus,
             scroll: ScrollHandle::new(),
+            scrolling: Default::default(),
             new_below: 0,
             confirm: None,
             backup_busy: false,
@@ -583,10 +712,17 @@ impl Workspace {
         self.audio.monitor_input(
             self.panel == Panel::Settings && self.settings_page == SettingsPage::Input,
         );
-        let mut changed = false;
+        let mut changed = self.poll_cache();
+        if self
+            .window_bounds_dirty
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(350))
+        {
+            self.flush_window_bounds();
+        }
         if self.new_below > 0
             && self.panel == Panel::Chat
-            && self.scroll.max_offset().y + self.scroll.offset().y <= px(2.)
+            && (self.scrolling.is_following_bottom("messages")
+                || self.scroll.max_offset().y + self.scroll.offset().y <= px(2.))
         {
             self.new_below = 0;
             changed = true;
@@ -599,12 +735,28 @@ impl Workspace {
         {
             changed |= self.event(event);
         }
-        while let Some(packet) = self
-            .link
-            .as_mut()
-            .and_then(|link| link.incoming_audio.try_recv().ok())
-        {
-            self.audio.receive(packet);
+        changed |= self.poll_server_update();
+        if let Some(link) = &self.link {
+            let stopped = link.worker_stopped();
+            if stopped
+                || (self.snapshot.is_some()
+                    && self.last_network_tick.elapsed() > Duration::from_secs(15)
+                    && link.events.is_empty())
+            {
+                self.log_connection_fault(stopped, !stopped);
+                let room = self.current_room();
+                let retry = self.profile.preferences.auto_reconnect && self.snapshot.is_some();
+                self.link = None;
+                let reason = crate::i18n::tr("网络任务无响应，已重置连接").to_owned();
+                if retry {
+                    self.event(LinkEvent::Reconnecting(reason));
+                    self.dial.initial_channel = room;
+                    self.begin();
+                } else {
+                    self.event(LinkEvent::Closed(reason));
+                }
+                changed = true;
+            }
         }
         if let Some(status) = self.audio.changed_status(&self.status) {
             if self.profile.preferences.notifications.whispers
@@ -697,7 +849,23 @@ impl Workspace {
         changed
     }
 
+    fn log_connection_fault(&self, stopped: bool, stalled: bool) {
+        let store = self.store.clone();
+        let syncing = self.text_loading.is_some();
+        let voice_change = self.voice_change_pending();
+        let rtt = self.network.map(|s| s.rtt_ms);
+        self.runtime.spawn_blocking(move || {
+            let _ = store.record_connection_fault(stopped, stalled, syncing, voice_change, rtt);
+        });
+    }
+
     fn event(&mut self, event: LinkEvent) -> bool {
+        if let LinkEvent::Reconnecting(reason) | LinkEvent::Closed(reason) = &event
+            && self.link.is_some()
+            && self.snapshot.is_some()
+        {
+            self.log_connection_fault(false, reason.contains("超时"));
+        }
         match event {
             LinkEvent::Files(c) => self.files.control = Some(c),
             LinkEvent::Progress(p) => self.file_progress(p),
@@ -715,18 +883,16 @@ impl Workspace {
                     "Reconnecting · {detail}"
                 ));
                 self.connection = Connection::Retry(reason);
+                let reading = self.text_room().or(self.preferred_text_channel);
                 self.reset_network_view();
+                self.preferred_text_channel = reading;
                 if !self.actions.is_empty() {
                     self.actions.clear();
                     self.inform(crate::i18n::tr("连接中断，部分操作的结果未知。").into());
                 }
-                for item in self
-                    .pending
-                    .values_mut()
-                    .filter(|item| item.direct.is_some())
-                {
+                for item in self.pending.values_mut() {
                     item.error.get_or_insert_with(|| {
-                        crate::i18n::tr("连接中断，私聊投递结果未知").into()
+                        crate::i18n::tr("连接中断，消息可能未送达，请检查后重发").into()
                     });
                 }
             }
@@ -773,7 +939,8 @@ impl Workspace {
                         .get_or_insert_with(|| crate::i18n::tr("连接已关闭，发送结果未知").into());
                 }
             }
-            LinkEvent::Online(state) => {
+            LinkEvent::Online(state, build) => {
+                self.updates.server_login(build);
                 self.center
                     .push(localized!("已连接 · {}", "Connected · {}", state.server));
                 let was_offline = self.snapshot.is_none();
@@ -800,6 +967,7 @@ impl Workspace {
                 }
                 self.dial_used_saved_password = false;
                 self.connection = Connection::Online;
+                self.last_network_tick = std::time::Instant::now();
                 self.update_snapshot(state);
                 if was_offline
                     && matches!(&self.panel, Panel::ServerPreview(addr) if *addr == self.profile.address)
@@ -814,6 +982,7 @@ impl Workspace {
             }
             LinkEvent::Control(frame) => self.control(frame),
             LinkEvent::Network(stats) => {
+                self.last_network_tick = std::time::Instant::now();
                 let changed = self.network != Some(stats);
                 self.network = Some(stats);
                 return changed;
@@ -890,6 +1059,7 @@ impl Workspace {
             .filter(|channel| channel.can_join)
             .map(|channel| channel.channel.id)
             .collect();
+        self.prune_cache(&state.unread);
         self.messages.retain(|room, _| {
             available.contains(room)
                 && (Some(*room) == current || state.unread.iter().any(|s| s.channel == *room))
@@ -899,10 +1069,13 @@ impl Workspace {
         }
         if self
             .text_ready
+            .or(self.text_loading.map(|v| v.0))
             .is_some_and(|r| !state.unread.iter().any(|s| s.channel == r))
         {
+            self.cache.close_room();
             self.text_ready = None;
             self.text_loading = None;
+            self.text_error = None;
             self.read_pending = None;
             self.search = Default::default();
         }
@@ -921,14 +1094,14 @@ impl Workspace {
             .is_none_or(|id| !state.channels.iter().any(|view| view.channel.id == id));
         if was_offline || selection_missing {
             let preferred = self.preferred_text_channel.take();
-            self.selected = current
-                .or_else(|| {
-                    preferred.filter(|id| {
-                        state.channels.iter().any(|view| {
-                            view.channel.id == *id && view.channel.text_only && view.can_join
-                        })
+            self.text_error = None;
+            self.selected = preferred
+                .filter(|id| {
+                    state.channels.iter().any(|view| {
+                        view.channel.id == *id && view.channel.text_only && view.can_join
                     })
                 })
+                .or(current)
                 .or_else(|| first_text_channel(&state.channels));
         } else if room_changed {
             if let Some(room) = current {
@@ -955,6 +1128,15 @@ impl Workspace {
                     })
             })
         });
+        if let Some(tools) = &state.tools {
+            for offline in &tools.offline {
+                if let Some(thread) = self.private.get_mut(&offline.id)
+                    && !offline.name.is_empty()
+                {
+                    thread.name.clone_from(&offline.name);
+                }
+            }
+        }
         for member in &state.members {
             if let Some(thread) = self.private.get_mut(&member.id) {
                 thread.name.clone_from(&member.name);
@@ -973,11 +1155,13 @@ impl Workspace {
         }
         self.avatars.update(&state.members);
         self.snapshot = Some(state);
+        self.update_owner_check(false);
         self.clear_inaccessible_files();
         self.refresh_audio();
         if let Some(text_id) = self.text_room()
             && self.text_ready != Some(text_id)
-            && self.text_loading != Some(text_id)
+            && self.text_loading.map(|v| v.0) != Some(text_id)
+            && self.text_error.is_none()
         {
             self.change_text(None);
         }
@@ -991,6 +1175,52 @@ impl Workspace {
         }
     }
 
+    fn apply_history(
+        &mut self,
+        channel: ChannelId,
+        messages: Vec<Message>,
+        more: bool,
+        before: Option<i64>,
+    ) {
+        if self.text_room() != Some(channel) {
+            return;
+        }
+        let first_page = before.is_none();
+        if first_page {
+            self.text_ready = Some(channel);
+            // Keep the request id until Result, so a previous failure
+            // cannot clear a newer subscription to the same room.
+            self.text_error = None;
+            self.read_pending = None;
+            if self.files.list_requested != Some(channel) && self.files.listed != Some(channel) {
+                self.room_files_changed();
+            }
+        }
+        let log = self.messages.entry(channel).or_default();
+        if first_page {
+            log.clear();
+        }
+        self.history_more.insert(channel, more);
+        for message in messages {
+            log.entry(message.id).or_insert(message);
+        }
+        if self.messages.len() > 16 {
+            let voice_room = self.current_room();
+            let victim = self
+                .messages
+                .keys()
+                .copied()
+                .find(|&room| room != channel && Some(room) != voice_room);
+            if let Some(old_room) = victim {
+                self.messages.remove(&old_room);
+                self.history_more.remove(&old_room);
+            }
+        }
+        if first_page && self.private_active.is_none() && self.selected == Some(channel) {
+            self.jump_to_bottom();
+        }
+    }
+
     pub(crate) fn control(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::TextState { state } => {
@@ -999,7 +1229,12 @@ impl Workspace {
                     .as_mut()
                     .and_then(|s| s.unread.iter_mut().find(|v| v.channel == state.channel))
                 {
+                    let trim = item.oldest != state.oldest || state.latest < item.latest;
                     *item = state;
+                    if trim {
+                        let states = self.snapshot.as_ref().unwrap().unread.clone();
+                        self.prune_cache(&states);
+                    }
                     self.apply_retention(state);
                 }
             }
@@ -1027,26 +1262,27 @@ impl Workspace {
                 more,
                 before,
             } => {
-                if self.text_room() != Some(channel) {
-                    return;
+                if self.text_room() == Some(channel) {
+                    self.save_posts(&messages);
                 }
-                let first_page = before.is_none();
-                if first_page {
-                    self.text_ready = Some(channel);
-                    self.text_loading = None;
-                    self.read_pending = None;
-                    self.room_files_changed();
-                }
-                let log = self.messages.entry(channel).or_default();
-                if first_page {
-                    log.clear();
-                }
-                self.history_more.insert(channel, more);
-                for message in messages {
-                    log.entry(message.id).or_insert(message);
-                }
-                if first_page && self.private_active.is_none() && self.selected == Some(channel) {
-                    self.jump_to_bottom();
+                self.apply_history(channel, messages, more, before);
+            }
+            ServerFrame::HistoryDelta {
+                request,
+                channel,
+                before,
+                reused,
+                mut messages,
+                more,
+            } => {
+                if self.merge_history(request, channel, before, &reused, &mut messages) {
+                    let missing: Vec<_> = messages
+                        .iter()
+                        .filter(|m| !reused.contains(&m.id))
+                        .cloned()
+                        .collect();
+                    self.save_posts(&missing);
+                    self.apply_history(channel, messages, more, before);
                 }
             }
             ServerFrame::Message { message } => {
@@ -1055,6 +1291,12 @@ impl Workspace {
                 }) else {
                     return;
                 };
+                // Drop any matching optimistic bubble immediately so the confirmed
+                // message never renders alongside the pending bubble for a frame.
+                self.pending.remove(&message.client_id);
+                if state.room != Some(message.channel) && self.text_ready == Some(message.channel) {
+                    self.save_posts(std::slice::from_ref(&message));
+                }
                 let log = self.messages.entry(message.channel).or_default();
                 let newest = log.keys().next_back().is_none_or(|id| *id < message.id);
                 let fresh = newest || !log.contains_key(&message.id);
@@ -1075,6 +1317,7 @@ impl Workspace {
                         .find(|m| m.id == state.me)
                         .is_some_and(|me| message.text.contains(&format!("@{}", me.name)));
                 let message_id = message.id;
+                let client_id = message.client_id;
                 let room = message.channel;
                 log.insert(message_id, message);
                 if Some(room) == state.room && log.len() > 200 {
@@ -1082,7 +1325,7 @@ impl Workspace {
                 }
                 if fresh {
                     self.motion
-                        .note_channel_message(message_id, self.profile.preferences.page_animations);
+                        .note_live_message(client_id, self.profile.preferences.page_animations);
                 }
                 if mention {
                     self.play_sound(Sound::Mention);
@@ -1091,7 +1334,46 @@ impl Workspace {
                     self.incoming_line();
                 }
             }
+            ServerFrame::MessageRecalled {
+                channel,
+                message_id,
+                by_admin,
+            } => {
+                let mut updated = Vec::new();
+                if let Some(log) = self.messages.get_mut(&channel) {
+                    if let Some(msg) = log.get_mut(&message_id) {
+                        msg.text.clear();
+                        msg.recalled = true;
+                        msg.recalled_by_admin = by_admin;
+                        updated.push(msg.clone());
+                    }
+                    for msg in log.values_mut() {
+                        if let Some(reply) = msg.reply.as_mut()
+                            && reply.id == message_id
+                            && !reply.recalled
+                        {
+                            reply.excerpt.clear();
+                            reply.recalled = true;
+                            updated.push(msg.clone());
+                        }
+                    }
+                }
+                if !updated.is_empty() && self.text_ready == Some(channel) {
+                    self.save_posts(&updated);
+                }
+                self.search
+                    .results
+                    .retain(|m| !(m.channel == channel && m.id == message_id));
+                if self
+                    .reply_to
+                    .get(&channel)
+                    .is_some_and(|r| r.id == message_id)
+                {
+                    self.reply_to.remove(&channel);
+                }
+            }
             ServerFrame::Direct { message } => {
+                self.pending.remove(&message.id);
                 let local = self
                     .snapshot
                     .as_ref()
@@ -1116,7 +1398,7 @@ impl Workspace {
                     let message_id = message.id;
                     chat.messages.push(message);
                     self.motion
-                        .note_direct_message(message_id, self.profile.preferences.page_animations);
+                        .note_live_message(message_id, self.profile.preferences.page_animations);
                     if chat.messages.len() > 500 {
                         let old = chat.messages.remove(0);
                         self.private_delivered.remove(&old.id);
@@ -1133,21 +1415,49 @@ impl Workspace {
                 }
             }
             ServerFrame::Mailbox { letters } => {
-                if self.profile.preferences.notifications.direct
-                    && letters.iter().any(|letter| {
-                        !letter.read && !self.letters.iter().any(|old| old.id == letter.id)
-                    })
-                {
+                let mut new_unreads = Vec::new();
+                for letter in &letters {
+                    if !letter.read && !self.letters.iter().any(|old| old.id == letter.id) {
+                        new_unreads.push((letter.id, letter.sender.clone()));
+                    }
+                }
+                self.letter_read_pending
+                    .retain(|id| letters.iter().any(|l| l.id == *id && !l.read));
+                self.letters = letters;
+                self.sync_letter_threads();
+                let mut notify_sound = false;
+                let mut active_received = false;
+                let anim = self.profile.preferences.page_animations;
+                for (letter_id, sender) in new_unreads {
+                    let visible = self.private_active.as_deref() == Some(sender.as_str())
+                        && self.panel == Panel::Chat
+                        && self.focused;
+                    if visible {
+                        self.motion
+                            .note_live_message(letter_anim_id(letter_id), anim);
+                        active_received = true;
+                    } else {
+                        notify_sound = true;
+                    }
+                }
+                if active_received && let Some(peer) = self.private_active.clone() {
+                    self.mark_direct_letters_read(&peer);
+                    self.incoming_line();
+                }
+                if notify_sound && self.profile.preferences.notifications.direct {
                     self.play_sound(Sound::Direct);
                 }
-                self.letters = letters;
             }
             ServerFrame::DirectDelivered { id } => {
                 self.private_delivered.insert(id);
             }
             ServerFrame::Result { id, error } => {
+                self.release_page(id);
                 if let Some(file) = self.files.requests.remove(&id) {
                     if let Some(error) = error {
+                        if self.files.preview_failed(file, &error) {
+                            return;
+                        }
                         self.files.states.insert(file, error.clone());
                         self.file_problem(error);
                     }
@@ -1155,29 +1465,101 @@ impl Workspace {
                     if let Some(error) = error {
                         self.center.push(error.clone());
                         pending.error = Some(error);
-                    } else {
-                        self.pending.remove(&id);
+                    } else if let Some(pending) = self.pending.remove(&id)
+                        && pending.offline
+                        && let Some(peer) = pending.direct
+                    {
+                        let (sender, sender_name) = self
+                            .me()
+                            .map(|me| (me.id.clone(), me.name.clone()))
+                            .unwrap_or_else(|| {
+                                (self.identity.fingerprint(), self.nickname.clone())
+                            });
+                        let recipient_name = self.peer_display_name(&peer);
+                        let chat =
+                            self.private
+                                .entry(peer.clone())
+                                .or_insert_with(|| PrivateChat {
+                                    name: recipient_name.clone(),
+                                    messages: Vec::new(),
+                                    unread: 0,
+                                });
+                        if chat.name.is_empty() {
+                            chat.name.clone_from(&recipient_name);
+                        }
+                        if !chat.messages.iter().any(|entry| entry.id == id) {
+                            chat.messages.push(DirectMessage {
+                                id,
+                                sender,
+                                sender_name,
+                                recipient: peer,
+                                recipient_name,
+                                text: pending.text,
+                                sent_at: chrono::Utc::now().timestamp(),
+                            });
+                            if chat.messages.len() > 500 {
+                                let old = chat.messages.remove(0);
+                                self.private_delivered.remove(&old.id);
+                                self.private_offline.remove(&old.id);
+                            }
+                        }
+                        self.private_offline.insert(id);
                     }
                 } else if let Some(action) = self.actions.remove(&id) {
+                    if matches!(action, FollowUp::Silent) {
+                        return;
+                    }
+                    if matches!(action, FollowUp::OpenText) {
+                        if let Some((room, request)) = self.text_loading
+                            && request == id
+                        {
+                            self.text_loading = None;
+                            if self.text_room() == Some(room) && self.text_ready != Some(room) {
+                                self.text_error = Some(error.unwrap_or_else(|| {
+                                    crate::i18n::tr("未收到频道记录，请重试").into()
+                                }));
+                            }
+                        }
+                        return;
+                    }
+                    if let FollowUp::VoiceChange(target) = action {
+                        let problem = error.or_else(|| {
+                            (self.current_room() != target)
+                                .then(|| crate::i18n::tr("语音频道状态未更新，请重试").to_owned())
+                        });
+                        self.join_error = None;
+                        if let Some(message) = problem {
+                            if let Some(room) = target {
+                                self.join_error = Some((room, message.clone()));
+                            }
+                            self.inform(message);
+                        }
+                        return;
+                    }
                     if matches!(action, FollowUp::Search) {
                         self.search.busy = false;
                     }
                     if let Some(error) = error {
-                        self.inform(error);
+                        if matches!(
+                            action,
+                            FollowUp::Announcement
+                                | FollowUp::SaveChannel
+                                | FollowUp::SaveProfile
+                                | FollowUp::Poked
+                                | FollowUp::Search
+                        ) && (error.starts_with("文本长度须为 ")
+                            || matches!(
+                                error.as_str(),
+                                "名称不能包含控制字符" | "文本包含无效字符"
+                            ))
+                        {
+                            self.form_error(error);
+                        } else {
+                            self.inform(error);
+                        }
                     } else {
                         match action {
-                            FollowUp::Search | FollowUp::Targets => return,
-                            FollowUp::MailSent => {
-                                let mail_keys: Vec<_> = self
-                                    .subwindows
-                                    .keys()
-                                    .filter(|k| matches!(k, SubWindowKey::ComposeMail(_)))
-                                    .cloned()
-                                    .collect();
-                                self.pending_close_subwindows.extend(mail_keys);
-                                self.inform(crate::i18n::tr("留言已存入对方的收件箱").into());
-                                return;
-                            }
+                            FollowUp::Search | FollowUp::Targets | FollowUp::Silent => return,
                             FollowUp::Announcement => {
                                 if let Some(tools) = self.tools() {
                                     self.read_announcement = tools.announcement.clone();
@@ -1278,7 +1660,9 @@ impl Workspace {
                                 return;
                             }
                             FollowUp::Generic => {}
-                            FollowUp::Quiet => return,
+                            FollowUp::Quiet | FollowUp::OpenText | FollowUp::VoiceChange(_) => {
+                                return;
+                            }
                         }
                         self.inform(crate::i18n::tr("操作已完成").into());
                     }
@@ -1379,20 +1763,28 @@ impl Workspace {
     }
 
     fn reset_network_view(&mut self) {
+        self.updates.server_logout();
         #[cfg(windows)]
         self.overlay.stop();
+        self.cache.reset_session();
         self.files = Default::default();
         self.chat_edit = None;
         self.text_ready = None;
         self.text_loading = None;
+        self.text_error = None;
+        self.join_error = None;
         self.preferred_text_channel = None;
         self.channel_drop = None;
         self.read_pending = None;
         self.messages.clear();
         self.history_more.clear();
+        self.reply_to.clear();
+        self.recalled_drafts.clear();
+        self.highlight_message = None;
         self.snapshot = None;
         self.network = None;
         self.letters.clear();
+        self.letter_read_pending.clear();
         self.search = Default::default();
         self.voice_requests.clear();
         self.avatars = Default::default();
@@ -1721,6 +2113,8 @@ impl Workspace {
         self.reset_network_view();
         self.private.clear();
         self.private_delivered.clear();
+        self.private_offline.clear();
+        self.letter_read_pending.clear();
         self.messages.clear();
         self.history_more.clear();
         self.read_announcement.clear();
@@ -1731,6 +2125,9 @@ impl Workspace {
         self.collapsed.clear();
         self.bans.clear();
         self.private_active = None;
+        self.reply_to.clear();
+        self.recalled_drafts.clear();
+        self.highlight_message = None;
         self.selected = None;
         self.panel = Panel::Chat;
         self.begin();
@@ -1739,7 +2136,7 @@ impl Workspace {
 
     fn begin(&mut self) {
         self.connection = Connection::Connecting;
-        self.link = Some(Link::start(
+        let mut link = Link::start(
             &self.runtime,
             self.profile.address.clone(),
             self.nickname.clone(),
@@ -1747,7 +2144,10 @@ impl Workspace {
             self.profile.pins.get(&self.profile.address).cloned(),
             self.profile.preferences.auto_reconnect,
             self.dial.clone(),
-        ));
+        );
+        self.audio
+            .attach(link.take_incoming_audio().expect("new voice receiver"));
+        self.link = Some(link);
     }
 
     pub fn trust(&mut self, pin: String) {
@@ -1787,6 +2187,7 @@ impl Workspace {
     }
 
     pub fn persist(&mut self) -> bool {
+        self.window_bounds_dirty = None;
         match self.store.save(&self.profile) {
             Ok(()) => true,
             Err(error) => {
@@ -1797,6 +2198,98 @@ impl Workspace {
                 false
             }
         }
+    }
+
+    pub(crate) fn capture_main_window_bounds(&mut self, window: &Window) -> bool {
+        let Some(state) = read_window_state(window, main_min_size()) else {
+            return false;
+        };
+        if state == self.profile.preferences.window {
+            return false;
+        }
+        self.profile.preferences.window = state;
+        self.window_bounds_dirty = Some(std::time::Instant::now());
+        true
+    }
+
+    pub(crate) fn capture_subwindow_bounds(
+        &mut self,
+        slot: &str,
+        default_size: Size<Pixels>,
+        min_size: Size<Pixels>,
+        window: &Window,
+    ) -> bool {
+        let Some(state) = read_window_state(window, min_size) else {
+            return false;
+        };
+        let default_state = WindowState {
+            width: f32::from(default_size.width).round() as u16,
+            height: f32::from(default_size.height).round() as u16,
+            maximized: false,
+        };
+        if state == default_state {
+            if self
+                .profile
+                .preferences
+                .subwindow_sizes
+                .remove(slot)
+                .is_some()
+            {
+                self.window_bounds_dirty = Some(std::time::Instant::now());
+                return true;
+            }
+            return false;
+        }
+        if self.profile.preferences.subwindow_sizes.get(slot).copied() == Some(state) {
+            return false;
+        }
+        self.profile
+            .preferences
+            .subwindow_sizes
+            .insert(slot.to_owned(), state);
+        self.window_bounds_dirty = Some(std::time::Instant::now());
+        true
+    }
+
+    pub(crate) fn subwindow_bounds(
+        &self,
+        slot: &str,
+        default_size: Size<Pixels>,
+        min_size: Size<Pixels>,
+        cx: &App,
+    ) -> WindowBounds {
+        let state = self
+            .profile
+            .preferences
+            .subwindow_sizes
+            .get(slot)
+            .copied()
+            .unwrap_or(WindowState {
+                width: f32::from(default_size.width).round() as u16,
+                height: f32::from(default_size.height).round() as u16,
+                maximized: false,
+            });
+        restore_window_bounds(state, min_size, cx)
+    }
+
+    pub(crate) fn flush_window_bounds(&mut self) {
+        if self.window_bounds_dirty.take().is_some() {
+            let _ = self.store.save(&self.profile);
+        }
+    }
+
+    pub(crate) fn reset_window_sizes(&mut self, window: &mut Window) {
+        let default = WindowState::default();
+        self.profile.preferences.window = default;
+        self.profile.preferences.subwindow_sizes.clear();
+        if window.is_maximized() {
+            window.zoom_window();
+        }
+        window.resize(size(
+            px(f32::from(default.width)),
+            px(f32::from(default.height)),
+        ));
+        self.persist();
     }
 
     pub fn persist_passwords(&mut self) -> bool {
@@ -1931,12 +2424,25 @@ impl Workspace {
 
     pub fn jump_to_bottom(&mut self) {
         self.new_below = 0;
+        self.scrolling.cancel("messages");
         self.scroll.scroll_to_bottom();
     }
 
+    pub fn smooth_jump_to_bottom(&mut self) {
+        self.new_below = 0;
+        if self.profile.preferences.page_animations {
+            self.scrolling.scroll_to_bottom("messages", &self.scroll);
+        } else {
+            self.scrolling.cancel("messages");
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
     pub(crate) fn incoming_line(&mut self) {
-        if self.scroll.max_offset().y + self.scroll.offset().y <= px(36.) {
-            self.jump_to_bottom();
+        if self.scrolling.is_following_bottom("messages")
+            || self.scroll.max_offset().y + self.scroll.offset().y <= px(36.)
+        {
+            self.smooth_jump_to_bottom();
         } else {
             self.new_below += 1;
         }
@@ -1945,10 +2451,12 @@ impl Workspace {
     fn clear_active_unread(&mut self) {
         if self.panel == Panel::Chat
             && self.snapshot.is_some()
-            && let Some(peer) = &self.private_active
-            && let Some(chat) = self.private.get_mut(peer)
+            && let Some(peer) = self.private_active.clone()
         {
-            chat.unread = 0;
+            if let Some(chat) = self.private.get_mut(&peer) {
+                chat.unread = 0;
+            }
+            self.mark_direct_letters_read(&peer);
             self.jump_to_bottom();
         }
     }
@@ -1988,9 +2496,15 @@ impl Workspace {
         self.snapshot.as_ref().and_then(|state| state.room)
     }
 
+    pub fn voice_change_pending(&self) -> bool {
+        self.actions
+            .values()
+            .any(|a| matches!(a, FollowUp::VoiceChange(_) | FollowUp::Unlock(_)))
+    }
+
     pub fn leave_voice(&mut self) {
-        if self.current_room().is_some() {
-            self.request(Command::LeaveVoice, Some(FollowUp::Quiet));
+        if self.current_room().is_some() && !self.voice_change_pending() {
+            self.request(Command::LeaveVoice, Some(FollowUp::VoiceChange(None)));
         }
     }
 
@@ -2040,10 +2554,106 @@ impl Workspace {
         self.snapshot.as_ref().is_some_and(|state| state.management)
     }
 
-    pub fn mail_pending(&self) -> bool {
-        self.actions
-            .values()
-            .any(|action| matches!(action, FollowUp::MailSent))
+    pub fn can_offline_direct(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.chat.mail)
+            && self.tools().is_some_and(|t| t.mail_days > 0)
+            && self.me().is_some_and(|m| m.role >= Role::Member)
+    }
+
+    pub fn can_message_peer(&self, peer: &str) -> bool {
+        if self.member(peer).is_some() {
+            self.snapshot.as_ref().is_some_and(|s| s.chat.direct) || self.can_offline_direct()
+        } else {
+            self.can_offline_direct()
+        }
+    }
+
+    pub fn can_reach_offline(&self, id: &str) -> bool {
+        self.tools()
+            .is_some_and(|t| t.offline.iter().any(|u| u.id == id))
+            || self.private.contains_key(id)
+            || self.letters.iter().any(|l| l.sender == id)
+    }
+
+    pub fn peer_display_name(&self, id: &str) -> String {
+        self.member(id)
+            .map(|member| member.name.clone())
+            .or_else(|| {
+                self.tools()
+                    .and_then(|t| t.offline.iter().find(|u| u.id == id))
+                    .map(|u| u.name.clone())
+            })
+            .or_else(|| {
+                self.letters
+                    .iter()
+                    .find(|l| l.sender == id)
+                    .map(|l| l.name.clone())
+            })
+            .or_else(|| {
+                self.private
+                    .get(id)
+                    .map(|c| c.name.clone())
+                    .filter(|n| !n.is_empty())
+            })
+            .or_else(|| {
+                self.contact(id)
+                    .map(|c| c.name.clone())
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| id.get(..6).unwrap_or(id).to_owned())
+    }
+
+    pub fn direct_unread_for(&self, peer: &str) -> usize {
+        self.private.get(peer).map_or(0, |c| c.unread)
+            + self
+                .letters
+                .iter()
+                .filter(|l| l.sender == peer && !l.read)
+                .count()
+    }
+
+    pub fn total_direct_unread(&self) -> usize {
+        let live: usize = self.private.values().map(|c| c.unread).sum();
+        let offline = self.letters.iter().filter(|l| !l.read).count();
+        live + offline
+    }
+
+    pub fn sync_letter_threads(&mut self) {
+        let entries: Vec<(MemberId, String)> = self
+            .letters
+            .iter()
+            .map(|l| (l.sender.clone(), l.name.clone()))
+            .collect();
+        for (sender, name) in entries {
+            let chat = self.private.entry(sender).or_insert_with(|| PrivateChat {
+                name: name.clone(),
+                messages: Vec::new(),
+                unread: 0,
+            });
+            if chat.name.is_empty() && !name.is_empty() {
+                chat.name = name;
+            }
+        }
+    }
+
+    pub fn mark_direct_letters_read(&mut self, peer: &str) {
+        let ids: Vec<i64> = self
+            .letters
+            .iter()
+            .filter(|l| l.sender == peer && !l.read && !self.letter_read_pending.contains(&l.id))
+            .map(|l| l.id)
+            .collect();
+        for id in ids {
+            if let Some(letter) = self.letters.iter_mut().find(|l| l.id == id) {
+                letter.read = true;
+            }
+            self.letter_read_pending.insert(id);
+            self.request(Command::ReadMail { id }, Some(FollowUp::Quiet));
+        }
+    }
+
+    pub fn delete_offline_letter(&mut self, id: i64) {
+        self.request(Command::DeleteMail { id }, Some(FollowUp::Quiet));
     }
 
     pub fn wants_targets(&self) -> bool {
@@ -2053,6 +2663,14 @@ impl Workspace {
     }
 
     pub fn request(&mut self, command: Command, follow: Option<FollowUp>) {
+        self.queue_request(command, follow);
+    }
+
+    pub(crate) fn queue_request(
+        &mut self,
+        command: Command,
+        follow: Option<FollowUp>,
+    ) -> Option<Uuid> {
         let id = Uuid::new_v4();
         if self
             .link
@@ -2066,8 +2684,12 @@ impl Workspace {
                     self.search.busy = true;
                 }
             }
-        } else if follow.is_some() {
-            self.inform(crate::i18n::tr("当前无法发送请求").into());
+            Some(id)
+        } else {
+            if follow.is_some() && !matches!(follow, Some(FollowUp::OpenText)) {
+                self.inform(crate::i18n::tr("当前无法发送请求").into());
+            }
+            None
         }
     }
 
@@ -2075,20 +2697,31 @@ impl Workspace {
         if self.channel(id).is_some_and(|v| v.channel.text_only) {
             return;
         }
-        if self.current_room() == Some(id) || !self.channel(id).is_some_and(|v| v.can_join) {
+        if self.current_room() == Some(id) || self.voice_change_pending() {
+            return;
+        }
+        if !self.channel(id).is_some_and(|v| v.can_join) {
+            self.inform(crate::i18n::tr("没有进入此频道的权限").into());
             return;
         }
         self.notice = None;
+        self.join_error = None;
         if self.locked(id) {
             self.open_unlock_window(id, cx);
-        } else {
-            self.request(Command::Join { channel: id }, Some(FollowUp::Quiet));
+        } else if self
+            .queue_request(
+                Command::Join { channel: id },
+                Some(FollowUp::VoiceChange(Some(id))),
+            )
+            .is_none()
+        {
+            self.join_error = Some((id, crate::i18n::tr("当前无法发送请求").into()));
         }
     }
 
     pub(crate) fn unlock_channel_value(&mut self, id: ChannelId, password: String) -> bool {
         if password.trim().is_empty() {
-            self.inform(crate::i18n::tr("请填写频道密码").into());
+            self.form_error(crate::i18n::tr("请填写频道密码").into());
             return false;
         }
         self.notice = None;
@@ -2107,21 +2740,16 @@ impl Workspace {
             .messages
             .get(&room)
             .and_then(|log| log.keys().next().copied());
-        self.request(
-            Command::History {
-                channel: room,
-                before,
-            },
-            Some(FollowUp::Quiet),
-        );
+        self.load_history(room, before);
     }
 
     pub fn select_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut App) {
         let previous = self.chat_key();
         let old = self.text_room();
+        self.join_error = None;
         self.private_active = None;
         self.selected = Some(id);
-        if old != self.text_room() || self.text_ready.is_none() {
+        if old != self.text_room() || (self.text_ready.is_none() && self.text_loading.is_none()) {
             self.change_text(old);
         }
         self.panel = Panel::Chat;
@@ -2159,18 +2787,18 @@ impl Workspace {
                 message: Some(text),
             },
             ProfileField::Nickname => {
-                self.inform(crate::i18n::tr("昵称长度须为 1–32 字").into());
+                self.form_error(crate::i18n::tr("昵称长度须为 1–32 字").into());
                 return;
             }
             ProfileField::Description => {
-                self.inform(localized!(
+                self.form_error(localized!(
                     "简介最多 {MAX_DESCRIPTION} 字",
                     "Bio limit · {MAX_DESCRIPTION} characters"
                 ));
                 return;
             }
             ProfileField::Away => {
-                self.inform(localized!(
+                self.form_error(localized!(
                     "离开留言最多 {MAX_AWAY} 字",
                     "Away message limit · {MAX_AWAY} characters"
                 ));
@@ -2208,7 +2836,7 @@ impl Workspace {
         }
         let text = raw.trim().to_owned();
         if text.chars().count() > MAX_POKE {
-            self.inform(localized!(
+            self.form_error(localized!(
                 "戳一戳留言最多 {MAX_POKE} 字",
                 "Poke limit · {MAX_POKE} characters"
             ));
@@ -2288,9 +2916,9 @@ impl Workspace {
         self.edit_contact(member, |entry| entry.muted = !entry.muted);
     }
 
-    pub fn set_member_volume(&mut self, member: &str, volume: u8) {
+    pub fn set_member_volume(&mut self, member: &str, volume: u16) {
         self.edit_contact(member, |entry| {
-            entry.volume = (volume != 100).then_some(volume.clamp(25, 150))
+            entry.volume = (volume != 100).then_some(volume.min(300))
         });
     }
 
@@ -2395,19 +3023,20 @@ impl Workspace {
 
     pub fn open_direct(&mut self, id: MemberId, window: &mut Window, cx: &mut App) {
         let previous = self.chat_key();
-        let name = self
-            .member(&id)
-            .map(|member| member.name.clone())
-            .unwrap_or_default();
+        let name = self.peer_display_name(&id);
         let chat = self.private.entry(id.clone()).or_insert(PrivateChat {
-            name,
+            name: name.clone(),
             messages: Vec::new(),
             unread: 0,
         });
+        if chat.name.is_empty() && !name.is_empty() {
+            chat.name = name;
+        }
         chat.unread = 0;
         let old = self.text_room();
-        self.private_active = Some(id);
+        self.private_active = Some(id.clone());
         self.change_text(old);
+        self.mark_direct_letters_read(&id);
         self.panel = Panel::Chat;
         self.switch_draft(previous, window, cx);
         self.jump_to_bottom();
@@ -2442,11 +3071,187 @@ impl Workspace {
             .compose
             .update(cx, |input, cx| input.set_value(value.to_owned(), w, cx));
     }
+
+    pub fn active_reply(&self) -> Option<&MessageReply> {
+        self.text_room().and_then(|room| self.reply_to.get(&room))
+    }
+
+    pub fn clear_reply(&mut self) {
+        if let Some(room) = self.text_room() {
+            self.reply_to.remove(&room);
+        }
+    }
+
+    pub fn start_reply(
+        &mut self,
+        channel: ChannelId,
+        message: &Message,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if message.recalled {
+            return;
+        }
+        if self.text_room() == Some(channel) {
+            self.reply_to.insert(
+                channel,
+                MessageReply {
+                    id: message.id,
+                    sender: message.sender.clone(),
+                    name: message.name.clone(),
+                    excerpt: message_excerpt(&message.text, 120),
+                    recalled: false,
+                },
+            );
+        } else {
+            let quote = format!(
+                "> {}: {}\n",
+                message.name,
+                message_excerpt(&message.text, 120)
+            );
+            self.fields
+                .compose
+                .update(cx, |input, cx| input.insert(&quote, window, cx));
+        }
+        self.fields
+            .compose
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    pub fn quote_direct_text(&mut self, name: &str, text: &str, window: &mut Window, cx: &mut App) {
+        let quote = format!("> {name}: {}\n", message_excerpt(text, 120));
+        self.fields
+            .compose
+            .update(cx, |input, cx| input.insert(&quote, window, cx));
+        self.fields
+            .compose
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    pub fn mention_member(&mut self, name: &str, window: &mut Window, cx: &mut App) {
+        let tag = format!("@{name} ");
+        self.fields
+            .compose
+            .update(cx, |input, cx| input.insert(&tag, window, cx));
+        self.fields
+            .compose
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    pub fn can_recall_message(&self, channel: ChannelId, message: &Message) -> bool {
+        if message.recalled || self.text_room() != Some(channel) || self.text_ready != Some(channel)
+        {
+            return false;
+        }
+        let Some(me) = self.me() else {
+            return false;
+        };
+        if message.sender == me.id {
+            return true;
+        }
+        me.role >= Role::Admin
+            && self
+                .member(&message.sender)
+                .is_none_or(|other| me.role > other.role)
+    }
+
+    pub fn recall_message(&mut self, channel: ChannelId, message_id: i64) {
+        let Some(message) = self
+            .messages
+            .get(&channel)
+            .and_then(|log| log.get(&message_id))
+            .cloned()
+        else {
+            return;
+        };
+        if !self.can_recall_message(channel, &message) {
+            return;
+        }
+        if self.me().is_some_and(|me| me.id == message.sender) && !message.text.is_empty() {
+            if self.recalled_drafts.len() >= 32 {
+                self.recalled_drafts.clear();
+            }
+            self.recalled_drafts
+                .insert((channel, message_id), message.text);
+        }
+        self.request(
+            Command::RecallMessage {
+                channel,
+                message_id,
+            },
+            Some(FollowUp::Quiet),
+        );
+    }
+
+    pub fn reedit_recalled(
+        &mut self,
+        channel: ChannelId,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(text) = self.recalled_drafts.get(&(channel, message_id)).cloned() {
+            self.set_compose(&text, window, cx);
+            self.fields
+                .compose
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+
+    pub fn jump_to_message(&mut self, channel: ChannelId, message_id: i64) {
+        let Some(log) = self.messages.get(&channel) else {
+            return;
+        };
+        let Some(target) = log.get(&message_id) else {
+            self.notice = Some(crate::i18n::tr("原消息不在当前已加载的记录中").into());
+            return;
+        };
+        self.highlight_rev += 1;
+        self.highlight_message = Some((channel, message_id, self.highlight_rev));
+        // Compute item index in message_list so ScrollHandle scrolls it into view.
+        let mut prefix = 0usize;
+        let is_text = self.text_room() == Some(channel);
+        if is_text && self.has_older_media() {
+            prefix += 1;
+        }
+        if is_text && self.files.chat_offset > 0 {
+            prefix += 1;
+        }
+        if self.history_more.get(&channel).copied().unwrap_or(false) {
+            prefix += 1;
+        }
+        let target_at = target.sent_at;
+        let mut before_count = 0usize;
+        for msg in log.values() {
+            if msg.id == message_id {
+                break;
+            }
+            if msg.sent_at <= target_at {
+                before_count += 1;
+            }
+        }
+        let file_before = self.chat_file_count_before(target_at);
+        self.scrolling.cancel("messages");
+        self.scroll
+            .scroll_to_item(prefix + before_count + file_before);
+    }
+
     pub fn send_text(&mut self, window: &mut Window, cx: &mut App) {
         if self.panel != Panel::Chat || self.snapshot.is_none() {
             return;
         }
         let text = self.fields.compose.read(cx).value().trim().to_owned();
+        if self.send_channel_attachments(&text, window, cx) {
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -2459,10 +3264,6 @@ impl Workspace {
             ));
             return;
         }
-        if self.private_active.is_some() && !policy.direct {
-            self.inform(crate::i18n::tr("服主未开启私聊消息").into());
-            return;
-        }
         let direct = self.private_active.clone();
         let channel = if direct.is_none() {
             self.selected
@@ -2470,10 +3271,35 @@ impl Workspace {
         } else {
             None
         };
+        let reply = channel
+            .filter(|room| self.text_ready == Some(*room))
+            .and_then(|room| self.reply_to.get(&room).cloned());
+        let mut offline = false;
         let command = if let Some(member) = direct.clone() {
-            Command::Whisper {
-                member,
-                text: text.clone(),
+            let peer_online = self.member(&member).is_some();
+            if peer_online && policy.direct {
+                Command::Whisper {
+                    member,
+                    text: text.clone(),
+                }
+            } else if self.can_offline_direct() {
+                offline = true;
+                Command::SendMail {
+                    member,
+                    text: text.clone(),
+                }
+            } else {
+                let reason = if !peer_online {
+                    if !policy.mail || self.tools().is_none_or(|t| t.mail_days == 0) {
+                        crate::i18n::tr("对方离线，服务器未开启离线留言")
+                    } else {
+                        crate::i18n::tr("对方离线，成为服务器成员后可发送离线留言")
+                    }
+                } else {
+                    crate::i18n::tr("服主未开启私聊消息")
+                };
+                self.inform(reason.into());
+                return;
             }
         } else if let Some(channel) = channel {
             if self.channel(channel).is_none_or(|view| !view.can_chat) {
@@ -2482,6 +3308,7 @@ impl Workspace {
             Command::Say {
                 channel,
                 text: text.clone(),
+                reply_to: reply.as_ref().map(|r| r.id),
             }
         } else {
             return;
@@ -2492,20 +3319,26 @@ impl Workspace {
             .as_ref()
             .is_some_and(|link| link.request(id, command))
         {
+            if let Some(ch) = channel {
+                self.reply_to.remove(&ch);
+            }
             self.pending.insert(
                 id,
                 PendingText {
                     channel,
                     direct,
+                    offline,
                     text,
+                    reply,
                     error: None,
                 },
             );
-            self.motion
-                .note_message_sent(self.profile.preferences.page_animations);
+            let anim = self.profile.preferences.page_animations;
+            self.motion.note_message_sent(anim);
+            self.motion.note_live_message(id, anim);
             self.notice = None;
             self.set_compose("", window, cx);
-            self.jump_to_bottom();
+            self.smooth_jump_to_bottom();
         } else {
             self.inform(crate::i18n::tr("当前无法发送消息，请稍后重试").into());
         }
@@ -2517,6 +3350,9 @@ impl Workspace {
                 let active_room = state.room.unwrap();
                 Route {
                     epoch: state.epoch,
+                    voice_kbps: self
+                        .channel(active_room)
+                        .and_then(|view| view.channel.voice_kbps),
                     can_talk: !self.mic_muted
                         && !me.server_muted
                         && !self.recording
@@ -2684,11 +3520,13 @@ impl Workspace {
         password_val: String,
     ) {
         let form = &self.channel_form;
+        let voice_kbps = (!form.category && !form.text_only)
+            .then_some(form.voice_kbps.unwrap_or(DEFAULT_VOICE_KBPS));
         let capacity = if raw_capacity.trim().is_empty() {
             0
         } else {
             let Ok(value) = raw_capacity.trim().parse::<u16>() else {
-                self.inform(crate::i18n::tr("人数上限须为整数").into());
+                self.form_error(crate::i18n::tr("人数上限须为整数").into());
                 return;
             };
             value
@@ -2708,6 +3546,7 @@ impl Workspace {
                 parent: form.parent,
                 access: form.access,
                 text_only: Some(form.text_only),
+                voice_kbps,
                 capacity: if form.text_only { 0 } else { capacity },
                 name,
                 topic,
@@ -2839,6 +3678,27 @@ impl Workspace {
     }
 }
 
+pub(crate) fn message_excerpt(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub(crate) fn first_text_channel(channels: &[ChannelView]) -> Option<ChannelId> {
     fn walk(
         channels: &[ChannelView],
@@ -2900,4 +3760,70 @@ fn key_code(key: &str) -> Option<u16> {
     let bytes = key.as_bytes();
     (bytes.len() == 1 && bytes[0].is_ascii_alphanumeric())
         .then(|| u16::from(bytes[0].to_ascii_uppercase()))
+}
+
+pub(crate) fn letter_anim_id(letter_id: i64) -> Uuid {
+    Uuid::from_u128(0x4c45_5454_4552_0000_0000_0000_0000_0000u128 ^ (letter_id as u64 as u128))
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::{PendingText, ServerFrame, Uuid};
+    use gpui_kit::TestAppContext;
+    use pigeon_protocol::Letter;
+    #[gpui_kit::test]
+    fn offline_direct_message_confirms_into_thread_and_mailbox_merges(cx: &mut TestAppContext) {
+        let (model, visual, _dir, _rt) = crate::ui_tests::client(cx);
+        visual.update(|w, cx| {
+            model.update(cx, |ws, cx| {
+                let state = ws.snapshot.as_mut().unwrap();
+                state.chat.mail = true;
+                state.tools.as_mut().unwrap().mail_days = 7;
+                state
+                    .tools
+                    .as_mut()
+                    .unwrap()
+                    .offline
+                    .push(pigeon_protocol::OfflineMember {
+                        id: "bob".into(),
+                        name: "Bob".into(),
+                    });
+                ws.open_direct("bob".into(), w, cx);
+                let id = Uuid::new_v4();
+                ws.pending.insert(
+                    id,
+                    PendingText {
+                        channel: None,
+                        direct: Some("bob".into()),
+                        offline: true,
+                        text: "离线问候".into(),
+                        reply: None,
+                        error: None,
+                    },
+                );
+                ws.control(ServerFrame::Result { id, error: None });
+                assert!(ws.pending.is_empty());
+                assert!(ws.private_offline.contains(&id));
+                assert_eq!(ws.private["bob"].messages.len(), 1);
+                assert_eq!(ws.private["bob"].messages[0].text, "离线问候");
+
+                ws.control(ServerFrame::Mailbox {
+                    letters: vec![Letter {
+                        id: 42,
+                        sender: "eve".into(),
+                        name: "Eve".into(),
+                        text: "上线回我".into(),
+                        sent_at: 100,
+                        read: false,
+                    }],
+                });
+                assert!(ws.private.contains_key("eve"));
+                assert_eq!(ws.direct_unread_for("eve"), 1);
+                assert_eq!(ws.total_direct_unread(), 1);
+                ws.open_direct("eve".into(), w, cx);
+                assert_eq!(ws.direct_unread_for("eve"), 0);
+                assert_eq!(ws.total_direct_unread(), 0);
+            })
+        });
+    }
 }

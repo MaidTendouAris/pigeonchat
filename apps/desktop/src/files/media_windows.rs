@@ -6,7 +6,6 @@ use windows::{
         StorageFile,
         Streams::DataReader,
     },
-    System::Launcher,
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, Result},
 };
@@ -25,15 +24,6 @@ fn with_file<T>(path: &Path, run: impl FnOnce(StorageFile) -> Result<T>) -> Resu
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?;
     run(file)
 }
-pub(super) fn play(path: &Path) -> Result<bool> {
-    with_file(path, |file| {
-        if !file.ContentType()?.to_string().starts_with("video/") {
-            return Ok(false);
-        }
-        Launcher::LaunchFileAsync(&file)?.join()
-    })
-}
-
 #[test]
 #[ignore = "requires a local video at PIGEON_TEST_VIDEO and a Windows thumbnail provider"]
 fn windows_poster_decodes() {
@@ -54,10 +44,10 @@ fn windows_poster_decodes() {
 pub(super) fn poster(path: &Path) -> Result<Vec<u8>> {
     with_file(path, |file| {
         let thumb = file
-            .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::VideosView, 340)?
+            .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::VideosView, 720)?
             .join()?;
         let size = thumb.Size()?;
-        if !(1..=1024 * 1024).contains(&size) || thumb.Type()? != ThumbnailType::Image {
+        if !(1..=3 * 1024 * 1024).contains(&size) || thumb.Type()? != ThumbnailType::Image {
             return Ok(vec![]);
         }
         let reader = DataReader::CreateDataReader(&thumb)?;

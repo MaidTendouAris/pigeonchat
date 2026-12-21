@@ -14,6 +14,7 @@ pub(super) struct Vault {
     pub days: u16,
     pub records: HashMap<Uuid, Record>,
     pub fault: bool,
+    pub cloud_only: HashSet<Uuid>,
     pub pending: HashSet<Uuid>,
     pub suspended: bool,
 }
@@ -45,6 +46,7 @@ impl Vault {
             INSERT INTO file_sequence(id) VALUES(NEW.id);
           END;
           INSERT INTO file_sequence(id) SELECT id FROM attachments WHERE ready=1 AND id NOT IN (SELECT id FROM file_sequence) ORDER BY rowid;
+          CREATE TABLE IF NOT EXISTS file_cloud_only(blob TEXT PRIMARY KEY REFERENCES attachments(blob) ON DELETE CASCADE);
           CREATE TABLE IF NOT EXISTS file_retired(id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE);
           CREATE TABLE IF NOT EXISTS file_usage(day INTEGER PRIMARY KEY, incoming INTEGER NOT NULL,outgoing INTEGER NOT NULL,paid INTEGER NOT NULL);")?;
         let policy = db
@@ -82,7 +84,15 @@ impl Vault {
                 pending.insert(row?.parse()?);
             }
         }
+        let mut cloud_only = HashSet::new();
+        {
+            let mut query = db.prepare("SELECT blob FROM file_cloud_only")?;
+            for id in query.query_map([], |r| r.get::<_, String>(0))? {
+                cloud_only.insert(id?.parse()?);
+            }
+        }
         let mut v = Self {
+            cloud_only,
             db,
             records,
             days,
@@ -140,7 +150,7 @@ impl Vault {
     }
     fn prepare(&self) -> Result<()> {
         directory(&self.dir)?;
-        for folder in ["incoming", "objects"] {
+        for folder in ["incoming", "objects", "checksums"] {
             directory(&self.dir.join(folder))?;
         }
         Ok(())
@@ -149,6 +159,9 @@ impl Vault {
         self.dir
             .join(if ready { "objects" } else { "incoming" })
             .join(blob.to_string())
+    }
+    fn checksum(&self, blob: Uuid) -> PathBuf {
+        self.dir.join("checksums").join(format!("{blob}.sha256"))
     }
     fn reconcile(&mut self) -> Result<()> {
         self.prepare()?;
@@ -171,8 +184,17 @@ impl Vault {
             }
         }
         for r in self.records.values_mut().filter(|r| r.ready) {
-            let missing = regular(&self.dir.join("objects").join(r.blob.to_string())).ok()
-                != Some(r.card.file.size);
+            let missing = if self.cloud_only.contains(&r.blob) {
+                let checksum = self
+                    .dir
+                    .join("checksums")
+                    .join(format!("{}.sha256", r.blob));
+                regular(&checksum).ok() != Some(64)
+                    || fs::read_to_string(checksum).ok().as_ref() != Some(&r.card.file.sha256)
+            } else {
+                regular(&self.dir.join("objects").join(r.blob.to_string())).ok()
+                    != Some(r.card.file.size)
+            };
             r.card.unavailable = missing.then(|| "备份缺少附件或文件损坏，请重新上传".into());
         }
         Ok(())
@@ -192,7 +214,11 @@ impl Vault {
     pub fn free(&self) -> Option<u64> {
         free_space(self.dir.parent()?).ok()
     }
+    #[cfg(test)]
     pub fn reserve(&mut self, card: Card, p: &Policy) -> Result<()> {
+        self.reserve_for(card, p, false)
+    }
+    pub fn reserve_for(&mut self, card: Card, p: &Policy, cloud_only: bool) -> Result<()> {
         ensure!(!self.fault, "留存目录异常，请服主修复后重启");
         let f = &card.file;
         let size = f.size;
@@ -243,7 +269,7 @@ impl Vault {
             })
             .sum();
         ensure!(
-            self.free().unwrap_or(0) >= mib(p.free_mib) + growth + size,
+            cloud_only || self.free().unwrap_or(0) >= mib(p.free_mib) + growth + size,
             "服务器磁盘安全余量不足"
         );
         self.prepare().context("无法创建留存目录")?;
@@ -271,24 +297,60 @@ impl Vault {
         );
         Ok(())
     }
-    pub fn commit(&mut self, id: Uuid, p: &Policy) -> Result<Card> {
+    pub fn commit(&mut self, id: Uuid, p: &Policy, cloud: Option<&r2::Object>) -> Result<Card> {
         let r = self.records.get(&id).context("留存预留已撤销")?;
         ensure!(!r.ready && r.card.expires > now(), "上传已超时");
         let src = self.path(r.blob, false);
         let dest = self.path(r.blob, true);
-        ensure!(regular(&src)? == r.card.file.size, "上传长度不符");
+        let cloud_only = cloud.is_some_and(|o| !o.keep_local);
+        if !cloud_only {
+            ensure!(regular(&src)? == r.card.file.size, "上传长度不符");
+        }
         let mut card = r.card.clone();
         card.created = now();
         card.expires = card.created + 3600 * i64::from(p.hours.min(u32::from(self.days) * 24));
-        fs::rename(&src, &dest)?;
-        if let Err(e) = self.db.execute(
-            "UPDATE attachments SET ready=1,card=?2 WHERE id=?1",
-            params![id.to_string(), serde_json::to_string(&card)?],
-        ) {
-            if fs::rename(dest, src).is_err() {
+        if cloud_only {
+            let mut sidecar = tempfile::NamedTempFile::new_in(self.dir.join("checksums"))?;
+            std::io::Write::write_all(&mut sidecar, card.file.sha256.as_bytes())?;
+            sidecar.as_file().sync_all()?;
+            sidecar.persist(self.checksum(r.blob))?;
+        } else {
+            fs::rename(&src, &dest)?;
+        }
+        let result = (|| -> Result<()> {
+            let tx = self.db.unchecked_transaction()?;
+            if let Some(o) = cloud {
+                ensure!(
+                    tx.execute(
+                        "UPDATE file_r2 SET verified=1 WHERE object=?1 AND blob=?2",
+                        params![o.key, r.blob.to_string()]
+                    )? == 1,
+                    "R2 附件索引已失效"
+                );
+            }
+            if cloud_only {
+                tx.execute(
+                    "INSERT INTO file_cloud_only(blob) VALUES(?1)",
+                    [r.blob.to_string()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE attachments SET ready=1,card=?2 WHERE id=?1",
+                params![id.to_string(), serde_json::to_string(&card)?],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if cloud_only {
+                let _ = fs::remove_file(self.checksum(r.blob));
+            } else if fs::rename(dest, src).is_err() {
                 self.fault = true;
             }
-            return Err(e.into());
+            return Err(e);
+        }
+        if cloud_only {
+            self.cloud_only.insert(r.blob);
         }
         self.records.insert(
             id,
@@ -307,13 +369,19 @@ impl Vault {
             [id.to_string()],
         )?;
         self.prepare()?;
-        if let Err(e) = fs::remove_file(self.path(r.blob, r.ready))
+        let path = if self.cloud_only.contains(&r.blob) {
+            self.checksum(r.blob)
+        } else {
+            self.path(r.blob, r.ready)
+        };
+        if let Err(e) = fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             return Err(e).context("附件清理失败，未释放配额");
         }
         self.db
             .execute("DELETE FROM attachments WHERE id=?1", [id.to_string()])?;
+        self.cloud_only.remove(&r.blob);
         self.records.remove(&id);
         Ok(())
     }
@@ -362,6 +430,40 @@ impl Vault {
 }
 
 impl crate::Server {
+    pub(crate) fn verify_storage(root: &Path) -> Result<()> {
+        use std::io::Read;
+        let settings = crate::Settings::load(root)?;
+        let (v, _) = Vault::load(root, settings.history_days, false)?;
+        let check: String = v.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok" && !v.fault, "备份数据库异常");
+        let mut buf = [0; 65536];
+        for r in v.records.values().filter(|r| {
+            r.ready && r.card.unavailable.is_none() && !v.pending.contains(&r.card.file.id)
+        }) {
+            if v.cloud_only.contains(&r.blob) {
+                let path = v.checksum(r.blob);
+                ensure!(
+                    regular(&path)? == 64 && fs::read_to_string(path)? == r.card.file.sha256,
+                    "R2 备份校验文件异常"
+                );
+                continue;
+            }
+            let path = v.path(r.blob, true);
+            ensure!(regular(&path)? == r.card.file.size, "备份附件长度异常");
+            let mut file = fs::File::open(path)?;
+            let mut hash = hasher();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            ensure!(matches_hash(hash, &r.card.file.sha256), "备份附件校验失败");
+        }
+        Ok(())
+    }
+
     pub fn backup_full(root: &Path, destination: &Path) -> Result<()> {
         ensure!(root.join("community.sqlite3").is_file(), "没有服务器数据库");
         let _lock = crate::lock_data_directory(root)?;
@@ -381,6 +483,17 @@ impl crate::Server {
         for r in v.records.values().filter(|r| {
             r.ready && r.card.unavailable.is_none() && !v.pending.contains(&r.card.file.id)
         }) {
+            if v.cloud_only.contains(&r.blob) {
+                let path = v.checksum(r.blob);
+                ensure!(
+                    regular(&path)? == 64 && fs::read_to_string(&path)? == r.card.file.sha256,
+                    "R2 备份校验文件异常"
+                );
+                let checksums = destination.join("attachments").join("checksums");
+                fs::create_dir_all(&checksums)?;
+                fs::copy(path, checksums.join(format!("{}.sha256", r.blob)))?;
+                continue;
+            }
             let src = v.path(r.blob, true);
             ensure!(regular(&src)? == r.card.file.size, "备份源缺少附件");
             fs::copy(src, folder.join(r.blob.to_string()))?;
@@ -407,6 +520,8 @@ mod tests {
                 caption: String::new(),
                 sha256: "0".repeat(64),
                 size: bytes,
+                width: None,
+                height: None,
             },
             unavailable: None,
         }

@@ -80,6 +80,13 @@
 频道分组，可展开查看子频道	Expand this category to see its channels
 话题	Topic
 人数上限	Capacity
+接收端自动增益	Automatic gain control for incoming voice
+分别平衡其他成员的声音，再应用你为每个人设置的音量。不会改变你的麦克风音量。	Balance each speaker before applying your individual volume settings. Your microphone level stays the same.
+语音码率	Voice bitrate
+编码目标码率	Encoder target
+每位发言者的 Opus 目标码率。小队可选 40，带宽紧张时可选 16 或 28。	Opus target per speaker. Try 40 for small groups or 16–28 when bandwidth is limited.
+请选择有效的语音码率档位	Select a valid voice bitrate preset
+仅语音频道可设置语音码率	Only voice channels support bitrate settings
 不限	Unlimited
 频道类型	Channel type
 频道简介	Description
@@ -499,7 +506,7 @@ DirectX 帧率需要 Windows 性能日志权限。取消所有帧率与帧时间
 选择 PigeonChat 身份备份	Select PigeonChat backup
 无法选择文件：{error}	Cannot select file · {error}
 {} 帧	{} frames
-PigeonChat 通话诊断\n往返延迟 {rtt}\nQUIC 出站丢包估计 {loss}\n语音数据报发送/接收 {datagrams}\n抖动缓冲当前最大深度 {queue}\n丢帧补偿 {}\n播放欠载 {}	PigeonChat call diagnostics\nRound trip {rtt}\nEstimated QUIC outgoing loss {loss}\nVoice sent/received {datagrams}\nMax jitter buffer {queue}\nConcealed frames {}\nUnderruns {}
+PigeonChat 通话诊断\n往返延迟 {rtt}\nQUIC 出站丢包估计 {loss}\n语音数据报发送/接收 {datagrams}\n编码目标码率 {bitrate}\n抖动缓冲当前最大深度 {queue}\n丢帧补偿 {}\n播放欠载 {}	PigeonChat call diagnostics\nRound trip {rtt}\nEstimated QUIC outgoing loss {loss}\nVoice sent/received {datagrams}\nEncoder target {bitrate}\nMax jitter buffer {queue}\nConcealed frames {}\nUnderruns {}
 已连接	Connected
 正在连接	Connecting
 未连接	Disconnected
@@ -1115,6 +1122,17 @@ Windows 无法处理当前账户的{label}	Windows could not process {label} for
 邀请或版本不匹配	Invitation or version mismatch
 传输目标或方式不匹配	Target or route mismatch
 缺少直连地址	Missing direct address
+缺少文件连接指纹	Missing file connection fingerprint
+无法连接文件 TCP 端口，请检查地址与防火墙	Cannot reach the TCP file port. Check the address and firewall.
+文件协议不匹配	File protocol mismatch
+直连协议不匹配	Direct transfer protocol mismatch
+直连协商无效	Invalid direct connection negotiation
+直连地址无效	Invalid direct transfer address
+直连端口无效	Invalid direct transfer port
+直连端点关闭	Direct transfer endpoint closed
+无法绑定文件连接	Cannot bind file connection
+文件连接超时，请检查 TCP 和 UDP 端口	File connection timed out. Check the TCP and UDP ports.
+文件工作线程启动失败：{e}	Could not start the file worker · {e}
 直连授权过期，请重新连接并确认	Direct access expired. Reconnect and confirm.
 连接中断，可重新授权续传	Disconnected. Authorize again to resume.
 文件连接中断，请检查网络后重试（{reason}）	Transfer interrupted. Check your network. {reason}
@@ -1444,3 +1462,370 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 没有可用的文件传输方式，请检查服务器和直连设置	No file route is available. Check server and direct transfer settings.
 超过可用传输方式上限 {} MiB	Available transfer methods allow up to {} MiB
 服务器 history_days 为 0，无法开启留言	Cannot enable mail while server history_days is zero
+一对一经服务器流式转发，不写入服务器磁盘。	One-to-one relay through the server without writing to disk.
+个人与直连限速	Per-user and direct limits
+临时冻结服务器中转和留存读写，不影响已配置参数。	Pause relay and stored file transfers without changing the configured limits.
+主文字频道（默认）	Main text channel (default)
+仅与收藏联系人建立直连，其余成员无法与你直连。	Allow direct connections only with starred contacts.
+仅向名单中的在线成员发送语音。需要当前语音频道的发言权限，重新连接后请重新选择。	Send voice only to online targets. You must have permission to speak here. Select your targets again after reconnecting.
+仅在当前语音频道在线转发临时文本，不落盘留存。	Forward live text only to members currently in the voice channel. No history is saved.
+仅收藏联系人直连	Direct connections with starred contacts only
+仅直连模式	Direct only
+会清除频道历史，频道内的语音成员将退出语音。	Channel history will be deleted and everyone in the voice channel will be disconnected from voice.
+传输失败	Transfer failed
+传输途径	Transfer methods
+你可以管理频道、成员角色、服务器密码、消息策略与文件传输策略。	You can manage channels, member roles, server passwords, messaging and file transfer policies.
+保留类型	Lifetime
+停止全部任务	Stop all transfers
+允许公网成员点对点直连传输大文件。	Allow members to send large files directly over the internet.
+允许发送常见图片格式。	Allow common image formats.
+允许发送文档、压缩包等其他类型文件。	Allow documents, archives and other file types.
+允许发送视频文件。	Allow video files.
+允许发送超过大文件分界线的附件（需在线点对点或中转）。	Allow files above the large file threshold via direct or relay transfer while online.
+允许在一对一私聊中发送附件。	Allow attachments in direct messages.
+允许在文字频道中发送与共享附件。	Allow file sharing in text channels.
+允许在文字频道中按关键词检索保留期内的历史消息。	Allow keyword searches of retained text channel history.
+允许在线成员之间发起一对一实时私聊。	Allow live direct messages between online members.
+允许客户端下载安全尺寸内的图片/视频缩略图和本地预览。	Allow thumbnails and local previews for images and videos within size limits.
+允许将附件上传到服务器暂存，供频道或离线下载。	Allow temporary uploads for channel sharing or offline downloads.
+允许成员下载服务器上已存的附件（可独立于新增留存关闭）。	Allow downloads of stored files even when new uploads are disabled.
+允许成员向离线联系人发送收件箱留言。	Allow members to leave inbox messages for offline contacts.
+先静音	Mute first
+关闭后仍会执行硬容量上限和文件到期清理。	Storage limits and expiration still apply when disabled.
+关闭后立即取消进行中的传输，已留存文件按原周期过期回收。	Disabling this cancels active transfers immediately. Stored files keep their original expiration dates.
+关闭窗口	Close window
+功能开关	Features
+单击进入服务器	Click to enter the server
+单文件体积限制	File size limits
+单条字数上限	Characters per message
+历史消息搜索	Search history
+发送文件最低角色	Minimum role to send files
+取消自己优先发言	Turn off my priority speaker status
+可在连接页输入密码后保存。	Enter and save a password on the connection page.
+可达接收者	Reachable recipients
+可选说明	Optional caption
+可选频道简介	Optional channel description
+可选频道话题	Optional topic
+同一局域网成员之间点对点传输，不占用服务器出口。	Direct transfers on the same LAN use no server upload bandwidth.
+向所有指挥官喊话	Whisper to all commanders
+启用文件总开关	Enable file transfers
+在线人数 / 频道	Online / channels
+在线（未加入语音）	Online (not in voice)
+场景与媒体类型	Conversations and media
+填写原因（可选）	Reason (optional)
+填写身份指纹、#频道数字 ID、或角色名（访客 / 成员 / 管理员 / 服主）；留空表示对全服生效。	Enter an identity fingerprint, #channel ID or role (guest, member, admin or owner). Leave blank for the entire server.
+大文件传输	Large file transfers
+存储占用	Storage usage
+存储空间清理	Free up storage
+完整模式（含留存）	Full access including storage
+定向喊话不可用	Whisper unavailable
+实时吞吐	Live throughput
+实时监控	Live activity
+容量与留存	Storage and retention
+容量高水位自动清理	Automatic cleanup at high usage
+对方离线时先暂存到服务器，上线后自动可见。	Store messages while the recipient is offline and show them on reconnect.
+尚未获取到监控数据，请点击上方「刷新监控」。	No activity data yet. Select Refresh activity.
+已选所有指挥官	All commanders selected
+带宽与并发	Bandwidth and concurrency
+常规与途径	General and routes
+并发与调度时长	Concurrency and timeouts
+当前服务器设置（概览与访问、消息与频道、文件传输）已在独立子窗口中打开，方便与主聊天窗口并行操作。	Server access, messaging and file settings are open in a separate window. You can keep chatting here.
+当前没有其他支持定向喊话的在线成员。	No other online members support whispers.
+当前没有活跃的文件传输任务。	No active file transfers.
+当前没有额外的禁止规则。	No additional restrictions.
+形态	Type
+总控与快捷预设	Controls and presets
+恢复默认	Reset to default
+我的角色	My role
+所在语音	Voice channel
+打开当前服务器设置窗口	Open server settings
+拒收私聊文件附件，频道内文件按常规确认。	Decline private attachments. Channel files still require confirmation.
+持久保存消息记录与频道文件分享（服务器默认入口）。	Save message history and shared files in the default text channel.
+持续传输已开启，加入后将立即发送麦克风声音	Continuous transmission is on. Your microphone will broadcast as soon as you join.
+按功能分区配置传输途径、带宽配额、存储留存、权限限制与实时监控。	Configure transfer methods, bandwidth, storage, permissions and monitoring.
+按发送者筛选	Filter by sender
+按文件名筛选	Filter by filename
+接收文件最低角色	Minimum role to receive files
+控制服务器文字聊天能力、消息历史留存与防刷屏速率。	Manage chat features, message retention and rate limits.
+收起上级列表	Hide parent channels
+放入子级	Move inside
+放弃修改	Discard changes
+新增服务器留存	Allow new uploads
+更改上级频道	Change parent channel
+有未保存的文件策略修改 · 校验通过	Unsaved file policy changes · Valid
+服务器封禁列表	Server bans
+服务器概览	Server overview
+服务器至少需要保留一个文字频道作为入口，无法删除最后一个文字频道	The server needs a text channel for new arrivals. You cannot delete the last one.
+服务器连接密码	Server password
+未加入语音	Not in voice
+未收到频道记录，请重试	Channel history was not received. Try again.
+权限与限制	Permissions and limits
+查看服务器基本信息、证书指纹、服主权限和连接密码。	View server details, certificate fingerprint, owner access and password settings.
+概览与访问	Overview and access
+正在切换…	Switching…
+每次直连前由你确认；直连会让对方看到连接 IP。	You will be asked before each direct connection. The other person will see your IP address.
+流量已暂停	Transfers paused
+消息出口限速	Outgoing message rate
+点击精确输入数值	Click to enter a precise value
+留存与频率限制	Retention and rate limits
+留存周期与自动清理	Retention and automatic cleanup
+留空则保持不变	Leave blank to keep the current value
+直连 + 中转	Direct + relay
+直连进度由客户端上报。撤销授权后官方客户端会立即停传。	Clients report direct transfer progress. Official clients stop immediately when access is revoked.
+知道了	Got it
+确认中转发送	Confirm relay transfer
+禁用点对点直连，避免暴露本机 IP；仍可用中转或留存。	Block direct connections to hide your IP address. Relay and storage remain available.
+离线留言	Offline mail
+私聊文件	Private files
+空间与数量配额	Storage and file count limits
+等待传输	Waiting for transfer
+管理他人文件最低角色	Minimum role to manage others’ files
+管理服务器文件能力、本机接收隐私与实时流量监控。	Manage server file features, local privacy and live traffic.
+粘贴服务端生成的服主令牌	Paste the owner token generated by the server
+精细禁止规则	Custom restrictions
+紧急关闭	Emergency stop
+累计流量	Total traffic
+网络任务无响应，已重置连接	The network task stopped responding. The connection was reset.
+若直连不可用，可结束直连后改用中转。	If direct transfer fails, stop it and switch to relay.
+若直连不可用，可请发送者改用中转。	If direct transfer fails, ask the sender to switch to relay.
+角色准入门槛	Minimum roles
+设为书签默认文字频道	Set as default text channel for this bookmark
+设为自己优先发言	Make me a priority speaker
+设为频道指挥官	Make channel commander
+该成员已离线或服务器不支持戳一戳	This member is offline or the server does not support pokes
+该成员已离线或权限不足	Member offline or insufficient permissions
+该成员当前不在线或已不可见	This member is offline or no longer visible
+该频道已被删除或无权查看	Channel deleted or inaccessible
+语音优先保护	Prioritize voice
+语音保护与全服带宽	Voice priority and server bandwidth
+语音激活已开启，加入后检测到声音时将自动发送	Voice activation is on. Your microphone will broadcast when sound is detected after joining.
+按通话负载限制文件传输。通话中使用 QUIC 回退时始终保护语音。	Limit file traffic according to call load. QUIC fallback always gives active calls priority.
+语音频道状态未更新，请重试	Voice channel status did not update. Try again.
+请检查身份指纹、#频道ID 或角色名	Check the identity fingerprint, #channel ID or role
+请输入正整数	Enter a positive integer
+调小上限时允许进行中的任务完成	Allow active transfers to finish when lowering limits
+身份指纹、#频道 ID 或角色名，留空代表全服	Identity fingerprint, #channel ID or role. Leave blank for the entire server
+输入关键词并回车搜索	Type a keyword and press Enter
+输入戳一戳留言	Enter a poke message
+输入新服务器密码	Enter a new server password
+输入服务器公告，清空并发布即可撤下	Enter an announcement. Publish an empty message to remove it.
+输入正整数	Positive integer
+输入留言正文	Enter your message
+这是服务器上最后一个文字频道，作为默认入口不可删除。	The last text channel is the default entry point and cannot be deleted.
+进行中的传输任务	Active transfers
+连接到服务器后，可在此查看服务器信息、领取服主权限、设置服务器密码及管理消息与文件传输策略。	Connect to view server details, claim ownership, set a password and manage messaging and file policies.
+连接到服务器后，可在独立窗口中查看服务器证书指纹、领取服主权限、设置服务器密码及配置文件传输策略。	Connect to view the certificate fingerprint, claim ownership, set a password and manage file policies in a separate window.
+连接支持定向喊话的服务器后可使用	Connect to a server that supports whispers
+退出语音	Leave voice
+退出语音频道	Leave voice channel
+选择每项操作所需的最低角色，子频道可继承父频道的设置。	Set the minimum role for each action. Subchannels can inherit the parent channel's settings.
+释放以移到顶级末尾	Drop to move to the end of the top level
+降低保留上限会立即清理超限历史，无法恢复。	Lowering retention limits immediately deletes excess history. This cannot be undone.
+降低总容量上限或需要回收旧留存文件时，可先预览待清理清单再确认执行。	Preview the files to remove before lowering the storage limit or clearing old uploads.
+预览可清理文件	Preview files to remove
+预选频道不可用，已进入主文字频道。	The selected channel is unavailable. You are now in the main text channel.
+频道保留类型	Channel lifetime
+频道同步失败	Channel sync failed
+频道概览	Channel overview
+连接中断，操作未发送，请重试	Connection lost. Action was not sent. Try again.
+控制请求超时，连接已失去响应	Control request timed out. Connection unresponsive.
+取消静音	Unmute
+可一键记住本次连接使用的密码。	Save the password used for this connection.
+已结束	Ended
+服主权限	Owner access
+文字频道附件	Channel attachments
+高级传输设置	Advanced transfers
+通用文件	General files
+自动加载小图，超过限制时按通用文件处理	Small images load automatically. Larger ones count as general files above this limit.
+提供视频预览，超过限制时按通用文件处理	Preview videos. Larger ones count as general files above this limit.
+包括音频、文档和超限媒体。禁用的媒体类型不能发送。	Includes audio, documents and oversized media. Disabled media types stay blocked.
+单文件上限	Maximum file size
+请先启用文字频道和服务器历史留存	Enable text channels and server history first
+当前沿用高级设置。更改下方选项后，频道将仅允许所选类型，统一由服务器留存。	Advanced settings are active. Changing the options below switches channels to server storage for the selected types only.
+改用高级设置中的频道策略	Use advanced channel settings
+频道图片和视频限制须为 1–256 MiB，通用文件为 1–4096 MiB	Set image and video limits to 1–256 MiB and general files to 1–4096 MiB.
+请升级客户端后管理文字频道附件	Upgrade your client to manage channel attachments
+图片超过上限 {} MiB，通用文件未开启	Image exceeds {} MiB. General files are disabled.
+视频超过上限 {} MiB，通用文件未开启	Video exceeds {} MiB. General files are disabled.
+通用文件超过上限 {} MiB	File exceeds the {} MiB limit
+文字频道附件须使用服务器留存	Channel attachments require server storage
+临时预览空间已满，请使用另存为	Preview cache full. Use Save as.
+查看图片	View image
+按需加载	Load on demand
+打开查看器	Open viewer
+正在加载媒体…	Loading media…
+播放音频	Play audio
+播放	Play
+上一个媒体	Previous media
+下一个媒体	Next media
+无法查看媒体，请检查文件、格式或系统解码器	Cannot display media. Check the file, format or system codecs.
+无法打开媒体查看器	Cannot open media viewer
+另存失败，请检查文件内容及目标是否已存在	Could not save. Check the file and ensure the destination does not exist.
+加载较早附件	Load older attachments
+附件说明最多 400 字、10 行，长消息请分开发送	Captions allow up to 400 characters and 10 lines. Send longer text separately.
+随消息发送 · 附件将由服务器留存	Send with message · Attachments are stored on the server
+正在上传…	Uploading…
+已校验缓存	Verified and cached
+设置文字频道允许的附件类型和单文件上限。	Choose allowed types and per-file limits for text channels.
+返回最新附件	Back to latest attachments
+本地聊天缓存	Local chat cache
+本地聊天缓存已清空	Local chat cache cleared
+本地缓存不可用，已改为从服务器加载	Cache unavailable. Loading from the server.
+缓存已关闭	Caching is off
+仅缓存文字频道的消息和已加载媒体。默认 2 GiB，空间不足时先清理最久未使用的内容。	Only text channel posts and loaded media are cached. The default is 2 GiB. Least recently used items are removed first.
+大小可设为 64–32768 MiB。填 0 关闭并清空缓存，另存的文件不受影响。	Set 64–32768 MiB or enter 0 to turn off and clear the cache. Saved copies are unaffected.
+缓存大小	Cache size
+应用	Apply
+清空缓存	Clear cache
+确认清空缓存	Confirm clearing cache
+缓存大小须为 64–32768 MiB，或填 0 关闭	Enter 64–32768 MiB or 0 to disable caching.
+已复制图片	Image copied
+无法复制图片，请检查文件内容	Cannot copy image. Check the file.
+切换 1:1 实际大小 / 适应窗口	Toggle actual size (1:1) / fit to window
+另存为 (Ctrl + S)	Save as (Ctrl + S)
+复制图片	Copy image
+复制图片 (Ctrl + C)	Copy image (Ctrl + C)
+复制图片失败	Failed to copy image
+实际大小 1:1	Actual size (1:1)
+放大 (+)	Zoom in (+)
+更多操作	More actions
+缩小 (-)	Zoom out (-)
+适应窗口	Fit to window
+适应窗口 (0)	Fit to window (0)
+逆时针旋转 90°	Rotate 90° counter-clockwise
+顺时针旋转 90°	Rotate 90° clockwise
+顺时针旋转 90° (R)	Rotate 90° clockwise (R)
+发送附件…	Attach files…
+复制消息	Copy message
+复制选中文本	Copy selection
+复制附件说明	Copy caption
+已复制消息	Message copied
+已复制选中文本	Selection copied
+已复制附件说明	Caption copied
+引用回复	Reply
+撤回消息	Recall message
+查看发送者信息	View sender info
+滚动到最新消息	Jump to latest
+重新编辑	Re-edit
+你撤回了一条消息	You recalled a message
+原消息已撤回	Original message recalled
+发送中…	Sending…
+取消引用	Cancel reply
+管理员撤回了一条消息	An admin recalled a message
+原消息不在当前已加载的记录中	Original message is not in loaded history
+引用的消息不存在或已过期	Quoted message does not exist or has expired
+引用的消息已撤回	Quoted message was recalled
+只能在可访问的文字频道中撤回消息	Messages can only be recalled in accessible text channels
+消息不存在或已过期	Message does not exist or has expired
+该消息已撤回	Message already recalled
+无权撤回此消息	No permission to recall this message
+恢复默认大小	Reset size
+软件更新	Software updates
+检查 GitHub 上的正式版，选择何时更新桌面端。	Check GitHub for stable releases and choose when to update the desktop app.
+无法连接 GitHub，请稍后重试。	Could not reach GitHub. Try again later.
+GitHub 暂时限制了访问，请稍后重试。	GitHub has temporarily restricted access. Try again later.
+找不到公开正式版，请确认仓库和发布版本已公开。	No public stable release found. Check that the repository and release are public.
+无法识别 GitHub 正式版信息，请查看发布页。	Unrecognized release metadata. See the release page.
+发布内容已变化，请重新检查更新。	The release has changed. Check again.
+安装文件大小或 SHA-256 校验失败，已停止更新。	Update stopped. File size or SHA-256 verification failed.
+无法写入或替换桌面端，请检查目录权限和空间，或手动更新。	Cannot write or replace the app. Check permissions and disk space, or update manually.
+新版未能启动，已恢复原文件。	Could not start the update. The original file was restored.
+未能恢复原文件，请从程序目录的 pigeon-desktop-previous-*.bak 手动恢复。	Restore failed. Recover pigeon-desktop-previous-*.bak in the app directory manually.
+查看更新	View update
+明天再提醒	Remind me tomorrow
+无法保存更新偏好，下次启动时可能重新检查。	Could not save preferences. The app may check again at startup.
+没有适用于本机平台和当前协议的可校验更新包。请查看发布说明并与服主确认兼容性。	No verifiable package for this platform and protocol. Review the release notes and check compatibility with the server owner.
+当前已是最新版本。	You're up to date.
+正在检查…	Checking…
+检查更新	Check for updates
+GitHub 发布页	GitHub releases
+每 24 小时自动检查	Check automatically every 24 hours
+仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。	Stable releases only. You choose when to download and restart. The server and community data stay untouched.
+正在安装并重启…	Installing and restarting…
+已通过 SHA-256 校验。请先保存草稿，并确认服务端将使用相同版本。	SHA-256 verified. Save your drafts and confirm that the server will run the same version.
+此正式版没有适用于当前服务器的可校验程序。	No verifiable server package for this platform in this release.
+请先断开服务器连接，再安装匹配版本。	Disconnect from the server before installing the matching version.
+升级后只能连接同一版本的服务器。请与服主约定升级时间。	You can only connect to servers on the same version. Coordinate with the owner before updating.
+版本不匹配，请使用与服务端相同的客户端版本 {}（协议 v{}）或联系服主。	Version mismatch. Use client {} (protocol v{}) to match the server or contact the owner.
+服务端版本不匹配或缺少版本信息，请联系服主。当前客户端 {}（协议 v{}）	Server version missing or incompatible. Contact the owner. Your client is {} (protocol v{}).
+检查服务端更新	Check server updates
+服务端已是最新版本。	The server is up to date.
+服务器正在维护，请稍后再连接	Server maintenance in progress. Reconnect later.
+查看发布说明	Release notes
+请在服务器本机备份并升级，所有客户端须使用同一版本。	Back up and update on the server host. All clients must run the same version.
+请等待文件传输和身份备份操作结束。	Wait for file transfers and identity operations to finish.
+安装并重启	Install and restart
+放弃本次下载	Discard download
+正在同步频道消息…	Syncing channel messages…
+收到未读私聊消息	Unread direct messages
+选择成员发起私聊或一对一文件；对方离线时自动转为离线留言。	Choose a member to send direct messages or files; messages to offline members are delivered as offline notes.
+离线会话	Offline conversations
+离线留言 · 已存服务器	Offline · Stored on server
+对方离线 · 服务器未开启离线留言	Offline · Offline messaging disabled
+对方离线 · 成为成员后可发送离线留言	Offline · Member role required for offline messages
+对方离线，服务器未开启离线留言	Offline · Server has offline messaging disabled
+对方离线，成为服务器成员后可发送离线留言	Offline · Become a member to send offline messages
+在线时实时投递，对方离线时自动转为离线留言	Delivered live when online, or stored as an offline note when offline
+删除离线留言	Delete offline message
+私聊消息	Direct messages
+私聊离线留言	Offline direct messages
+对方离线时，允许成员在私聊中发送暂存服务器的离线消息（最多保留 7 天）。	Allow members to send server-stored offline messages in direct chat when a peer is offline (up to 7 days).
+媒体尺寸无效	Invalid media dimensions
+R2 对象存储	R2 storage
+请刷新监控，或升级服务端以使用 R2。	Refresh activity or update the server to use R2.
+正在检查连接	Checking connection
+未配置	Not configured
+已停用	Disabled
+R2 已连接	R2 connected
+当前回退到本地	Using local fallback
+请先开启文件服务，并允许频道附件或服务器留存。	Enable file transfers and allow channel attachments or retained files first.
+自动使用 R2	Use R2 automatically
+连接检查通过后，新留存附件优先使用 R2。连接失败时自动回退，恢复后自动切回。	Use R2 for new retained files once connected. Fall back automatically during outages and switch back when available.
+账户 ID 或 S3 端点	Account ID or S3 endpoint
+存储桶名称	Bucket name
+对象前缀	Object prefix
+密钥已保存到服务端。两项均留空可沿用当前密钥。	Credentials are stored on the server. Leave both fields empty to keep them.
+使用私有桶的对象读写密钥，请勿填写 Cloudflare 令牌。	Use S3 read and write credentials for a private bucket. Leave out the Cloudflare token.
+文字频道留存附件	Retained channel attachments
+私聊留存附件	Retained private attachments
+保留本地副本	Keep a local copy
+默认只保存校验文件。R2 不可用时，纯云端附件需等待恢复。此选项仅影响新上传。	By default only a checksum is kept. Cloud-only files need R2 to be available. Applies to new uploads.
+最小值 (KiB)	Minimum (KiB)
+最大值 (MiB)	Maximum (MiB)
+授权秒数	URL lifetime (s)
+已有文件策略和留存期限继续生效。切换桶或清除凭据会影响原桶的下载和清理。	File policy and expiry still apply. Switching buckets or clearing credentials affects downloads and cleanup in the previous bucket.
+测试已保存的连接	Test saved connection
+立即停用	Disable now
+确认清除凭据	Confirm clearing credentials
+清除凭据	Clear credentials
+请填写 R2 访问密钥 ID 和机密访问密钥	Enter the R2 access key ID and secret access key.
+R2 暂不可用，此附件没有本地副本，请稍后重试	R2 is unavailable. This attachment has no local copy. Try again later.
+R2 策略版本已变化，请刷新后重试	R2 settings have changed. Refresh and try again.
+R2 网络不可达	Cannot reach R2
+R2 HTTPS 初始化失败	Cannot initialize HTTPS for R2
+R2 清理失败，将自动重试	R2 cleanup failed and will retry automatically
+R2 凭据不可读，请重新配置	Cannot read R2 credentials. Configure them again.
+R2 索引不可用	R2 index is unavailable
+请输入 Cloudflare R2 的 HTTPS 端点或账户 ID	Enter your Cloudflare R2 HTTPS endpoint or account ID.
+R2 存储桶名称无效	Invalid R2 bucket name
+R2 前缀仅允许字母、数字、连字符、下划线和分层斜线	R2 prefixes accept letters, numbers, hyphens, underscores and path separators.
+R2 附件大小或授权时长超出范围	Invalid size limits or URL lifetime. Use 30 to 900 seconds.
+请选择至少一种 R2 附件范围	Select at least one R2 attachment type.
+只有服主可修改 R2 配置	Only the owner can configure R2.
+R2 正在检查或清理，请稍后再试	R2 is checking or cleaning up. Try again shortly.
+请先配置 R2	Configure R2 first.
+请填写 R2 总容量上限，至少 1 MiB	Set a total R2 capacity of at least 1 MiB.
+必填，单位 MiB	Required, in MiB
+R2 总容量上限 (MiB，必填)	Total R2 capacity (MiB, required)
+按本服在该桶已用和预留的容量计数。达到上限后回退本地。单文件上限仍由文件策略控制。	Counts space used and reserved in this bucket by this server. Overflow uses local storage. File policy still sets individual upload limits.
+连接正常，已停用	Connected, disabled
+当前配置尚未验证实际上传	No upload verified with this configuration yet
+最近一次 R2 上传已校验	Last R2 upload verified
+最近一次 R2 上传未通过校验，已回退本地	Last R2 upload failed verification and used local storage
+已达到 R2 上限，新上传将使用本地留存。	R2 capacity reached. New uploads will use local storage.
+应用单文件上限	Application upload limits
+调整频道上传限制	Edit channel limits
+调整高级留存限制	Edit retention limits
+R2 分流下限 (KiB)	R2 minimum (KiB)
+R2 分流上限 (MiB)	R2 maximum (MiB)
+分流范围只决定存放位置。范围外的合规文件使用本地留存。	The range only selects the storage location. Allowed files outside this range are stored locally.

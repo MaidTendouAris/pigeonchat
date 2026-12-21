@@ -33,12 +33,14 @@ pub(crate) enum ServerSection {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FileTab {
+    Channels,
     #[default]
     General,
     Bandwidth,
     Storage,
     Permissions,
     Monitor,
+    R2,
 }
 
 struct LimitSpec {
@@ -92,8 +94,27 @@ fn mutate_policy_draft(ws: &mut Workspace, f: impl FnOnce(&mut Policy)) {
     }
 }
 
-fn set_policy_key(ws: &mut Workspace, key: &str, value: serde_json::Value) {
+pub(super) fn set_policy_key(ws: &mut Workspace, key: &str, value: serde_json::Value) {
     mutate_policy_draft(ws, |p| {
+        if let Some(key) = key.strip_prefix("room.") {
+            let mut rules = p.channel_media.unwrap_or_default();
+            match key {
+                "images" => rules.images = value.as_bool().unwrap_or(false),
+                "videos" => rules.videos = value.as_bool().unwrap_or(false),
+                "files" => rules.files = value.as_bool().unwrap_or(false),
+                "image_mib" => rules.image_mib = value.as_u64().unwrap_or_default() as u32,
+                "video_mib" => rules.video_mib = value.as_u64().unwrap_or_default() as u32,
+                "file_mib" => rules.file_mib = value.as_u64().unwrap_or_default() as u32,
+                _ => return,
+            }
+            if rules.any() && !p.enabled {
+                p.enabled = true;
+                p.private = false;
+            }
+            p.channel = rules.any();
+            p.channel_media = Some(rules);
+            return;
+        }
         let mut data = serde_json::to_value(&*p).expect("policy");
         data[key] = value;
         if let Ok(updated) = serde_json::from_value(data) {
@@ -103,6 +124,15 @@ fn set_policy_key(ws: &mut Workspace, key: &str, value: serde_json::Value) {
 }
 
 fn read_policy_u32(p: &Policy, key: &str) -> u32 {
+    if let Some(key) = key.strip_prefix("room.") {
+        let rules = p.channel_media.unwrap_or_default();
+        return match key {
+            "image_mib" => rules.image_mib,
+            "video_mib" => rules.video_mib,
+            "file_mib" => rules.file_mib,
+            _ => 0,
+        };
+    }
     serde_json::to_value(p)
         .ok()
         .and_then(|v| v[key].as_u64())
@@ -316,11 +346,16 @@ impl SubWindow {
             .min_w_0()
             .min_h_0()
             .child(
-                column()
-                    .id(("server-settings-scroll", self.server_section as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                self.scrolling
+                    .bind(
+                        column()
+                            .id(("server-settings-scroll", self.server_section as usize))
+                            .flex_1()
+                            .min_h_0(),
+                        ("server-settings-scroll", self.server_section as usize),
+                        ws,
+                        cx.entity_id(),
+                    )
                     .p_5()
                     .gap_4()
                     .child(content),
@@ -420,6 +455,45 @@ impl SubWindow {
                         role_name(me.role).into(),
                     )),
             );
+
+        if let Some(version) = ws.updates.server_version() {
+            let mut build = column().gap_1().child(secondary(version));
+            if owner {
+                if let Some(status) = ws.updates.server_status() {
+                    build = build.child(secondary(status));
+                }
+                let mut buttons = row().gap_2().flex_wrap().child(
+                    win_action(
+                        "server-update-check",
+                        crate::i18n::tr("检查服务端更新"),
+                        Look::Outline,
+                        cx,
+                        |this, _, cx| {
+                            this.update_ws(cx, |ws, _| ws.update_owner_check(true));
+                        },
+                    )
+                    .small()
+                    .disabled(ws.updates.checking_server()),
+                );
+                if let Some(page) = ws.updates.server_release_page() {
+                    build = build.child(secondary(crate::i18n::tr(
+                        "请在服务器本机备份并升级，所有客户端须使用同一版本。",
+                    )));
+                    buttons = buttons.child(
+                        win_action(
+                            "server-update-page",
+                            crate::i18n::tr("查看发布说明"),
+                            Look::Soft,
+                            cx,
+                            move |_, _, cx| cx.open_url(&page),
+                        )
+                        .small(),
+                    );
+                }
+                build = build.child(buttons);
+            }
+            overview = overview.child(build);
+        }
 
         if let Some(pin) = ws.profile.pins.get(&ws.profile.address) {
             let pin_copy = pin.clone();
@@ -753,7 +827,7 @@ impl SubWindow {
             ),
             (
                 2,
-                crate::i18n::tr("在线私聊"),
+                crate::i18n::tr("私聊消息"),
                 crate::i18n::tr("允许在线成员之间发起一对一实时私聊。"),
                 policy.direct,
             ),
@@ -765,8 +839,10 @@ impl SubWindow {
             ),
             (
                 4,
-                crate::i18n::tr("离线留言"),
-                crate::i18n::tr("允许成员向离线联系人发送收件箱留言。"),
+                crate::i18n::tr("私聊离线留言"),
+                crate::i18n::tr(
+                    "对方离线时，允许成员在私聊中发送暂存服务器的离线消息（最多保留 7 天）。",
+                ),
                 policy.mail,
             ),
         ];
@@ -803,7 +879,7 @@ impl SubWindow {
                     .child(
                         Switch::new(("chat-toggle", i))
                             .checked(checked)
-                            .disabled(!owner)
+                            .disabled(!owner || (i == 4 && state.history_days == 0))
                             .on_click(move |&next, _, cx| {
                                 ws_ent.update(cx, |ws, cx| {
                                     let p = ws.chat_edit.get_or_insert(policy);
@@ -1119,41 +1195,49 @@ impl SubWindow {
                 badge(label, MUTED, CLOUD)
             }
         };
-        header_bar = header_bar.child(
-            row()
-                .gap_1p5()
-                .flex_wrap()
-                .child(cap(
-                    crate::i18n::tr("局域网直连"),
-                    live_policy.enabled && live_policy.lan,
-                ))
-                .child(cap(
-                    crate::i18n::tr("公网直连"),
-                    live_policy.enabled && live_policy.public,
-                ))
-                .child(cap(
-                    crate::i18n::tr("在线中转"),
-                    live_policy.enabled && live_policy.relay,
-                ))
-                .child(cap(
-                    crate::i18n::tr("服务器留存"),
-                    live_policy.enabled && live_policy.store,
-                ))
-                .child(cap(
-                    crate::i18n::tr("留存下载"),
-                    live_policy.enabled && live_policy.downloads,
-                ))
-                .child(cap(
-                    crate::i18n::tr("离线投递"),
-                    live_policy.enabled && live_policy.offline,
-                )),
-        );
-
+        let simple = owner && self.file_tab == FileTab::Channels;
+        if !simple {
+            header_bar = header_bar.child(
+                row()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(cap(
+                        crate::i18n::tr("局域网直连"),
+                        live_policy.enabled && live_policy.lan,
+                    ))
+                    .child(cap(
+                        crate::i18n::tr("公网直连"),
+                        live_policy.enabled && live_policy.public,
+                    ))
+                    .child(cap(
+                        crate::i18n::tr("在线中转"),
+                        live_policy.enabled && live_policy.relay,
+                    ))
+                    .child(cap(
+                        crate::i18n::tr("服务器留存"),
+                        live_policy.enabled && live_policy.store,
+                    ))
+                    .child(cap(
+                        crate::i18n::tr("留存下载"),
+                        live_policy.enabled && live_policy.downloads,
+                    ))
+                    .child(cap(
+                        crate::i18n::tr("离线投递"),
+                        live_policy.enabled && live_policy.offline,
+                    )),
+            );
+        }
         let mut page = column()
             .gap_3()
             .child(page_heading(
                 crate::i18n::tr("文件传输"),
-                crate::i18n::tr("按功能分区配置传输途径、带宽配额、存储留存、权限限制与实时监控。"),
+                if simple {
+                    crate::i18n::tr("设置文字频道允许的附件类型和单文件上限。")
+                } else {
+                    crate::i18n::tr(
+                        "按功能分区配置传输途径、带宽配额、存储留存、权限限制与实时监控。",
+                    )
+                },
             ))
             .child(header_bar);
 
@@ -1180,6 +1264,11 @@ impl SubWindow {
                     IconName::Shield,
                 ),
                 (FileTab::Monitor, crate::i18n::tr("实时监控"), IconName::Eye),
+                (
+                    FileTab::R2,
+                    crate::i18n::tr("R2 对象存储"),
+                    IconName::Folder,
+                ),
             ];
             let tab_bar = row()
                 .gap_1()
@@ -1198,7 +1287,7 @@ impl SubWindow {
                         cx,
                         move |this, _, cx| {
                             this.file_tab = tab;
-                            if tab == FileTab::Monitor {
+                            if matches!(tab, FileTab::Monitor | FileTab::R2) {
                                 this.update_ws(cx, |ws, _| {
                                     ws.file_request(FileRequest::Inspect);
                                 });
@@ -1208,7 +1297,41 @@ impl SubWindow {
                     .icon(sym)
                     .small()
                 }));
-            page = page.child(tab_bar);
+            page = page.children(ws.tools().is_some_and(|t| t.channel_media).then(|| {
+                row()
+                    .gap_2()
+                    .child(
+                        win_action(
+                            "channel-files",
+                            crate::i18n::tr("文字频道附件"),
+                            if self.file_tab == FileTab::Channels {
+                                Look::Primary
+                            } else {
+                                Look::Ghost
+                            },
+                            cx,
+                            |this, _, _| this.file_tab = FileTab::Channels,
+                        )
+                        .small(),
+                    )
+                    .child(
+                        win_action(
+                            "advanced-files",
+                            crate::i18n::tr("高级传输设置"),
+                            if self.file_tab != FileTab::Channels {
+                                Look::Primary
+                            } else {
+                                Look::Ghost
+                            },
+                            cx,
+                            |this, _, _| this.file_tab = FileTab::General,
+                        )
+                        .small(),
+                    )
+            }));
+            if self.file_tab != FileTab::Channels {
+                page = page.child(tab_bar);
+            }
         }
 
         let active_tab = if owner {
@@ -1218,14 +1341,106 @@ impl SubWindow {
         };
 
         let body = match active_tab {
+            FileTab::Channels => self.render_channel_media(ws, policy, cx),
             FileTab::General => self.render_files_general(ws, policy, owner, cx),
             FileTab::Bandwidth => self.render_files_bandwidth(ws, policy, cx),
             FileTab::Storage => self.render_files_storage(ws, policy, cx),
             FileTab::Permissions => self.render_files_permissions(policy, cx),
             FileTab::Monitor => self.render_files_monitor(ws, cx),
+            FileTab::R2 => self.render_r2(ws, cx),
         };
 
         page.child(body)
+    }
+
+    fn render_channel_media(&self, ws: &Workspace, p: &Policy, cx: &Context<Self>) -> Div {
+        let m = p.channel_media.unwrap_or_default();
+        let mut panel = card()
+            .gap_2()
+            .child(section_title(
+                IconName::Image,
+                crate::i18n::tr("文字频道附件"),
+            ))
+            .child(secondary(localized!(
+                "最多保留 {} 小时。图片、视频可设 1–256 MiB，通用文件可设 1–4096 MiB。",
+                "Stored for up to {} hours. Images and videos 1–256 MiB, general files 1–4096 MiB.",
+                p.hours
+            )));
+        if p.channel_media.is_none() && p.enabled && p.channel {
+            panel = panel.child(secondary(crate::i18n::tr(
+                "当前沿用高级设置。更改下方选项后，频道将仅允许所选类型，统一由服务器留存。",
+            )));
+        }
+        if ws
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.history_days == 0 || !s.chat.text)
+        {
+            panel = panel.child(
+                secondary(crate::i18n::tr("请先启用文字频道和服务器历史留存")).text_color(rgb(RED)),
+            );
+        }
+        for (id, key, title, hint, enabled, limit) in [
+            (
+                "room-images",
+                "room.images",
+                crate::i18n::tr("图片"),
+                crate::i18n::tr("自动加载小图，超过限制时按通用文件处理"),
+                m.images,
+                "room.image_mib",
+            ),
+            (
+                "room-videos",
+                "room.videos",
+                crate::i18n::tr("视频"),
+                crate::i18n::tr("提供视频预览，超过限制时按通用文件处理"),
+                m.videos,
+                "room.video_mib",
+            ),
+            (
+                "room-files",
+                "room.files",
+                crate::i18n::tr("通用文件"),
+                crate::i18n::tr("包括音频、文档和超限媒体。禁用的媒体类型不能发送。"),
+                m.files,
+                "room.file_mib",
+            ),
+        ] {
+            panel = panel.child(self.file_switch_row(id, key, title, hint, enabled));
+            if enabled {
+                panel = panel.child(self.file_limit_row(
+                    ws,
+                    p,
+                    &LimitSpec {
+                        key: limit,
+                        label: "单文件上限",
+                        hint: "点击精确输入数值",
+                        min: 1,
+                        max: if limit == "room.file_mib" { 4096 } else { 256 },
+                        step: 1,
+                        unit: "MiB",
+                    },
+                    cx,
+                ));
+            }
+        }
+        if p.channel_media.is_some() {
+            panel = panel.child(
+                win_action(
+                    "legacy-channel-files",
+                    crate::i18n::tr("改用高级设置中的频道策略"),
+                    Look::Ghost,
+                    cx,
+                    |this, _, cx| {
+                        this.update_ws(cx, |ws, _| {
+                            mutate_policy_draft(ws, |p| p.channel_media = None)
+                        })
+                    },
+                )
+                .small(),
+            );
+        }
+        panel
     }
 
     fn render_files_general(
@@ -1305,6 +1520,7 @@ impl SubWindow {
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
+                                                p.channel_media = None;
                                                 p.paused = false;
                                                 p.lan = true;
                                                 p.public = true;
@@ -1328,6 +1544,7 @@ impl SubWindow {
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
+                                                p.channel_media = None;
                                                 p.paused = false;
                                                 p.lan = true;
                                                 p.public = true;
@@ -1351,6 +1568,7 @@ impl SubWindow {
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
+                                                p.channel_media = None;
                                                 p.paused = false;
                                                 p.lan = true;
                                                 p.public = true;
@@ -1668,7 +1886,7 @@ impl SubWindow {
                 "file-sw-protect-voice",
                 "protect_voice",
                 crate::i18n::tr("语音优先保护"),
-                crate::i18n::tr("语音通话活跃时自动压低文件传输速率，避免通话卡顿或断续。"),
+                crate::i18n::tr("按通话负载限制文件传输。通话中使用 QUIC 回退时始终保护语音。"),
                 policy.protect_voice,
             ));
         for spec in GLOBAL_BW {
