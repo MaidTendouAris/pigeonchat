@@ -148,14 +148,35 @@ async fn live_r2_round_trip() -> Result<()> {
     );
     println!("R2 bucket check passed");
     let src = temp.path().join("tiny.bin");
-    let body = Uuid::new_v4().as_bytes().to_vec();
+    let mut body = vec![
+        0;
+        if std::env::var_os("PIGEON_R2_BENCH").is_some() {
+            1024 * 1024
+        } else {
+            16
+        }
+    ];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut body).unwrap();
     std::fs::write(&src, &body)?;
+    let start = std::time::Instant::now();
     let f = describe(&src, Target::Room(3), Route::Upload, String::new()).await?;
+    let prepared = start.elapsed();
     let req = a.control.publish(f.clone(), src)?;
     a.result(req).await?;
     let outcome = async {
         a.finish(f.id).await?;
-        let st = a.inspect().await?.r2.unwrap();
+        let published = start.elapsed();
+        let activity = a.inspect().await?;
+        println!(
+            "bytes={}, prepare={prepared:?}, publish={published:?}, server_body_in={}",
+            body.len(),
+            activity.day_in
+        );
+        ensure!(
+            activity.day_in == 0,
+            "server downloaded a body for checksum verification"
+        );
+        let st = activity.r2.unwrap();
         ensure!(
             st.stored == 1 && st.bytes == body.len() as u64,
             "R2 upload fell back to local storage"
@@ -179,17 +200,32 @@ async fn live_r2_round_trip() -> Result<()> {
             std::fs::read_to_string(sidecar.path())? == f.sha256,
             "bad checksum file"
         );
-        println!("16-byte upload verified, only SHA-256 stored");
+        println!("upload verified, only SHA-256 stored");
         let card = b.card(f.id).await?;
         let target = temp.path().join("received.bin");
+        let download = std::time::Instant::now();
         let req = b.control.receive(&card, target.clone())?;
         b.result(req).await?;
         b.finish(f.id).await?;
+        println!("download={:?}", download.elapsed());
         ensure!(std::fs::read(target)? == body, "download differs");
-        let activity = a.inspect().await?;
+        // An unsolicited usage update may precede the inspect response in the
+        // owner's queue while the receiver is still completing its download.
+        let mut activity = a.inspect().await?;
+        for _ in 0..10 {
+            if activity.r2.as_ref().is_some_and(|r| r.downloads == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            activity = a.inspect().await?;
+        }
         let usage = activity.r2.unwrap();
+        println!(
+            "server_body_out={}, offloaded={}, downloads={}",
+            activity.day_out, usage.offloaded, usage.downloads
+        );
         ensure!(
-            activity.day_out == 0 && usage.downloads == 1 && usage.offloaded == 16,
+            activity.day_out == 0 && usage.downloads == 1 && usage.offloaded == body.len() as u64,
             "R2 direct download was not used"
         );
         println!("R2 direct download verified, server payload egress 0");

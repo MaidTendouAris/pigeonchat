@@ -252,6 +252,7 @@ async fn authenticate(
             tools: true,
             files: true,
             channel_media: true,
+            r2_sha256: true,
         },
     )
     .await?;

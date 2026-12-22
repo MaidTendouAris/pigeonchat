@@ -22,6 +22,19 @@ PigeonChat 启动时会检查是否到期，首次运行立即检查。之后只
 
 **首个含更新功能的版本只需手动分发一次。** 后续每次发布，工作区版本、标签和实际编译的程序必须对应。切勿给同一二进制反复打更高的标签，否则客户端升级后仍会提示。
 
+### GitHub Actions 正式发布
+
+1. 更新工作区版本、锁文件和 `docs/releases/vX.Y.Z.md`，完成测试后推送到 `main`。在 Actions 的 Release 工作流选择 `main`、对应标签和 `build`。两个平台各自运行程序核对版本，打包后共同生成草稿。签名完成前保持主分支不变。
+2. 从草稿下载两份独立服务端文件。对照本次构建的提交、两个平台的构建日志及 GitHub 的 SHA-256。仅使用可信源码在本机执行 `cargo build --locked -p pigeon-update`。按下面的示例分别签名，保留下载文件原名，每次使用新目录。该选项按文件名识别平台，只校验给定摘要，不执行下载的程序。核对输出公钥与 [release-key.pub](release-key.pub) 一致。
+3. 仅将两份 `.update.json` 上传到同一草稿。保持相同标签和提交，再运行 Release 工作流的 `publish`。它会重新下载、核对所有资产与两份签名，然后公开为 Latest。私钥仅在本机使用。发布后应在旧版上实测检查、下载、校验及隔离目录安装。
+
+```powershell
+.\target\debug\pigeon-update.exe sign --server .\pigeon-server-linux-x64 --actions-sha256 $linuxHash --key $privateKey --out .\linux-signed
+.\target\debug\pigeon-update.exe sign --server .\pigeon-server-windows-x64.exe --actions-sha256 $windowsHash --key $privateKey --out .\windows-signed
+```
+
+### 手动打包
+
 1. 在项目根目录修改 `Cargo.toml` 的 `[workspace.package].version`，例如从 `0.1.1` 升到 `0.1.2`。运行 `cargo check -p pigeon-desktop` 同步锁文件，核对版本差异并执行[回归测试](development.md#构建与回归)。
 2. 从该版本源码在 Windows x64 运行下方脚本。可省略 `-Tag`，会使用 `v` 加包版本。已缓存依赖时可加 `-Offline`。脚本检查 PE 架构，并调用产物的 `--version` 核对应用版本和协议号。它只构建本地文件，不会创建标签、推送或发布。
 

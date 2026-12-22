@@ -4,6 +4,78 @@ use tokio::io::AsyncRead;
 
 type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
+// Only trust the native header from R2 over our own HTTPS connection.
+// An ETag, user-defined metadata, or the sender's receipt is insufficient.
+fn checked_headers(
+    headers: &reqwest::header::HeaderMap,
+    file: &Offer,
+    partial: bool,
+) -> Result<bool> {
+    use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
+    let Some(length) = headers.get(CONTENT_LENGTH) else {
+        return Ok(false);
+    };
+    let size = if partial { 1 } else { file.size };
+    ensure!(
+        length.to_str().ok().and_then(|v| v.parse::<u64>().ok()) == Some(size),
+        "R2 对象长度不符"
+    );
+    if partial {
+        let Some(range) = headers.get(CONTENT_RANGE) else {
+            return Ok(false);
+        };
+        ensure!(
+            range.as_bytes() == format!("bytes 0-0/{}", file.size).as_bytes(),
+            "R2 返回的对象范围不符"
+        );
+    }
+    let Some(checksum) = headers.get("x-amz-checksum-sha256") else {
+        return Ok(false);
+    };
+    let expected = r2_checksum(&file.sha256).context("附件校验信息无效")?;
+    ensure!(
+        checksum.as_bytes() == expected.as_bytes(),
+        "R2 文件校验失败"
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn native_r2_proof_is_required_for_head_and_one_byte_range() {
+    use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderMap};
+    let file = Offer {
+        id: Uuid::new_v4(),
+        target: Target::Room(3),
+        route: Route::Upload,
+        name: "test.png".into(),
+        size: 123,
+        sha256: "00".repeat(32),
+        caption: String::new(),
+        width: None,
+        height: None,
+    };
+    let checksum = r2_checksum(&file.sha256).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_LENGTH, "123".parse().unwrap());
+    headers.insert("x-amz-meta-sha256", checksum.parse().unwrap());
+    headers.insert("etag", checksum.parse().unwrap());
+    assert!(!checked_headers(&headers, &file, false).unwrap());
+    headers.insert("x-amz-checksum-sha256", checksum.parse().unwrap());
+    assert!(checked_headers(&headers, &file, false).unwrap());
+    headers.insert(CONTENT_LENGTH, "1".parse().unwrap());
+    assert!(checked_headers(&headers, &file, false).is_err());
+    assert!(!checked_headers(&headers, &file, true).unwrap());
+    headers.insert(CONTENT_RANGE, "bytes 0-0/124".parse().unwrap());
+    assert!(checked_headers(&headers, &file, true).is_err());
+    headers.insert(CONTENT_RANGE, "bytes 0-0/123".parse().unwrap());
+    assert!(checked_headers(&headers, &file, true).unwrap());
+    headers.insert("x-amz-checksum-sha256", "wrong".parse().unwrap());
+    assert!(checked_headers(&headers, &file, true).is_err());
+    headers.insert(CONTENT_LENGTH, "123".parse().unwrap());
+    assert!(checked_headers(&headers, &file, false).is_err());
+}
+
 async fn cloud_reader(url: &R2Url, size: u64) -> Result<Reader> {
     let response = r2::http()?
         .get(&url.0)
@@ -106,10 +178,43 @@ impl Transfer {
         rx.await.context("传输已撤销")
     }
 
-    // A PUT receipt is not proof of the advertised hash. Stream the object
-    // back under the existing voice-aware ingress budget before publication.
-    async fn verify_remote(&mut self, cloud: &r2::Fetch) -> Result<Hash> {
+    async fn verify_remote(&mut self, cloud: &r2::Fetch) -> Result<()> {
         let size = self.file.size;
+        if !cloud.keep_local
+            && let Some((head, probe)) = &cloud.probes
+        {
+            let client = r2::http()?;
+            let requests = [
+                (client.head(&head.0), reqwest::StatusCode::OK),
+                (
+                    client
+                        .get(&probe.0)
+                        .header(reqwest::header::RANGE, "bytes=0-0")
+                        .header("x-amz-checksum-mode", "ENABLED"),
+                    reqwest::StatusCode::PARTIAL_CONTENT,
+                ),
+            ];
+            for (request, status) in requests {
+                let Ok(response) = request.timeout(Duration::from_secs(5)).send().await else {
+                    continue;
+                };
+                ensure!(
+                    response.status() != reqwest::StatusCode::NOT_FOUND,
+                    "R2 对象不存在"
+                );
+                if response.status() == status
+                    && checked_headers(
+                        response.headers(),
+                        &self.file,
+                        status == reqwest::StatusCode::PARTIAL_CONTENT,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        // Older uploaders, local copies and stores without a checksum still
+        // pass through the voice-aware reader and full digest verification.
         let mut reader = cloud_reader(&cloud.url, size).await?;
         let mut local = if cloud.keep_local {
             let src = self.path.as_ref().context("附件记录已失效")?;
@@ -133,7 +238,7 @@ impl Transfer {
             remaining -= n as u64;
         }
         ensure!(
-            reader.read(&mut [0; 1]).await? == 0 && matches_hash(hash.clone(), &self.file.sha256),
+            reader.read(&mut [0; 1]).await? == 0 && matches_hash(hash, &self.file.sha256),
             "R2 文件校验失败"
         );
         if let Some((mut file, temp)) = local {
@@ -142,7 +247,7 @@ impl Transfer {
             drop(file);
             temp.persist_noclobber(self.path.as_ref().unwrap())?;
         }
-        Ok(hash)
+        Ok(())
     }
 
     async fn copy(&mut self) -> Result<()> {
@@ -152,14 +257,15 @@ impl Transfer {
         let mut remote: Option<Reader> = None;
         if self.up.is_some() && !relay {
             if let Some(cloud) = self.cloud.take()
-                && let Ok(hash) = self
+                && let Ok(()) = self
                     .verify_remote(&cloud)
                     .await
                     .inspect_err(|_| eprintln!("R2 验证失败，回退本地传输"))
             {
                 let up = self.up.as_mut().unwrap();
                 bounded(async {
-                    send_prefix(&mut up.out, size, &hash).await?;
+                    up.out.write_u64(size).await?;
+                    up.out.write_all(&hex::decode(&self.file.sha256)?).await?;
                     ensure!(up.input.read(&mut [0; 1]).await? == 0, "发送长度超出声明");
                     up.out.write_u8(1).await?;
                     up.finish().await

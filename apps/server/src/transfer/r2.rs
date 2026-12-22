@@ -100,9 +100,11 @@ pub(super) struct Object {
     pub keep_local: bool,
     pub verified: Arc<AtomicBool>,
     pub deadline: u64,
+    checksum: bool,
     revision: u64,
 }
 pub(super) struct Fetch {
+    pub probes: Option<(R2Url, R2Url)>,
     pub keep_local: bool,
     pub url: R2Url,
     pub verified: Arc<AtomicBool>,
@@ -379,11 +381,16 @@ impl Cloud {
             .ok()??;
         valid_object(&key).then_some(key)
     }
-    pub fn grant(&mut self, v: &Vault, t: &Task) -> Option<Object> {
+    pub fn grant(&mut self, v: &Vault, t: &Task, checksum: bool) -> Option<Object> {
         let cfg = self.config.as_ref()?;
         let s = &cfg.settings;
         let f = &t.card.file;
         let blob = v.records.get(&f.id)?.blob;
+        let checksum = if checksum && t.route == Route::Upload {
+            Some(r2_checksum(&f.sha256)?)
+        } else {
+            None
+        };
         let (key, method) = match t.route {
             Route::Upload => {
                 // Resume partials through the regular verified stream.
@@ -402,7 +409,15 @@ impl Cloud {
             _ => return None,
         };
         let object = Object {
-            url: cfg.sign(method, &key, f.size, s.url_seconds),
+            url: cfg.sign_checked(
+                method,
+                &key,
+                f.size,
+                s.url_seconds,
+                checksum.as_deref(),
+                false,
+            ),
+            checksum: checksum.is_some(),
             key,
             keep_local: s.keep_local,
             revision: s.revision,
@@ -420,6 +435,12 @@ impl Cloud {
             return None;
         }
         Some(Fetch {
+            probes: (obj.checksum && !obj.keep_local).then(|| {
+                (
+                    cfg.sign("HEAD", &obj.key, 0, 120),
+                    cfg.sign_checked("GET", &obj.key, 0, 120, None, true),
+                )
+            }),
             keep_local: obj.keep_local,
             url: cfg.sign("GET", &obj.key, 0, 120),
             verified: obj.verified.clone(),

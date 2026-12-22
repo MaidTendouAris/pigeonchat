@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -114,7 +114,7 @@ struct Decision {
 pub struct Transfers {
     decisions: Arc<Mutex<HashMap<Uuid, Decision>>>,
     tx: mpsc::Sender<(Uuid, FileRequest)>,
-    pressure: Arc<AtomicBool>,
+    pressure: Arc<CloudPace>,
 }
 impl Transfers {
     pub fn publish(&self, file: Offer, path: PathBuf) -> Result<Uuid> {
@@ -166,7 +166,7 @@ impl Transfers {
         Ok(request)
     }
     pub fn protect_voice(&self, active: bool) {
-        self.pressure.store(active, Ordering::Relaxed);
+        self.pressure.voice.store(active, Ordering::Relaxed);
     }
     fn op(&self, op: FileRequest) {
         let _ = self.tx.try_send((Uuid::new_v4(), op));
@@ -230,6 +230,11 @@ impl Engine {
             rtt > base + 80
                 || (packets >= 10 && s.path.lost_packets.saturating_sub(lost) * 100 > packets * 3),
             Ordering::Relaxed,
+        );
+        self.control.pressure.sample(
+            rtt.saturating_sub(base),
+            packets,
+            s.path.lost_packets.saturating_sub(lost),
         );
         self.network_sample = Some((base.min(rtt), s.path.sent_packets, s.path.lost_packets));
     }
@@ -757,6 +762,20 @@ impl Transfer {
     ) -> Result<()> {
         let size = self.d.file.size;
         let direct = self.g.route == Route::Direct;
+        // The PUT already checked the source before transmitting. If the server
+        // confirmed that exact object, do not reopen and hash it two more times.
+        let ack = if self.g.route == Route::Upload && self.g.r2.is_some() {
+            let (offset, sum) = read_prefix(input, size).await?;
+            if offset == size {
+                ensure!(hex::encode(sum) == self.d.file.sha256, "R2 文件校验失败");
+                out.shutdown().await?;
+                ensure!(input.read_u8().await? == 1, "对方尚未校验完成");
+                return Ok(());
+            }
+            Some((offset, sum))
+        } else {
+            None
+        };
         let mut file = open_source(&self.d.path).await?;
         ensure!(
             file.metadata().await?.len() == size,
@@ -773,7 +792,10 @@ impl Transfer {
             );
             file.rewind().await?;
         }
-        let (mut offset, sum) = read_prefix(input, size).await?;
+        let (mut offset, sum) = match ack {
+            Some(pair) => pair,
+            None => read_prefix(input, size).await?,
+        };
         let mut hash = {
             let _slot = HASH_SLOTS.acquire().await?;
             prefix(&mut file, offset).await?
@@ -795,7 +817,7 @@ impl Transfer {
                     rate = self.lease.borrow().1;
                 }
                 if self.slow.load(Ordering::Relaxed)
-                    || self.control.pressure.load(Ordering::Relaxed)
+                    || self.control.pressure.voice.load(Ordering::Relaxed)
                 {
                     rate = (rate / 4).max(1);
                 }
@@ -854,7 +876,7 @@ impl Transfer {
         let events = self.events.clone();
         let id = self.d.file.id;
         let ticket = self.g.ticket;
-        let result = upload_object(client, url, file, size, slow, voice, move |sent| {
+        let result = upload_object(client, url, file, &self.d.file, slow, voice, move |sent| {
             let _ = events.try_send(LinkEvent::Progress(Progress {
                 id,
                 ticket,
@@ -931,17 +953,19 @@ impl Transfer {
         let at = Instant::now();
         let mut last = at;
         let mut offset = start;
+        let mut output = tokio::io::BufWriter::with_capacity(256 * 1024, file);
         while let Some(buf) = response.chunk().await? {
             offset += buf.len() as u64;
             ensure!(offset <= size, "R2 响应无效");
-            pace_cloud(&self.slow, &self.control.pressure, buf.len()).await;
-            file.write_all(&buf).await?;
+            self.control.pressure.pace(&self.slow, buf.len()).await;
+            output.write_all(&buf).await?;
             hash.update(&buf);
             if last.elapsed() >= Duration::from_millis(250) {
                 self.progress(offset, start, at, false);
                 last = Instant::now();
             }
         }
+        output.flush().await?;
         ensure!(
             offset == size && matches_hash(hash.clone(), &self.d.file.sha256),
             "R2 文件校验失败"
@@ -1095,11 +1119,12 @@ async fn upload_object(
     client: &reqwest::Client,
     url: reqwest::Url,
     file: tokio::fs::File,
-    size: u64,
+    offer: &Offer,
     slow: Arc<AtomicBool>,
-    voice: Arc<AtomicBool>,
+    voice: Arc<CloudPace>,
     progress: impl Fn(u64) + Clone + Send + 'static,
 ) -> reqwest::Result<reqwest::Response> {
+    let size = offer.size;
     let at = Instant::now();
     let stream =
         futures_util::stream::try_unfold((file, 0u64, at), move |(mut f, offset, mut last)| {
@@ -1108,10 +1133,15 @@ async fn upload_object(
                 if offset == size {
                     return Ok::<_, std::io::Error>(None);
                 }
-                let n = (size - offset).min(CHUNK as u64) as usize;
+                let chunk = if voice.voice.load(Ordering::Relaxed) || slow.load(Ordering::Relaxed) {
+                    8192
+                } else {
+                    CHUNK
+                };
+                let n = (size - offset).min(chunk as u64) as usize;
                 let mut bytes = vec![0; n];
                 f.read_exact(&mut bytes).await?;
-                pace_cloud(&slow, &voice, n).await;
+                voice.pace(&slow, n).await;
                 let sent = offset + n as u64;
                 if last.elapsed() >= Duration::from_millis(250) || sent == size {
                     last = Instant::now();
@@ -1120,8 +1150,16 @@ async fn upload_object(
                 Ok(Some((bytes, (f, sent, last))))
             }
         });
-    client
-        .put(url.clone())
+    let mut request = client.put(url.clone());
+    if url.query_pairs().any(|(name, value)| {
+        name == "X-Amz-SignedHeaders" && value.split(';').any(|s| s == "x-amz-checksum-sha256")
+    }) {
+        request = request.header(
+            "x-amz-checksum-sha256",
+            r2_checksum(&offer.sha256).unwrap_or_default(),
+        );
+    }
+    request
         .version(reqwest::Version::HTTP_11)
         .timeout(r2_timeout(&url))
         .header(reqwest::header::CONTENT_LENGTH, size)
@@ -1131,20 +1169,59 @@ async fn upload_object(
         .await
 }
 
-// The external HTTPS connection bypasses the server's traffic shaper.
-// Share a single pacing budget across concurrent uploads and downloads while
-// the desktop is in a call. This timer never runs in an audio callback.
-async fn pace_cloud(slow: &AtomicBool, voice: &AtomicBool, n: usize) {
-    let kbps = if slow.load(Ordering::Relaxed) {
-        256
-    } else if voice.load(Ordering::Relaxed) {
-        1024
-    } else {
-        return;
-    };
-    static PACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = PACE.lock().await;
-    tokio::time::sleep(Duration::from_secs_f64(n as f64 / (kbps as f64 * 125.0))).await;
+// The client-to-bucket link does not cross the server traffic shaper. Share
+// one limiter between all cloud transfers for this session. Grow only when
+// real traffic and the once-per-second call transport samples both permit it.
+struct CloudPace {
+    voice: AtomicBool,
+    kbps: AtomicU32,
+    bytes: AtomicU32,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl Default for CloudPace {
+    fn default() -> Self {
+        Self {
+            voice: AtomicBool::new(false),
+            kbps: AtomicU32::new(1024),
+            bytes: AtomicU32::new(0),
+            turn: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl CloudPace {
+    fn sample(&self, extra_rtt_ms: u64, packets: u64, lost: u64) {
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        let prev = self.kbps.load(Ordering::Relaxed);
+        let rate =
+            if extra_rtt_ms >= 40 || (packets >= 10 && lost.saturating_mul(100) >= packets * 2) {
+                256
+            } else if extra_rtt_ms >= 18 || lost > 0 {
+                (prev / 2).clamp(256, 1024)
+            } else if bytes == 0 || !self.voice.load(Ordering::Relaxed) {
+                1024
+            } else if packets >= 8 && bytes >= prev * 75 {
+                (prev + prev / 2).min(4096)
+            } else {
+                prev
+            };
+        self.kbps.store(rate, Ordering::Relaxed);
+    }
+
+    async fn pace(&self, slow: &AtomicBool, n: usize) {
+        if !slow.load(Ordering::Relaxed) && !self.voice.load(Ordering::Relaxed) {
+            return;
+        }
+        let _turn = self.turn.lock().await;
+        let rate = if slow.load(Ordering::Relaxed) {
+            256
+        } else {
+            self.kbps.load(Ordering::Relaxed)
+        };
+        tokio::time::sleep(Duration::from_secs_f64(n as f64 / (rate as f64 * 125.0))).await;
+        self.bytes.fetch_add(n as u32, Ordering::Relaxed);
+    }
 }
 
 fn r2_url(s: &R2Url) -> Option<reqwest::Url> {
@@ -1194,18 +1271,41 @@ pub fn upload_key(scope: &str, offer: &Offer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_budget_responds_to_call_latency_and_loss() {
+        let p = CloudPace::default();
+        p.voice.store(true, Ordering::Relaxed);
+        for _ in 0..8 {
+            p.bytes.store(512000, Ordering::Relaxed);
+            p.sample(1, 50, 0);
+        }
+        assert_eq!(p.kbps.load(Ordering::Relaxed), 4096);
+        p.sample(20, 50, 0);
+        assert_eq!(p.kbps.load(Ordering::Relaxed), 1024);
+        p.sample(45, 50, 0);
+        assert_eq!(p.kbps.load(Ordering::Relaxed), 256);
+        p.sample(1, 50, 0);
+        assert_eq!(p.kbps.load(Ordering::Relaxed), 1024);
+        p.sample(1, 50, 2);
+        assert_eq!(p.kbps.load(Ordering::Relaxed), 256);
+    }
+
     #[tokio::test]
     async fn cloud_upload_paces_voice_and_preserves_signed_headers() -> Result<()> {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let url = reqwest::Url::parse(&format!("http://{addr}/fixture"))?;
+        let url = reqwest::Url::parse(&format!(
+            "http://{addr}/fixture?X-Amz-SignedHeaders=content-length%3Bhost%3Bif-none-match%3Bx-amz-checksum-sha256"
+        ))?;
         assert!(r2_url(&R2Url(url.to_string())).is_none());
         let bytes = vec![0x72; CHUNK + 123];
         let size = bytes.len() as u64;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("upload");
         tokio::fs::write(&path, &bytes).await?;
+        let offer = describe(&path, Target::Room(3), Route::Upload, String::new()).await?;
+        let checksum = r2_checksum(&offer.sha256).unwrap();
         let server = tokio::spawn(async move {
             let mut socket = BufReader::new(listener.accept().await?.0);
             let mut headers = String::new();
@@ -1216,8 +1316,9 @@ mod tests {
                     break;
                 }
             }
+            ensure!(headers.contains(&format!("x-amz-checksum-sha256: {checksum}\r\n")));
             let headers = headers.to_ascii_lowercase();
-            ensure!(headers.starts_with("put /fixture http/1.1"));
+            ensure!(headers.starts_with("put /fixture?") && headers.contains(" http/1.1"));
             ensure!(headers.contains(&format!("content-length: {size}\r\n")));
             ensure!(headers.contains("if-none-match: *\r\n") && !headers.contains("chunked"));
             let mut got = vec![0; bytes.len()];
@@ -1234,9 +1335,12 @@ mod tests {
             &client,
             url,
             tokio::fs::File::open(&path).await?,
-            size,
+            &offer,
             Default::default(),
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(CloudPace {
+                voice: AtomicBool::new(true),
+                ..Default::default()
+            }),
             |_| {},
         )
         .await;

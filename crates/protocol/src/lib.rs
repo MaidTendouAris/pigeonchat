@@ -448,6 +448,8 @@ pub enum ClientFrame {
         files: bool,
         #[serde(default)]
         channel_media: bool,
+        #[serde(default)]
+        r2_sha256: bool,
     },
     Authenticate {
         public_key: Vec<u8>,

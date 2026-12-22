@@ -1,7 +1,7 @@
 use super::{Trust, build_info, local_asset, new_directory};
 use anyhow::{Result, anyhow, ensure};
 use pigeon_protocol::{
-    ServerBuild,
+    ServerBuild, ServerTarget,
     files::{free_space, hasher, regular},
 };
 use pigeon_releases::Release;
@@ -78,13 +78,34 @@ pub(super) fn keygen(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn sign(server: &Path, key: &Path, out: &Path) -> Result<()> {
-    let build = build_info(server)?;
+pub(super) fn sign(
+    server: &Path,
+    key: &Path,
+    out: &Path,
+    actions_sha256: Option<&str>,
+) -> Result<()> {
+    let local = ServerBuild::local();
+    let build = if actions_sha256.is_some() {
+        // The native runner checked build-info. Never execute a downloaded artifact on the signing host.
+        let name = server.file_name().and_then(|s| s.to_str());
+        let target = [ServerTarget::WindowsX64, ServerTarget::LinuxX64]
+            .into_iter()
+            .find(|t| t.asset() == name)
+            .ok_or_else(|| anyhow!("无法识别 Actions 服务端资产名"))?;
+        ServerBuild { target, ..local }
+    } else {
+        let actual = build_info(server)?;
+        ensure!(actual == local, "请使用同版本的维护工具签名正式构建");
+        actual
+    };
     ensure!(
-        build == ServerBuild::local() && pigeon_releases::version(&build.release).is_some(),
-        "请使用同版本的维护工具签名正式构建"
+        pigeon_releases::version(&build.release).is_some(),
+        "仅支持正式版"
     );
-    let name = local_asset()?;
+    let name = build
+        .target
+        .asset()
+        .ok_or_else(|| anyhow!("不支持的平台"))?;
     let pair = keypair(&fs::read(key)?)?;
     new_directory(out)?;
     let file = out.join(name);
@@ -99,6 +120,10 @@ pub(super) fn sign(server: &Path, key: &Path, out: &Path) -> Result<()> {
         sha256: hash(&file)?,
         signature: String::new(),
     };
+    ensure!(
+        actions_sha256.is_none_or(|digest| digest == manifest.sha256),
+        "与 Actions 构建摘要不符"
+    );
     manifest.signature = hex::encode(pair.sign(&manifest.message()?).as_ref());
     fs::write(
         out.join(format!("{name}.update.json")),
@@ -177,6 +202,41 @@ pub(super) async fn stage(trust: &Trust, current: &ServerBuild, out: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actions_signing_requires_the_named_artifact_and_its_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("key");
+        keygen(&key)?;
+        let trust = Trust {
+            version: ServerBuild::local().release,
+            public_key: hex::encode(keypair(&fs::read(&key)?)?.public_key()),
+        };
+        let invalid = dir.path().join("bad");
+        assert!(sign(&key, &key, &invalid, Some(&hash(&key)?)).is_err());
+        for target in [ServerTarget::WindowsX64, ServerTarget::LinuxX64] {
+            let name = target.asset().unwrap();
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"server")?;
+            let out = dir.path().join(format!("{name}.dist"));
+            let bad = dir.path().join(format!("{name}.bad"));
+            assert!(sign(&exe, &key, &bad, Some(&"00".repeat(32))).is_err());
+            assert!(!bad.join(format!("{name}.update.json")).exists());
+            sign(&exe, &key, &out, Some(&hash(&exe)?))?;
+            let old = ServerBuild {
+                release: "0.0.0".into(),
+                target,
+                ..ServerBuild::local()
+            };
+            verify(
+                &trust,
+                &old,
+                &out.join(name),
+                &out.join(format!("{name}.update.json")),
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn signed_install_is_pinned_to_key_release_protocol_platform_and_content() -> Result<()> {
         let dir = tempfile::tempdir()?;

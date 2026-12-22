@@ -49,12 +49,15 @@ enum Action {
         #[arg(long)]
         key: PathBuf,
     },
-    /// 仅供发布者打包当前平台的可信构建
+    /// 仅供发布者打包可信构建
     Sign {
         #[arg(long)]
         server: PathBuf,
         #[arg(long)]
         key: PathBuf,
+        /// 签署已在 Actions 验证的异平台资产，须提供独立核对的 SHA-256
+        #[arg(long)]
+        actions_sha256: Option<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -176,7 +179,12 @@ async fn main() -> Result<()> {
         Action::Apply(options) => maintenance::upgrade(options, true)?,
         Action::Rollback { backup, out } => maintenance::rollback(&backup, &out)?,
         Action::Keygen { key } => bundle::keygen(&key)?,
-        Action::Sign { server, key, out } => bundle::sign(&server, &key, &out)?,
+        Action::Sign {
+            server,
+            key,
+            out,
+            actions_sha256,
+        } => bundle::sign(&server, &key, &out, actions_sha256.as_deref())?,
     }
     Ok(())
 }

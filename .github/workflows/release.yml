@@ -1,0 +1,88 @@
+name: Release
+run-name: ${{ inputs.phase }} ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable version tag (vX.Y.Z)
+        required: true
+        type: string
+      phase:
+        description: Build a draft or verify and publish a signed draft
+        type: choice
+        options: [build, publish]
+        default: build
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag }}
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      # This repository uses SHA-256 Git objects. Initialize the correct object format explicitly.
+      - name: Check out the dispatched commit
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build and check native binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc -Vv
+          $packages = @('-p', 'pigeon-server', '-p', 'pigeon-update')
+          if ($IsWindows) { $packages += @('-p', 'pigeon-desktop') }
+          cargo build --locked --release @packages
+          python scripts/release.py package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  release:
+    needs: build
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      ((inputs.phase == 'build' && needs.build.result == 'success') || inputs.phase == 'publish')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the dispatched commit
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - if: inputs.phase == 'build'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create draft or verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PHASE: ${{ inputs.phase }}
+        run: python3 scripts/release.py "$PHASE"

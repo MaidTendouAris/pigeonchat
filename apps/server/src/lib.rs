@@ -286,6 +286,7 @@ struct Credentials {
     tools: bool,
     files: bool,
     channel_media: bool,
+    r2_sha256: bool,
     password: Option<String>,
     initial_channel: Option<ChannelId>,
 }
@@ -303,6 +304,7 @@ async fn authenticate(
         tools,
         files,
         channel_media,
+        r2_sha256,
     } = receive(input).await?
     else {
         bail!("缺少协议版本")
@@ -358,6 +360,7 @@ async fn authenticate(
         tools,
         files,
         channel_media,
+        r2_sha256,
         initial_channel,
     })
 }

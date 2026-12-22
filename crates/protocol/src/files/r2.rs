@@ -39,6 +39,14 @@ impl Default for R2Settings {
     }
 }
 
+/// R2 uses a Base64-encoded binary digest, while attachment cards use hex.
+pub fn r2_checksum(sha256: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(sha256, &mut bytes).ok()?;
+    Some(STANDARD.encode(bytes))
+}
+
 pub fn r2_host(host: &str) -> bool {
     let Some(account) = host.strip_suffix(".r2.cloudflarestorage.com") else {
         return false;

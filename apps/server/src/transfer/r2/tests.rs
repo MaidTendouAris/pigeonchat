@@ -103,6 +103,7 @@ fn cloud_retention_reopens_with_only_checksum_or_opt_in_body() -> Result<()> {
             keep_local,
             verified: Arc::new(AtomicBool::new(true)),
             deadline: 90,
+            checksum: true,
             revision: 0,
         };
         v.commit(id, &p, Some(&obj))?;

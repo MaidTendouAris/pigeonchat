@@ -51,7 +51,8 @@ pub(crate) struct Files {
     preview_order: VecDeque<Uuid>,
     pub(crate) preview_dims: HashMap<Uuid, (u32, u32)>,
     queue: VecDeque<Uuid>,
-    auto: Option<Uuid>,
+    auto: HashSet<Uuid>,
+    decoding: HashSet<Uuid>,
     attempts: HashSet<Uuid>,
     pub(crate) view_after: Option<Uuid>,
     auto_bytes: u64,
@@ -78,15 +79,55 @@ impl Files {
             .filter(|_| self.progress.get(&id).is_some_and(|p| p.saved))
             .or_else(|| self.sources.get(&id))
     }
+    fn next_preview(&mut self, room: Option<i64>) -> Option<Uuid> {
+        // Let a second item resolve its cache or start downloading while the
+        // first waits for R2. Respect smaller owner limits and the byte budget.
+        let parallel = self
+            .policy
+            .as_ref()
+            .map_or(1, |p| p.downloads_max.clamp(1, 2)) as usize;
+        while self.auto.len() < parallel
+            && let Some(id) = self.queue.pop_front()
+        {
+            let Some(c) = self.cards.get(&id) else {
+                continue;
+            };
+            if !preview_candidate(c, &self.policy)
+                || c.file.target.room() != room
+                || self.targets.contains_key(&id)
+                || self.tickets.contains_key(&id)
+                || self.temporary.len() >= 20
+                || !self.attempts.insert(id)
+            {
+                continue;
+            }
+            self.auto.insert(id);
+            return Some(id);
+        }
+        None
+    }
+    fn preview_source(&self, id: Uuid) -> Option<&PathBuf> {
+        let (offer, path) = if let Some(draft) = self.drafts.iter().find(|d| d.file.id == id) {
+            (&draft.file, &draft.path)
+        } else {
+            let card = self.cards.get(&id)?;
+            if card.unavailable.is_some() {
+                return None;
+            }
+            (&card.file, self.local_media(id)?)
+        };
+        (matches!(media(&offer.name), Media::Image | Media::Video)
+            && self.policy.as_ref()?.previews_for(offer))
+        .then_some(path)
+    }
     pub(crate) fn preview_failed(&mut self, id: Uuid, message: &str) -> bool {
         if self.view_after == Some(id) {
             self.view_after = None;
         }
-        if self.auto != Some(id) {
+        if !self.auto.remove(&id) {
             return false;
         }
         self.states.insert(id, message.to_owned());
-        self.auto = None;
         self.targets.remove(&id);
         self.temporary.remove(&id);
         true
@@ -101,9 +142,7 @@ impl Files {
             self.targets.remove(&id);
             self.progress.remove(&id);
         }
-        if self.auto == Some(id) {
-            self.auto = None;
-        }
+        self.auto.remove(&id);
         if self.view_after == Some(id) {
             self.view_after = None;
         }
@@ -476,17 +515,20 @@ impl Workspace {
     }
     pub fn switch_room_files(&mut self) {
         let room = self.text_room();
-        if let Some(id) = self.files.auto
-            && self
+        for id in self.files.auto.iter().copied().collect::<Vec<_>>() {
+            if self
                 .files
                 .cards
                 .get(&id)
-                .is_none_or(|c| c.file.target.room() != room)
-        {
+                .is_some_and(|c| c.file.target.room() == room)
+            {
+                continue;
+            }
+            self.cache.cancel_media(id);
             if let Some(&ticket) = self.files.tickets.get(&id) {
                 self.file_request(FileRequest::Cancel { ticket });
             }
-            self.files.auto = None;
+            self.files.auto.remove(&id);
             self.files.attempts.remove(&id);
             if self.files.temporary.remove(&id).is_some() {
                 self.files.temp_order.retain(|x| *x != id);
@@ -543,7 +585,7 @@ impl Workspace {
             })
             .collect();
         for id in expired {
-            if self.files.auto == Some(id)
+            if self.files.auto.contains(&id)
                 && let Some(&ticket) = self.files.tickets.get(&id)
             {
                 self.file_request(FileRequest::Cancel { ticket });
@@ -746,7 +788,7 @@ impl Workspace {
                 if !policy.enabled {
                     self.files.queue.clear();
                     self.files.attempts.clear();
-                    self.files.auto = None;
+                    self.files.auto.clear();
                     self.files.view_after = None;
                 }
                 if !policy.channel {
@@ -916,9 +958,9 @@ impl Workspace {
                 {
                     return;
                 }
-                if ended && self.files.auto == Some(id) {
+                if ended && self.files.auto.contains(&id) {
                     if success {
-                        self.files.auto = None;
+                        self.files.auto.remove(&id);
                     } else {
                         self.files.preview_failed(id, &text);
                     }
@@ -1158,26 +1200,15 @@ impl Workspace {
                     }
                     let mut file =
                         describe(&path, target.clone(), Route::Direct, String::new()).await?;
-                    let thumb = if preview
+                    // Read the image header for layout, but never make the
+                    // Send button wait on bitmap scaling or the video decoder.
+                    let thumb = preview
                         && matches!(kind, Media::Image | Media::Video)
-                        && previewable(&file)
-                    {
-                        thumbnail(path.clone()).await
+                        && previewable(&file);
+                    let dims = if matches!(kind, Media::Image) {
+                        image::image_dimensions(&path).ok()
                     } else {
                         None
-                    };
-                    let dims = match kind {
-                        Media::Image => image::image_dimensions(&path).ok().or_else(|| {
-                            thumb.as_ref().map(|t| {
-                                let d = t.size(0);
-                                (d.width.0.max(1) as u32, d.height.0.max(1) as u32)
-                            })
-                        }),
-                        Media::Video => thumb.as_ref().map(|t| {
-                            let d = t.size(0);
-                            (d.width.0.max(1) as u32, d.height.0.max(1) as u32)
-                        }),
-                        _ => None,
                     };
                     if let Some((w, h)) = dims
                         && (1..=65535).contains(&w)
@@ -1214,15 +1245,8 @@ impl Workspace {
                             if let Some(t) = temp {
                                 this.files.screens.push(t);
                             }
-                            if let Some(t) = thumb
-                                && this
-                                    .files
-                                    .policy
-                                    .as_ref()
-                                    .is_some_and(|p| p.previews_for(&draft.file))
-                            {
-                                let room = this.text_room();
-                                this.files.cache_preview(draft.file.id, t, room);
+                            if thumb {
+                                this.files.to_preview.push(draft.file.id);
                             }
                             this.files.drafts.push(draft);
                         }
@@ -1506,8 +1530,7 @@ impl Workspace {
             }
             self.show_preview(id, w, cx);
         }
-        if self.files.auto.is_some()
-            || self.files.queue.is_empty()
+        if self.files.queue.is_empty()
             || self.files.control.is_none()
             || self.panel != crate::workspace::Panel::Chat
             || self.text_room().is_none()
@@ -1515,33 +1538,17 @@ impl Workspace {
         {
             return;
         }
-        while let Some(id) = self.files.queue.pop_front() {
-            let Some(c) = self.files.cards.get(&id) else {
-                continue;
-            };
-            if !preview_candidate(c, &self.files.policy)
-                || c.file.target.room() != self.text_room()
-                || self.files.targets.contains_key(&id)
-                || self.files.tickets.contains_key(&id)
-                || self.files.temporary.len() >= 20
-                || !self.files.attempts.insert(id)
-            {
-                continue;
-            }
-            self.files.auto = Some(id);
+        let room = self.text_room();
+        while let Some(id) = self.files.next_preview(room) {
             if !self.lookup_media(id) {
                 self.restore_preview(id, None);
             }
             cx.notify();
-            break;
         }
     }
 
     pub(crate) fn restore_preview(&mut self, id: Uuid, dir: Option<tempfile::TempDir>) {
-        let auto = self.files.auto == Some(id);
-        if auto {
-            self.files.auto = None;
-        }
+        let auto = self.files.auto.remove(&id);
         if !auto && self.files.view_after != Some(id) {
             return;
         }
@@ -1593,12 +1600,12 @@ impl Workspace {
                 return;
             }
             self.files.auto_bytes += total;
-            self.files.auto = Some(id);
+            self.files.auto.insert(id);
         }
         self.receive_preview(id);
         if !self.files.targets.contains_key(&id) {
             if auto {
-                self.files.auto = None;
+                self.files.auto.remove(&id);
             }
             if self.files.view_after == Some(id) {
                 self.files.view_after = None;
@@ -1623,7 +1630,7 @@ impl Workspace {
                 .iter()
                 .copied()
                 .find(|id| {
-                    self.files.auto != Some(*id)
+                    !self.files.auto.contains(id)
                         && self.files.view_after != Some(*id)
                         && !self.files.tickets.contains_key(id)
                         && self
@@ -1634,7 +1641,7 @@ impl Workspace {
                 })
                 .or_else(|| {
                     self.files.temporary.keys().copied().find(|id| {
-                        self.files.auto != Some(*id)
+                        !self.files.auto.contains(id)
                             && self.files.view_after != Some(*id)
                             && !self.files.tickets.contains_key(id)
                             && self
@@ -1691,15 +1698,10 @@ impl Workspace {
         }
     }
     fn show_preview(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.files.local_media(id).cloned() else {
+        let Some(path) = self.files.preview_source(id).cloned() else {
             return;
         };
-        if self
-            .files
-            .cards
-            .get(&id)
-            .is_none_or(|c| !matches!(media(&c.file.name), Media::Image | Media::Video))
-        {
+        if !self.files.decoding.insert(id) {
             return;
         }
         let scope = self.file_scope();
@@ -1707,23 +1709,26 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let preview = job.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if this.file_scope() == scope
-                    && this.files.local_media(id) == Some(&path)
-                    && this.files.cards.get(&id).is_some_and(|c| {
-                        c.unavailable.is_none()
-                            && this
-                                .files
-                                .policy
-                                .as_ref()
-                                .is_some_and(|p| p.previews_for(&c.file))
-                    })
-                {
+                if this.file_scope() != scope {
+                    return;
+                }
+                this.files.decoding.remove(&id);
+                if this.files.preview_source(id) == Some(&path) {
                     if let Ok(Some(image)) = preview {
                         let dims = image.size(0);
                         let (w_px, h_px) =
                             (dims.width.0.max(1) as u32, dims.height.0.max(1) as u32);
                         let room = this.text_room();
                         this.files.cache_preview(id, image, room);
+                        if let Some(draft) = this.files.drafts.iter_mut().find(|d| d.file.id == id)
+                        {
+                            if draft.file.width.is_none() {
+                                draft.file.width = Some(w_px);
+                                draft.file.height = Some(h_px);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         this.persist_media_dims(id, w_px, h_px);
                         if this.scrolling.is_following_bottom("messages") {
                             this.smooth_jump_to_bottom();
@@ -1799,7 +1804,7 @@ impl Workspace {
             self.open_media(id, cx);
             return;
         }
-        if self.files.tickets.contains_key(&id) || self.files.auto == Some(id) {
+        if self.files.tickets.contains_key(&id) || self.files.auto.contains(&id) {
             self.files.view_after = Some(id);
             return;
         }
@@ -1960,7 +1965,7 @@ impl Workspace {
                 };
                 let loading = staging
                     || active.is_some()
-                    || self.files.auto == Some(id)
+                    || self.files.auto.contains(&id)
                     || self.files.queue.contains(&id)
                     || self.cache.looking.contains_key(&id);
                 let quick = stored
@@ -2103,7 +2108,7 @@ impl Workspace {
                             || (!local
                                 && !staging
                                 && active.is_none()
-                                && self.files.auto != Some(id))
+                                && !self.files.auto.contains(&id))
                             || self
                                 .files
                                 .progress
@@ -2716,9 +2721,8 @@ impl Workspace {
 mod progress_tests {
     use super::{Progress, Uuid, auto_candidate, progress_line};
     use pigeon_protocol::files::*;
-    #[test]
-    fn media_auto_download_requires_a_published_stored_room_file_within_budget() {
-        let mut card = Card {
+    fn preview_fixture() -> (Card, Policy) {
+        let card = Card {
             file: Offer {
                 id: Uuid::new_v4(),
                 name: "x.gif".into(),
@@ -2736,7 +2740,7 @@ mod progress_tests {
             expires: i64::MAX,
             unavailable: None,
         };
-        let mut p = Policy {
+        let p = Policy {
             enabled: true,
             channel_media: Some(ChannelMedia {
                 images: true,
@@ -2746,6 +2750,37 @@ mod progress_tests {
             }),
             ..Default::default()
         };
+        (card, p)
+    }
+    #[test]
+    fn previews_overlap_without_exceeding_policy_and_release_independently() {
+        for limit in [1, 2, 5] {
+            let (mut card, mut policy) = preview_fixture();
+            policy.downloads_max = limit;
+            let mut files = super::Files {
+                policy: Some(policy),
+                ..Default::default()
+            };
+            for _ in 0..4 {
+                card.file.id = Uuid::new_v4();
+                files.cards.insert(card.file.id, card.clone());
+                files.queue.push_back(card.file.id);
+            }
+            let first = files.next_preview(Some(3)).unwrap();
+            let second = files.next_preview(Some(3));
+            assert_eq!(second.is_some(), limit >= 2);
+            assert_eq!(files.next_preview(Some(3)), None);
+            assert!(files.preview_failed(first, "test"));
+            assert!(files.next_preview(Some(3)).is_some());
+            if let Some(id) = second {
+                assert!(files.auto.contains(&id));
+            }
+            assert_eq!(files.auto.len(), limit.min(2) as usize);
+        }
+    }
+    #[test]
+    fn media_auto_download_requires_a_published_stored_room_file_within_budget() {
+        let (mut card, mut p) = preview_fixture();
         let allowed = |c: &Card, policy: &Policy| auto_candidate(c, &Some(policy.clone()));
         assert!(allowed(&card, &p));
         card.expires = 0;

@@ -110,6 +110,7 @@ struct Session {
     tools: bool,
     files: bool,
     channel_media: bool,
+    r2_sha256: bool,
     priority: bool,
     commander: bool,
     targets: WhisperTargets,
@@ -231,6 +232,7 @@ impl Community {
             tools,
             files,
             channel_media,
+            r2_sha256,
             password: _,
         } = credentials;
         ensure!(
@@ -295,6 +297,7 @@ impl Community {
                 tools,
                 files,
                 channel_media,
+                r2_sha256,
                 priority: false,
                 commander: false,
                 targets: WhisperTargets::default(),
@@ -2129,6 +2132,7 @@ impl Community {
                         reading: s.reading,
                         files: s.files,
                         channel_media: s.channel_media,
+                        r2_sha256: s.r2_sha256,
                         name: s.user.name.clone(),
                         role,
                         room,

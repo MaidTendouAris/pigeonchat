@@ -9,12 +9,20 @@ fn mac(key: &[u8], value: &str) -> hmac::Tag {
 
 impl Config {
     pub(super) fn sign(&self, method: &str, key: &str, size: u64, ttl: u32) -> R2Url {
+        self.sign_checked(method, key, size, ttl, None, false)
+    }
+    pub(super) fn sign_checked(
+        &self,
+        method: &str,
+        key: &str,
+        size: u64,
+        ttl: u32,
+        checksum: Option<&str>,
+        probe: bool,
+    ) -> R2Url {
         let time = (chrono::Utc::now() + chrono::Duration::seconds(self.skew))
             .format("%Y%m%dT%H%M%SZ")
             .to_string();
-        self.sign_at(method, key, size, ttl, &time)
-    }
-    fn sign_at(&self, method: &str, key: &str, size: u64, ttl: u32, time: &str) -> R2Url {
         let day = &time[..8];
         let cfg = &self.settings;
         let host = &cfg.endpoint;
@@ -25,7 +33,21 @@ impl Config {
         };
         let scope = format!("{day}/auto/s3/aws4_request");
         let credential = format!("{}%2F{}", self.keys.access_key, scope.replace('/', "%2F"));
-        let (names, headers) = if method == "PUT" {
+        let (names, headers) = if probe {
+            debug_assert_eq!(method, "GET");
+            (
+                "host;range;x-amz-checksum-mode",
+                format!("host:{host}\nrange:bytes=0-0\nx-amz-checksum-mode:ENABLED\n"),
+            )
+        } else if let Some(sum) = checksum {
+            debug_assert_eq!(method, "PUT");
+            (
+                "content-length;host;if-none-match;x-amz-checksum-sha256",
+                format!(
+                    "content-length:{size}\nhost:{host}\nif-none-match:*\nx-amz-checksum-sha256:{sum}\n"
+                ),
+            )
+        } else if method == "PUT" {
             (
                 "content-length;host;if-none-match",
                 format!("content-length:{size}\nhost:{host}\nif-none-match:*\n"),

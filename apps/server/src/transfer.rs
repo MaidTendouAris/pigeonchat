@@ -24,6 +24,7 @@ pub(crate) struct User {
     pub reading: Option<ChannelId>,
     pub files: bool,
     pub channel_media: bool,
+    pub r2_sha256: bool,
     pub name: String,
     pub role: Role,
     pub room: Option<ChannelId>,
@@ -1519,7 +1520,13 @@ impl Manager {
                     (t.route, t.up_id().unwrap_or(&t.receiver).to_owned()),
                     Instant::now(),
                 );
-                t.r2 = self.cloud.grant(&self.vault, t);
+                let checksum = t.route == Route::Upload
+                    && self
+                        .view
+                        .users
+                        .get(&t.card.sender)
+                        .is_some_and(|u| u.r2_sha256);
+                t.r2 = self.cloud.grant(&self.vault, t, checksum);
                 if t.route == Route::Download
                     && t.r2.is_none()
                     && self
