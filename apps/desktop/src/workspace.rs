@@ -183,6 +183,21 @@ pub struct PendingText {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceNoticeKind {
+    JoinedServer,
+    LeftServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceNotice {
+    pub id: u64,
+    pub channel: ChannelId,
+    pub member: String,
+    pub kind: VoiceNoticeKind,
+    pub at: i64,
+}
+
 #[derive(Clone)]
 pub enum FollowUp {
     SaveChannel,
@@ -264,6 +279,12 @@ pub struct Workspace {
     pub pokes: VecDeque<(String, String)>,
     pub(crate) cache: crate::cache::Cache,
     pub messages: HashMap<ChannelId, BTreeMap<i64, Message>>,
+    pub voice_notices: Vec<VoiceNotice>,
+    next_voice_notice_id: u64,
+    last_text_sound_id: HashMap<ChannelId, i64>,
+    pub(crate) tray: crate::tray::Tray,
+    pub(crate) hidden_to_tray: bool,
+    pub(crate) force_quit: bool,
     pub history_more: HashMap<ChannelId, bool>,
     pub search: crate::community::Search,
     pub read_announcement: String,
@@ -441,10 +462,18 @@ impl Workspace {
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_close
-                .update(cx, |this, _| {
-                    this.capture_main_window_bounds(window);
-                    this.flush_window_bounds();
-                    !this.updates.installing()
+                .update(cx, |this, cx| {
+                    if !this.hidden_to_tray {
+                        this.capture_main_window_bounds(window);
+                        this.flush_window_bounds();
+                    }
+                    if this.updates.installing() {
+                        return false;
+                    }
+                    if this.should_hide_on_close() && this.hide_to_tray(window, cx) {
+                        return false;
+                    }
+                    true
                 })
                 .unwrap_or(true)
         });
@@ -548,33 +577,51 @@ impl Workspace {
             }
         })
         .detach();
-        #[cfg(windows)]
         cx.on_app_quit(|this, _| {
-            this.overlay = Default::default();
+            #[cfg(windows)]
+            {
+                this.overlay = Default::default();
+            }
+            this.tray = Default::default();
             std::future::ready(())
         })
         .detach();
+        let tray = crate::tray::Tray::new(window, crate::i18n::english());
         cx.spawn_in(window, async move |weak, cx| {
             let mut interval = 12;
             loop {
                 executor.timer(Duration::from_millis(interval)).await;
                 if weak
                     .update_in(cx, |this, window, cx| {
+                        let mut tray_show = false;
+                        while let Some(event) = this.tray.poll() {
+                            match event {
+                                crate::tray::TrayEvent::Show => tray_show = true,
+                                crate::tray::TrayEvent::Quit => {
+                                    this.quit_from_tray(window, cx);
+                                    return;
+                                }
+                            }
+                        }
+                        if tray_show {
+                            this.restore_from_tray(window, cx);
+                        }
                         interval = if this.link.is_some() { 12 } else { 60 };
                         let control_waiting =
                             this.link.as_ref().is_some_and(|l| !l.events.is_empty());
                         let previous = control_waiting.then(|| this.chat_key()).flatten();
                         let default_nickname = control_waiting.then(|| this.profile.name.clone());
+                        let window_active = !this.hidden_to_tray && window.is_window_active();
                         #[cfg(windows)]
                         this.overlay.prepare(
                             this.profile.preferences.overlay,
                             (this.snapshot.is_some()
                                 || this.profile.preferences.overlay.show_performance())
-                                && !window.is_window_active(),
+                                && !window_active,
                             control_waiting,
                         );
-                        let refocused = !this.focused && window.is_window_active();
-                        this.focused = window.is_window_active();
+                        let refocused = !this.focused && window_active;
+                        this.focused = window_active;
                         let changed = this.poll(control_waiting) || refocused;
                         this.flush_subwindow_closes(cx);
                         this.acknowledge_visible();
@@ -673,6 +720,12 @@ impl Workspace {
             focused: true,
             pokes: VecDeque::new(),
             messages: HashMap::new(),
+            voice_notices: Vec::new(),
+            next_voice_notice_id: 0,
+            last_text_sound_id: HashMap::new(),
+            tray,
+            hidden_to_tray: false,
+            force_quit: false,
             history_more: HashMap::new(),
             search: Default::default(),
             read_announcement: String::new(),
@@ -1047,6 +1100,7 @@ impl Workspace {
         let room_changed = was_offline || previous_room != state.room;
         let current = state.room;
         if room_changed {
+            self.voice_notices.clear();
             if self.text_room().is_none() {
                 self.search = Default::default();
             }
@@ -1086,7 +1140,7 @@ impl Workspace {
         }
         if !state.chat.voice {
             #[cfg(windows)]
-            self.overlay.clear_messages();
+            self.overlay.clear_channel_messages();
         }
         self.history_more.retain(|room, _| available.contains(room));
         self.pending
@@ -1228,18 +1282,43 @@ impl Workspace {
     pub(crate) fn control(&mut self, frame: ServerFrame) {
         match frame {
             ServerFrame::TextState { state } => {
-                if let Some(item) = self
-                    .snapshot
-                    .as_mut()
-                    .and_then(|s| s.unread.iter_mut().find(|v| v.channel == state.channel))
-                {
-                    let trim = item.oldest != state.oldest || state.latest < item.latest;
-                    *item = state;
+                let mut new_unread = false;
+                let mut trim = false;
+                let mut updated = false;
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    if let Some(item) = snapshot
+                        .unread
+                        .iter_mut()
+                        .find(|v| v.channel == state.channel)
+                    {
+                        new_unread = state.latest > item.latest && state.unread > item.unread;
+                        trim = item.oldest != state.oldest || state.latest < item.latest;
+                        *item = state;
+                        updated = true;
+                    } else if snapshot
+                        .channels
+                        .iter()
+                        .any(|c| c.channel.id == state.channel && c.channel.text_only && c.can_join)
+                    {
+                        new_unread = state.latest > 0 && state.unread > 0;
+                        snapshot.unread.push(state);
+                        updated = true;
+                    }
+                }
+                if updated {
                     if trim {
                         let states = self.snapshot.as_ref().unwrap().unread.clone();
                         self.prune_cache(&states);
                     }
                     self.apply_retention(state);
+                    if new_unread
+                        && self.last_text_sound_id.get(&state.channel) != Some(&state.latest)
+                    {
+                        self.last_text_sound_id.insert(state.channel, state.latest);
+                        if self.profile.preferences.notifications.channel_messages {
+                            self.play_sound(Sound::ChannelMessage);
+                        }
+                    }
                 }
             }
             ServerFrame::Files { event } => self.file_event(*event),
@@ -1313,6 +1392,10 @@ impl Workspace {
                         &message.text,
                     );
                 }
+                let is_text_channel = state
+                    .channels
+                    .iter()
+                    .any(|c| c.channel.id == message.channel && c.channel.text_only);
                 let mention = incoming
                     && self.profile.preferences.notifications.mentions
                     && state
@@ -1332,7 +1415,15 @@ impl Workspace {
                         .note_live_message(client_id, self.profile.preferences.page_animations);
                 }
                 if mention {
+                    if is_text_channel {
+                        self.last_text_sound_id.insert(room, message_id);
+                    }
                     self.play_sound(Sound::Mention);
+                } else if incoming && is_text_channel {
+                    self.last_text_sound_id.insert(room, message_id);
+                    if self.profile.preferences.notifications.channel_messages {
+                        self.play_sound(Sound::ChannelMessage);
+                    }
                 }
                 if newest && self.private_active.is_none() && self.selected == Some(room) {
                     self.incoming_line();
@@ -1689,7 +1780,43 @@ impl Workspace {
                     }
                 }
             }
-            ServerFrame::Presence { event, in_channel } => {
+            ServerFrame::Presence {
+                event,
+                in_channel,
+                member,
+            } => {
+                if matches!(event, Presence::ServerJoined | Presence::ServerLeft)
+                    && let Some(voice_room) = self.current_room()
+                    && let Some(name) = member.filter(|n| !n.trim().is_empty())
+                {
+                    let kind = match event {
+                        Presence::ServerJoined => VoiceNoticeKind::JoinedServer,
+                        _ => VoiceNoticeKind::LeftServer,
+                    };
+                    self.next_voice_notice_id = self.next_voice_notice_id.wrapping_add(1).max(1);
+                    if self.voice_notices.len() >= 200 {
+                        self.voice_notices.remove(0);
+                    }
+                    self.voice_notices.push(VoiceNotice {
+                        id: self.next_voice_notice_id,
+                        channel: voice_room,
+                        member: name.clone(),
+                        kind,
+                        at: chrono::Utc::now().timestamp(),
+                    });
+                    #[cfg(windows)]
+                    {
+                        let action_text = match kind {
+                            VoiceNoticeKind::JoinedServer => crate::i18n::tr("加入了服务器"),
+                            VoiceNoticeKind::LeftServer => crate::i18n::tr("离开了服务器"),
+                        };
+                        self.overlay
+                            .message(crate::overlay::Kind::Notice, &name, action_text);
+                    }
+                    if self.private_active.is_none() && self.selected == Some(voice_room) {
+                        self.incoming_line();
+                    }
+                }
                 let event = if in_channel && !self.profile.preferences.notifications.peer_server {
                     match event {
                         Presence::ServerJoined => Presence::ChannelJoined,
@@ -1763,7 +1890,66 @@ impl Workspace {
         }
     }
 
-    fn play_sound(&self, sound: Sound) {
+    pub(crate) fn should_hide_on_close(&self) -> bool {
+        !self.force_quit && !self.updates.installing() && self.profile.preferences.close_to_tray
+    }
+
+    pub(crate) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !crate::tray::hide_window(window) {
+            return false;
+        }
+        self.hidden_to_tray = true;
+        self.focused = false;
+        self.audio_hover.close();
+        self.audio.set_ptt(self.key(), false);
+        self.audio.set_whisper(false);
+        let subwindows: Vec<_> = self.subwindows.values().copied().collect();
+        if !subwindows.is_empty() {
+            cx.defer(move |cx| {
+                for handle in subwindows {
+                    let _ = handle.update(cx, |_, sub_win, _| {
+                        crate::tray::hide_window(sub_win);
+                    });
+                }
+            });
+        }
+        true
+    }
+
+    pub(crate) fn restore_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden_to_tray = false;
+        crate::tray::show_window(window);
+        window.activate_window();
+        let subwindows: Vec<_> = self.subwindows.values().copied().collect();
+        if !subwindows.is_empty() {
+            cx.defer(move |cx| {
+                for handle in subwindows {
+                    let _ = handle.update(cx, |_, sub_win, _| {
+                        crate::tray::show_window(sub_win);
+                    });
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn quit_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.force_quit = true;
+        if !self.hidden_to_tray {
+            self.capture_main_window_bounds(window);
+        }
+        self.flush_window_bounds();
+        #[cfg(windows)]
+        {
+            self.overlay = Default::default();
+        }
+        self.tray = Default::default();
+        self.disconnect(window, cx);
+        window.remove_window();
+        cx.quit();
+    }
+
+    pub(crate) fn play_sound(&self, sound: Sound) {
         let settings = &self.profile.preferences.notifications;
         if settings.enabled && settings.volume > 0 && !self.deafened {
             self.audio.play_sound(sound, settings.volume);
@@ -1785,6 +1971,8 @@ impl Workspace {
         self.channel_drop = None;
         self.read_pending = None;
         self.messages.clear();
+        self.voice_notices.clear();
+        self.last_text_sound_id.clear();
         self.history_more.clear();
         self.reply_to.clear();
         self.recalled_drafts.clear();

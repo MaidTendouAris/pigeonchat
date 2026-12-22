@@ -24,7 +24,7 @@ use gpui_kit::{
 use pigeon_protocol::{
     ChannelId, ChannelLifetime, Command, MemberId, Role, TrafficStats, files::FileRequest,
 };
-use server_settings::{FileTab, ServerSection};
+use server_settings::{FileTab, NumericInputs, ServerSection};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -209,7 +209,6 @@ pub(super) struct SubWindowInputs {
     member_volume: Option<Entity<menus::MemberVolume>>,
     pub(super) owner: Option<Entity<InputState>>,
     pub(super) new_server_password: Option<Entity<InputState>>,
-    pub(super) file_value: Option<Entity<InputState>>,
     pub(super) file_subject: Option<Entity<InputState>>,
     pub(super) channel_name: Option<Entity<InputState>>,
     pub(super) topic: Option<Entity<InputState>>,
@@ -235,6 +234,7 @@ pub struct SubWindow {
     focus: FocusHandle,
     pub(super) server_section: ServerSection,
     pub(super) file_tab: FileTab,
+    numeric: NumericInputs,
     member_stats_tab: MemberStatsTab,
     _member_poll: Option<Task<()>>,
     r2: Option<r2::Form>,
@@ -377,7 +377,6 @@ impl SubWindow {
                     true,
                 );
                 let pw = sub_input(window, cx, crate::i18n::tr("输入新服务器密码"), "", true);
-                let file_value = sub_input(window, cx, crate::i18n::tr("输入正整数"), "", false);
                 let file_subject = sub_input(
                     window,
                     cx,
@@ -413,24 +412,8 @@ impl SubWindow {
                     }
                 })
                 .detach();
-                cx.subscribe_in(&file_value, window, |this, input, event, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        let raw = input.read(cx).value().trim().to_owned();
-                        this.update_ws(cx, |ws, _| {
-                            let Some(key) = ws.files.limit else { return };
-                            if let Ok(n) = raw.parse::<u32>() {
-                                server_settings::set_policy_key(ws, key, n.into());
-                                ws.files.limit = None;
-                            } else {
-                                ws.form_error(crate::i18n::tr("请输入正整数").into());
-                            }
-                        });
-                    }
-                })
-                .detach();
                 inputs.owner = Some(owner);
                 inputs.new_server_password = Some(pw);
-                inputs.file_value = Some(file_value);
                 inputs.file_subject = Some(file_subject);
             }
             SubWindowKind::ChannelEditor => {
@@ -635,6 +618,7 @@ impl SubWindow {
             focus,
             server_section: ServerSection::default(),
             file_tab,
+            numeric: NumericInputs::default(),
             member_stats_tab: MemberStatsTab::default(),
             _member_poll,
             r2: None,
@@ -663,6 +647,9 @@ impl SubWindow {
     }
 
     fn sync_revisions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.kind, SubWindowKind::ServerSettings) {
+            self.sync_server_numeric_inputs(window, cx);
+        }
         if self.file_tab == FileTab::R2 {
             self.sync_r2(window, cx);
         } else {

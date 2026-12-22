@@ -13,6 +13,7 @@ pub enum Sound {
     Poke,
     Direct,
     Mention,
+    ChannelMessage,
     VoiceRequest,
     Whisper,
     MicOff,
@@ -60,7 +61,7 @@ const fn note(midi: u8, start_ms: u16, length_ms: u16, velocity: u8) -> MidiNote
 }
 
 impl Sound {
-    const COUNT: usize = 13;
+    const COUNT: usize = 14;
 
     const fn index(self) -> usize {
         match self {
@@ -71,12 +72,13 @@ impl Sound {
             Self::Poke => 4,
             Self::Direct => 5,
             Self::Mention => 6,
-            Self::VoiceRequest => 7,
-            Self::Whisper => 8,
-            Self::MicOff => 9,
-            Self::MicOn => 10,
-            Self::Announcement => 11,
-            Self::OutputTest => 12,
+            Self::ChannelMessage => 7,
+            Self::VoiceRequest => 8,
+            Self::Whisper => 9,
+            Self::MicOff => 10,
+            Self::MicOn => 11,
+            Self::Announcement => 12,
+            Self::OutputTest => 13,
         }
     }
 
@@ -184,6 +186,18 @@ impl Sound {
                     ]
                 },
             },
+            Self::ChannelMessage => CueScore {
+                instrument: Instrument::WaterPluck,
+                target_peak: 0.168,
+                room_mix: 0.11,
+                tail_ms: 20,
+                notes: const {
+                    &[
+                        note(74, 0, 125, 76),  // D5 gentle onset
+                        note(79, 44, 175, 92), // G5 soft channel pop
+                    ]
+                },
+            },
             Self::VoiceRequest => CueScore {
                 instrument: Instrument::Vibraphone,
                 target_peak: 0.198,
@@ -286,6 +300,7 @@ impl Sound {
             Self::Poke,
             Self::Direct,
             Self::Mention,
+            Self::ChannelMessage,
             Self::VoiceRequest,
             Self::Whisper,
             Self::MicOff,
@@ -989,7 +1004,7 @@ impl SoundPlayer {
 mod tests {
     use super::*;
 
-    const EVENT_SOUNDS: [Sound; 12] = [
+    const EVENT_SOUNDS: [Sound; 13] = [
         Sound::ServerJoined,
         Sound::ServerLeft,
         Sound::ChannelJoined,
@@ -997,6 +1012,7 @@ mod tests {
         Sound::Poke,
         Sound::Direct,
         Sound::Mention,
+        Sound::ChannelMessage,
         Sound::VoiceRequest,
         Sound::Whisper,
         Sound::MicOff,
@@ -1004,7 +1020,7 @@ mod tests {
         Sound::Announcement,
     ];
 
-    const ALL_SOUNDS: [(Sound, &str); 13] = [
+    const ALL_SOUNDS: [(Sound, &str); 14] = [
         (Sound::ServerJoined, "01-server-joined"),
         (Sound::ServerLeft, "02-server-left"),
         (Sound::ChannelJoined, "03-channel-joined"),
@@ -1012,12 +1028,13 @@ mod tests {
         (Sound::Poke, "05-poke"),
         (Sound::Direct, "06-direct"),
         (Sound::Mention, "07-mention"),
-        (Sound::VoiceRequest, "08-voice-request"),
-        (Sound::Whisper, "09-whisper"),
-        (Sound::MicOff, "10-mic-off"),
-        (Sound::MicOn, "11-mic-on"),
-        (Sound::Announcement, "12-announcement"),
-        (Sound::OutputTest, "13-output-test"),
+        (Sound::ChannelMessage, "08-channel-message"),
+        (Sound::VoiceRequest, "09-voice-request"),
+        (Sound::Whisper, "10-whisper"),
+        (Sound::MicOff, "11-mic-off"),
+        (Sound::MicOn, "12-mic-on"),
+        (Sound::Announcement, "13-announcement"),
+        (Sound::OutputTest, "14-output-test"),
     ];
 
     impl Instrument {

@@ -900,6 +900,14 @@ impl Workspace {
                 |prefs| &mut prefs.mentions,
             ))
             .child(notification_switch(
+                "sounds-channel-messages",
+                crate::i18n::tr("文字频道新消息"),
+                prefs.channel_messages,
+                prefs.enabled,
+                cx,
+                |prefs| &mut prefs.channel_messages,
+            ))
+            .child(notification_switch(
                 "sounds-announcements",
                 crate::i18n::tr("服务器公告更新"),
                 prefs.announcements,
@@ -953,6 +961,7 @@ impl Workspace {
                         (Sound::Poke, crate::i18n::tr("戳一戳")),
                         (Sound::Direct, crate::i18n::tr("私聊")),
                         (Sound::Mention, crate::i18n::tr("提及")),
+                        (Sound::ChannelMessage, crate::i18n::tr("文字频道消息")),
                         (Sound::VoiceRequest, crate::i18n::tr("发言申请")),
                         (Sound::Whisper, crate::i18n::tr("定向喊话")),
                         (Sound::MicOff, crate::i18n::tr("关闭麦克风")),
@@ -1240,7 +1249,9 @@ impl Workspace {
                     .child(toggle(
                         "overlay-messages",
                         crate::i18n::tr("右下角 · 新消息"),
-                        crate::i18n::tr("只显示当前语音频道的文字，保留 6 秒，最多 3 条。"),
+                        crate::i18n::tr(
+                            "显示当前语音频道的文字消息与频道通知，保留 6 秒，最多 3 条。",
+                        ),
                         prefs.enabled,
                         |p| &mut p.messages,
                     ))
@@ -1403,6 +1414,7 @@ impl Workspace {
                 action(("language",i),label,if prefs.language==language {Look::Soft}else{Look::Outline},cx,move|this,w,cx|{
                     this.profile.preferences.language=language;
                     crate::i18n::apply(language);
+                    this.tray.set_english(crate::i18n::english());
                     this.relabel_inputs(w,cx);
                     this.persist();
                 }).small()
@@ -1451,6 +1463,33 @@ impl Workspace {
                             .checked(prefs.page_animations)
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.profile.preferences.page_animations = *checked;
+                                this.persist();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .gap_3()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .gap_1()
+                            .child(crate::i18n::tr("关闭窗口时最小化到系统托盘"))
+                            .child(secondary(crate::i18n::tr(
+                                "开启后点击关闭按钮将最小化到系统托盘并保持后台运行，右键托盘图标选择「退出」才会彻底关闭。",
+                            ))),
+                    )
+                    .child(
+                        Switch::new("close-to-tray")
+                            .accessibility_label(crate::i18n::tr("关闭窗口时最小化到系统托盘"))
+                            .checked(prefs.close_to_tray)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.profile.preferences.close_to_tray = *checked;
                                 this.persist();
                                 cx.notify();
                             })),

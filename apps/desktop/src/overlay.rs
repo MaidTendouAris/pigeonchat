@@ -16,6 +16,7 @@ const MAX_SPEAKERS: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Channel,
+    Notice,
 }
 
 struct Message {
@@ -307,6 +308,18 @@ impl Overlay {
         {
             session.messages.clear();
             session.messages_dirty = true;
+        }
+    }
+
+    pub(crate) fn clear_channel_messages(&mut self) {
+        if let Some(session) = &mut self.session
+            && !session.preview
+        {
+            let before = session.messages.len();
+            session.messages.retain(|m| m.kind != Kind::Channel);
+            if session.messages.len() != before {
+                session.messages_dirty = true;
+            }
         }
     }
 

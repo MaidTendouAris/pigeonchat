@@ -1,4 +1,4 @@
-use super::{SubWindow, win_action};
+use super::{SubWindow, sub_input, win_action};
 use crate::{
     files::size as fmt_bytes,
     settings::SettingsPage,
@@ -13,15 +13,29 @@ use gpui_kit::{
     component::{
         Disableable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
-        input::Input,
+        input::{Input, InputEvent, InputState},
         switch::Switch,
     },
     *,
 };
 use pigeon_protocol::{
-    Command, Role,
+    ChatPolicy, Command, Role,
     files::{Deny, FileRequest, Policy, Right, Route, mib, valid_digest},
 };
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct NumericInputs {
+    pub(super) chat_fields: HashMap<&'static str, Entity<InputState>>,
+    pub(super) file_fields: HashMap<&'static str, Entity<InputState>>,
+    pub(super) chat_errors: HashMap<&'static str, String>,
+    pub(super) file_errors: HashMap<&'static str, String>,
+    pub(super) synced_chat_rev: Option<u64>,
+    pub(super) synced_file_rev: Option<u64>,
+    pub(super) synced_chat_has_draft: bool,
+    pub(super) synced_file_has_draft: bool,
+    pub(super) syncing: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ServerSection {
@@ -43,14 +57,420 @@ pub(crate) enum FileTab {
     R2,
 }
 
+#[derive(Clone, Copy)]
 struct LimitSpec {
     key: &'static str,
     label: &'static str,
     unit: &'static str,
-    step: u32,
     min: u32,
     max: u32,
     hint: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct ChatLimitSpec {
+    key: &'static str,
+    label: &'static str,
+    unit: &'static str,
+    min: u16,
+    max: u16,
+}
+
+const CHAT_LIMIT_SPECS: &[ChatLimitSpec] = &[
+    ChatLimitSpec {
+        key: "days",
+        label: "保留天数",
+        unit: "天",
+        min: 1,
+        max: 90,
+    },
+    ChatLimitSpec {
+        key: "per_channel",
+        label: "每频道消息上限",
+        unit: "条",
+        min: 1,
+        max: 2000,
+    },
+    ChatLimitSpec {
+        key: "characters",
+        label: "单条字数上限",
+        unit: "字",
+        min: 1,
+        max: 2000,
+    },
+    ChatLimitSpec {
+        key: "burst",
+        label: "每人每 10 秒条数",
+        unit: "条",
+        min: 1,
+        max: 30,
+    },
+    ChatLimitSpec {
+        key: "out_kbps",
+        label: "消息出口限速",
+        unit: "kbps",
+        min: 32,
+        max: 8192,
+    },
+];
+
+const ROOM_IMAGE_SPEC: LimitSpec = LimitSpec {
+    key: "room.image_mib",
+    label: "单文件上限",
+    unit: "MiB",
+    min: 1,
+    max: 4096,
+    hint: "范围 1–4096 MiB",
+};
+
+const ROOM_VIDEO_SPEC: LimitSpec = LimitSpec {
+    key: "room.video_mib",
+    label: "单文件上限",
+    unit: "MiB",
+    min: 1,
+    max: 4096,
+    hint: "范围 1–4096 MiB",
+};
+
+const ROOM_FILE_SPEC: LimitSpec = LimitSpec {
+    key: "room.file_mib",
+    label: "单文件上限",
+    unit: "MiB",
+    min: 1,
+    max: 4096,
+    hint: "须不小于已启用的图片与视频上限",
+};
+
+const GLOBAL_BW_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "uplink_kbps",
+        label: "公网总出口带宽",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "服务器实际公网出口，用于语音预留计算",
+    },
+    LimitSpec {
+        key: "reserve_percent",
+        label: "语音带宽预留",
+        unit: "%",
+        min: 0,
+        max: 99,
+        hint: "始终优先留给语音通话的出口比例",
+    },
+    LimitSpec {
+        key: "out_kbps",
+        label: "全服文件出口上限",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "1 Mbps = 1000 kbps",
+    },
+    LimitSpec {
+        key: "in_kbps",
+        label: "全服文件入口上限",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "服务器接收上传与中转的总速率上限",
+    },
+    LimitSpec {
+        key: "day_mib",
+        label: "每日出口总配额",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "超出后当日自动限流服务器文件出口",
+    },
+];
+
+const USER_BW_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "user_up_kbps",
+        label: "个人上传限速",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "单个成员上传至服务器或中转的速率上限",
+    },
+    LimitSpec {
+        key: "user_down_kbps",
+        label: "个人下载限速",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "单个成员从服务器下载的速率上限",
+    },
+    LimitSpec {
+        key: "direct_kbps",
+        label: "单任务直连限速",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "单条点对点直连任务的速率上限",
+    },
+    LimitSpec {
+        key: "direct_total_kbps",
+        label: "个人直连总限速",
+        unit: "kbps",
+        min: 1,
+        max: 1_000_000,
+        hint: "单个成员全部直连任务合计速率上限",
+    },
+];
+
+const CONCURRENCY_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "direct_up",
+        label: "直连上传并发",
+        unit: "个",
+        min: 1,
+        max: 8,
+        hint: "每人同时直连发送的任务数",
+    },
+    LimitSpec {
+        key: "direct_down",
+        label: "直连下载并发",
+        unit: "个",
+        min: 1,
+        max: 8,
+        hint: "每人同时直连接收的任务数",
+    },
+    LimitSpec {
+        key: "relays",
+        label: "全服中转并发",
+        unit: "个",
+        min: 1,
+        max: 8,
+        hint: "服务器同时流式中转的任务数",
+    },
+    LimitSpec {
+        key: "uploads",
+        label: "全服留存上传并发",
+        unit: "个",
+        min: 1,
+        max: 8,
+        hint: "服务器同时写入磁盘的上传任务数",
+    },
+    LimitSpec {
+        key: "downloads_max",
+        label: "全服留存下载并发",
+        unit: "个",
+        min: 1,
+        max: 8,
+        hint: "服务器同时读取发送的下载任务数",
+    },
+    LimitSpec {
+        key: "queue",
+        label: "等待队列长度",
+        unit: "项",
+        min: 1,
+        max: 128,
+        hint: "超出并发上限时可排队的任务数量",
+    },
+    LimitSpec {
+        key: "lease_secs",
+        label: "直连授权时长",
+        unit: "秒",
+        min: 6,
+        max: 60,
+        hint: "单次直连租约的有效秒数",
+    },
+    LimitSpec {
+        key: "recovery_secs",
+        label: "高负载恢复等待",
+        unit: "秒",
+        min: 1,
+        max: 120,
+        hint: "语音降噪限流后恢复文件速率的缓冲秒数",
+    },
+];
+
+const SIZE_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "small_mib",
+        label: "大文件分界",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "超过此大小视为大文件；留存上限不得高于此值",
+    },
+    LimitSpec {
+        key: "store_mib",
+        label: "服务器留存上限",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单文件允许上传留存到服务器的最大体积",
+    },
+    LimitSpec {
+        key: "image_mib",
+        label: "图片大小上限",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单张图片允许的最大体积",
+    },
+    LimitSpec {
+        key: "video_mib",
+        label: "视频大小上限",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单个视频允许的最大体积",
+    },
+    LimitSpec {
+        key: "relay_mib",
+        label: "在线中转上限",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单文件经服务器中转的最大体积",
+    },
+    LimitSpec {
+        key: "direct_mib",
+        label: "点对点直连上限",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单文件点对点直连的最大体积",
+    },
+];
+
+const QUOTA_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "total_mib",
+        label: "全服存储总容量",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "服务器磁盘上可留存文件的总上限",
+    },
+    LimitSpec {
+        key: "user_mib",
+        label: "单用户容量配额",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单个成员在服务器上可占用的总空间",
+    },
+    LimitSpec {
+        key: "channel_mib",
+        label: "单频道容量配额",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "单个文字频道可留存文件的总空间",
+    },
+    LimitSpec {
+        key: "count",
+        label: "全服文件数上限",
+        unit: "个",
+        min: 1,
+        max: 10_000,
+        hint: "服务器留存文件总条数上限",
+    },
+    LimitSpec {
+        key: "user_count",
+        label: "单用户文件数上限",
+        unit: "个",
+        min: 1,
+        max: 10_000,
+        hint: "单个成员可留存的文件条数上限",
+    },
+];
+
+const RETENTION_SPECS: &[LimitSpec] = &[
+    LimitSpec {
+        key: "hours",
+        label: "最长留存时长",
+        unit: "小时",
+        min: 1,
+        max: 168,
+        hint: "留存文件到期后自动清理",
+    },
+    LimitSpec {
+        key: "partial_hours",
+        label: "未完成传输保留",
+        unit: "小时",
+        min: 1,
+        max: 24,
+        hint: "中断上传的临时分片最长保留时间",
+    },
+    LimitSpec {
+        key: "free_mib",
+        label: "磁盘最小预留空间",
+        unit: "MiB",
+        min: 1,
+        max: 16_777_216,
+        hint: "剩余磁盘低于此值时拒绝新留存",
+    },
+    LimitSpec {
+        key: "high",
+        label: "自动清理触发水位",
+        unit: "%",
+        min: 2,
+        max: 100,
+        hint: "容量占比达到此值时触发自动回收",
+    },
+    LimitSpec {
+        key: "low",
+        label: "自动清理目标水位",
+        unit: "%",
+        min: 1,
+        max: 99,
+        hint: "回收旧文件直至占比低于此值（须小于触发水位）",
+    },
+];
+
+fn all_file_limit_specs() -> impl Iterator<Item = LimitSpec> {
+    [ROOM_IMAGE_SPEC, ROOM_VIDEO_SPEC, ROOM_FILE_SPEC]
+        .into_iter()
+        .chain(GLOBAL_BW_SPECS.iter().copied())
+        .chain(USER_BW_SPECS.iter().copied())
+        .chain(CONCURRENCY_SPECS.iter().copied())
+        .chain(SIZE_SPECS.iter().copied())
+        .chain(QUOTA_SPECS.iter().copied())
+        .chain(RETENTION_SPECS.iter().copied())
+}
+
+fn read_chat_u16(p: ChatPolicy, key: &str) -> u16 {
+    match key {
+        "days" => p.days,
+        "per_channel" => p.per_channel,
+        "characters" => p.characters,
+        "burst" => p.burst,
+        "out_kbps" => p.out_kbps,
+        _ => 0,
+    }
+}
+
+fn write_chat_u16(p: &mut ChatPolicy, key: &str, value: u16) {
+    match key {
+        "days" => p.days = value,
+        "per_channel" => p.per_channel = value,
+        "characters" => p.characters = value,
+        "burst" => p.burst = value,
+        "out_kbps" => p.out_kbps = value,
+        _ => {}
+    }
+}
+
+fn display_unit(unit: &'static str) -> &'static str {
+    match unit {
+        "MiB" | "kbps" | "%" | "" => unit,
+        other => crate::i18n::tr(other),
+    }
+}
+
+fn conversion_hint(val: u32, unit: &str) -> Option<String> {
+    if unit == "kbps" && val >= 1000 {
+        Some(format!("{:.1} Mbps", val as f64 / 1000.0))
+    } else if unit == "MiB" && val >= 1024 {
+        Some(format!("{:.1} GiB", val as f64 / 1024.0))
+    } else {
+        None
+    }
 }
 
 const RIGHTS: &[(Right, &str)] = &[
@@ -70,18 +490,6 @@ fn privacy_hint(mode: u8) -> &'static str {
         2 => crate::i18n::tr("禁用点对点直连，避免暴露本机 IP；仍可用中转或留存。"),
         3 => crate::i18n::tr("拒收私聊文件附件，频道内文件按常规确认。"),
         _ => crate::i18n::tr("每次直连前由你确认；直连会让对方看到连接 IP。"),
-    }
-}
-
-fn format_limit_value(val: u32, unit: &str) -> String {
-    if unit == "kbps" && val >= 1000 {
-        format!("{val} kbps ({:.1} Mbps)", val as f64 / 1000.0)
-    } else if unit == "MiB" && val >= 1024 {
-        format!("{val} MiB ({:.1} GiB)", val as f64 / 1024.0)
-    } else if unit.is_empty() {
-        val.to_string()
-    } else {
-        format!("{val} {unit}")
     }
 }
 
@@ -140,6 +548,381 @@ fn read_policy_u32(p: &Policy, key: &str) -> u32 {
 }
 
 impl SubWindow {
+    pub(super) fn sync_server_numeric_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (live_chat, edit_chat, live_file, edit_file) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.snapshot.as_ref().map(|s| s.chat),
+                ws.chat_edit,
+                ws.files.policy.clone(),
+                ws.files.edit.clone(),
+            )
+        };
+
+        // 1. Lazily create & subscribe chat limit inputs.
+        if self.numeric.chat_fields.is_empty() {
+            let effective = edit_chat.or(live_chat).unwrap_or_default();
+            for &spec in CHAT_LIMIT_SPECS {
+                let placeholder = format!("{}–{}", spec.min, spec.max);
+                let initial = read_chat_u16(effective, spec.key).to_string();
+                let input = sub_input(window, cx, &placeholder, &initial, false);
+                cx.subscribe(&input, move |this, input, event, cx| {
+                    if !matches!(event, InputEvent::Change) || this.numeric.syncing {
+                        return;
+                    }
+                    let raw = input.read(cx).value().trim().to_owned();
+                    let live = {
+                        let ws = this.workspace.read(cx);
+                        let Some(state) = ws.snapshot.as_ref() else {
+                            return;
+                        };
+                        if ws.chat_edit.is_none()
+                            && raw == read_chat_u16(state.chat, spec.key).to_string()
+                        {
+                            return;
+                        }
+                        state.chat
+                    };
+                    match raw.parse::<u16>() {
+                        Ok(n) if (spec.min..=spec.max).contains(&n) => {
+                            this.numeric.chat_errors.remove(spec.key);
+                            this.update_ws(cx, |ws, _| {
+                                let p = ws.chat_edit.get_or_insert(live);
+                                write_chat_u16(p, spec.key, n);
+                                ws.confirm = None;
+                            });
+                        }
+                        Ok(n) => {
+                            this.numeric.chat_errors.insert(
+                                spec.key,
+                                localized!(
+                                    "数值须为 {}–{} {}",
+                                    "Must be {}–{} {}",
+                                    spec.min,
+                                    spec.max,
+                                    display_unit(spec.unit)
+                                ),
+                            );
+                            this.update_ws(cx, |ws, _| {
+                                let p = ws.chat_edit.get_or_insert(live);
+                                write_chat_u16(p, spec.key, n);
+                                ws.confirm = None;
+                            });
+                        }
+                        Err(_) => {
+                            this.numeric.chat_errors.insert(
+                                spec.key,
+                                localized!(
+                                    "请输入 {}–{} 的整数",
+                                    "Enter an integer between {} and {}",
+                                    spec.min,
+                                    spec.max
+                                ),
+                            );
+                            this.update_ws(cx, |ws, _| {
+                                ws.chat_edit.get_or_insert(live);
+                                ws.confirm = None;
+                            });
+                        }
+                    }
+                    cx.notify();
+                })
+                .detach();
+                self.numeric.chat_fields.insert(spec.key, input);
+            }
+            self.numeric.synced_chat_rev = live_chat.map(|c| c.revision);
+            self.numeric.synced_chat_has_draft = edit_chat.is_some();
+        } else if edit_chat.is_none()
+            && (self.numeric.synced_chat_rev != live_chat.map(|c| c.revision)
+                || self.numeric.synced_chat_has_draft)
+        {
+            if let Some(chat) = live_chat {
+                self.sync_chat_inputs_to(chat, window, cx);
+            }
+            self.numeric.synced_chat_rev = live_chat.map(|c| c.revision);
+        }
+        self.numeric.synced_chat_has_draft = edit_chat.is_some();
+
+        // 2. Lazily create & subscribe file limit inputs.
+        if self.numeric.file_fields.is_empty() {
+            let effective = edit_file
+                .as_ref()
+                .or(live_file.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            for spec in all_file_limit_specs() {
+                let placeholder = format!("{}–{}", spec.min, spec.max);
+                let initial = read_policy_u32(&effective, spec.key).to_string();
+                let input = sub_input(window, cx, &placeholder, &initial, false);
+                cx.subscribe(&input, move |this, input, event, cx| {
+                    if !matches!(event, InputEvent::Change) || this.numeric.syncing {
+                        return;
+                    }
+                    let raw = input.read(cx).value().trim().to_owned();
+                    let unchanged_live = {
+                        let ws = this.workspace.read(cx);
+                        let Some(live) = ws.files.policy.as_ref() else {
+                            return;
+                        };
+                        ws.files.edit.is_none()
+                            && raw == read_policy_u32(live, spec.key).to_string()
+                    };
+                    if unchanged_live {
+                        return;
+                    }
+                    match raw.parse::<u32>() {
+                        Ok(n) if (spec.min..=spec.max).contains(&n) => {
+                            this.numeric.file_errors.remove(spec.key);
+                            this.update_ws(cx, |ws, _| {
+                                set_policy_key(ws, spec.key, n.into());
+                            });
+                        }
+                        Ok(n) => {
+                            this.numeric.file_errors.insert(
+                                spec.key,
+                                localized!(
+                                    "数值须为 {}–{} {}",
+                                    "Must be {}–{} {}",
+                                    spec.min,
+                                    spec.max,
+                                    display_unit(spec.unit)
+                                ),
+                            );
+                            this.update_ws(cx, |ws, _| {
+                                set_policy_key(ws, spec.key, n.into());
+                            });
+                        }
+                        Err(_) => {
+                            this.numeric.file_errors.insert(
+                                spec.key,
+                                localized!(
+                                    "请输入 {}–{} 的整数",
+                                    "Enter an integer between {} and {}",
+                                    spec.min,
+                                    spec.max
+                                ),
+                            );
+                            this.update_ws(cx, |ws, _| {
+                                mutate_policy_draft(ws, |_| {});
+                            });
+                        }
+                    }
+                    cx.notify();
+                })
+                .detach();
+                self.numeric.file_fields.insert(spec.key, input);
+            }
+            self.numeric.synced_file_rev = live_file.as_ref().map(|p| p.revision);
+            self.numeric.synced_file_has_draft = edit_file.is_some();
+        } else if edit_file.is_none()
+            && (self.numeric.synced_file_rev != live_file.as_ref().map(|p| p.revision)
+                || self.numeric.synced_file_has_draft)
+        {
+            if let Some(policy) = live_file.as_ref() {
+                self.sync_file_inputs_to(policy, window, cx);
+            }
+            self.numeric.synced_file_rev = live_file.as_ref().map(|p| p.revision);
+        }
+        self.numeric.synced_file_has_draft = edit_file.is_some();
+    }
+
+    fn sync_chat_inputs_to(
+        &mut self,
+        policy: ChatPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.numeric.chat_errors.clear();
+        self.numeric.syncing = true;
+        for &spec in CHAT_LIMIT_SPECS {
+            if let Some(input) = self.numeric.chat_fields.get(spec.key).cloned() {
+                let target = read_chat_u16(policy, spec.key).to_string();
+                if input.read(cx).value().as_str() != target {
+                    set(&input, &target, window, cx);
+                }
+            }
+        }
+        self.numeric.syncing = false;
+    }
+
+    fn sync_file_inputs_to(
+        &mut self,
+        policy: &Policy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.numeric.file_errors.clear();
+        self.numeric.syncing = true;
+        for spec in all_file_limit_specs() {
+            if let Some(input) = self.numeric.file_fields.get(spec.key).cloned() {
+                let target = read_policy_u32(policy, spec.key).to_string();
+                if input.read(cx).value().as_str() != target {
+                    set(&input, &target, window, cx);
+                }
+            }
+        }
+        self.numeric.syncing = false;
+    }
+
+    fn reset_room_media_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Policy::default();
+        self.numeric.syncing = true;
+        for key in ["room.image_mib", "room.video_mib", "room.file_mib"] {
+            self.numeric.file_errors.remove(key);
+            if let Some(input) = self.numeric.file_fields.get(key).cloned() {
+                let target = read_policy_u32(&defaults, key).to_string();
+                if input.read(cx).value().as_str() != target {
+                    set(&input, &target, window, cx);
+                }
+            }
+        }
+        self.numeric.syncing = false;
+    }
+
+    fn file_limit_error(&self, policy: &Policy, key: &'static str) -> Option<String> {
+        if let Some(err) = self.numeric.file_errors.get(key) {
+            return Some(err.clone());
+        }
+        match key {
+            "room.file_mib" => {
+                let r = policy.channel_media.unwrap_or_default();
+                if r.files {
+                    let img_bad = r.images
+                        && !self.numeric.file_errors.contains_key("room.image_mib")
+                        && r.file_mib < r.image_mib;
+                    let vid_bad = r.videos
+                        && !self.numeric.file_errors.contains_key("room.video_mib")
+                        && r.file_mib < r.video_mib;
+                    if vid_bad && (!img_bad || r.video_mib >= r.image_mib) {
+                        return Some(localized!(
+                            "通用文件上限须 ≥ {} MiB（不得小于视频上限）",
+                            "Must be ≥ {} MiB (cannot be below video limit)",
+                            r.video_mib
+                        ));
+                    }
+                    if img_bad {
+                        return Some(localized!(
+                            "通用文件上限须 ≥ {} MiB（不得小于图片上限）",
+                            "Must be ≥ {} MiB (cannot be below image limit)",
+                            r.image_mib
+                        ));
+                    }
+                }
+                None
+            }
+            "room.video_mib" => {
+                let r = policy.channel_media.unwrap_or_default();
+                if r.files
+                    && r.videos
+                    && !self.numeric.file_errors.contains_key("room.file_mib")
+                    && r.file_mib < r.video_mib
+                {
+                    return Some(localized!(
+                        "大于当前通用文件上限（{} MiB），请同步将通用文件上限设为 ≥ {} MiB",
+                        "Exceeds general file limit ({} MiB); raise general file limit to ≥ {} MiB",
+                        r.file_mib,
+                        r.video_mib
+                    ));
+                }
+                None
+            }
+            "room.image_mib" => {
+                let r = policy.channel_media.unwrap_or_default();
+                if r.files
+                    && r.images
+                    && !self.numeric.file_errors.contains_key("room.file_mib")
+                    && r.file_mib < r.image_mib
+                {
+                    return Some(localized!(
+                        "大于当前通用文件上限（{} MiB），请同步将通用文件上限设为 ≥ {} MiB",
+                        "Exceeds general file limit ({} MiB); raise general file limit to ≥ {} MiB",
+                        r.file_mib,
+                        r.image_mib
+                    ));
+                }
+                None
+            }
+            "store_mib" => {
+                if !self.numeric.file_errors.contains_key("small_mib")
+                    && policy.store_mib > policy.small_mib
+                {
+                    return Some(localized!(
+                        "留存上限不得超过大文件分界（{} MiB）",
+                        "Storage limit cannot exceed large-file threshold ({} MiB)",
+                        policy.small_mib
+                    ));
+                }
+                None
+            }
+            "small_mib" => {
+                if !self.numeric.file_errors.contains_key("store_mib")
+                    && policy.store_mib > policy.small_mib
+                {
+                    return Some(localized!(
+                        "大文件分界不得低于留存上限（{} MiB）",
+                        "Large-file threshold cannot be below storage limit ({} MiB)",
+                        policy.store_mib
+                    ));
+                }
+                None
+            }
+            "low" => {
+                if !self.numeric.file_errors.contains_key("high") && policy.low >= policy.high {
+                    return Some(localized!(
+                        "目标水位须小于触发水位（{} %）",
+                        "Target level must be below trigger level ({} %)",
+                        policy.high
+                    ));
+                }
+                None
+            }
+            "high" => {
+                if !self.numeric.file_errors.contains_key("low") && policy.low >= policy.high {
+                    return Some(localized!(
+                        "触发水位须大于目标水位（{} %）",
+                        "Trigger level must be above target level ({} %)",
+                        policy.low
+                    ));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn active_file_input_error(&self, draft: &Policy) -> Option<String> {
+        for spec in all_file_limit_specs() {
+            if let Some(room_key) = spec.key.strip_prefix("room.") {
+                let Some(rules) = draft.channel_media else {
+                    continue;
+                };
+                let enabled = match room_key {
+                    "image_mib" => rules.images,
+                    "video_mib" => rules.videos,
+                    "file_mib" => rules.files,
+                    _ => false,
+                };
+                if !enabled {
+                    continue;
+                }
+            }
+            if let Some(err) = self.numeric.file_errors.get(spec.key) {
+                let name = match spec.key {
+                    "room.image_mib" => crate::i18n::tr("图片"),
+                    "room.video_mib" => crate::i18n::tr("视频"),
+                    "room.file_mib" => crate::i18n::tr("通用文件"),
+                    _ => crate::i18n::tr(spec.label),
+                };
+                return Some(format!("{name}：{err}"));
+            }
+        }
+        None
+    }
+
     pub(super) fn render_server_settings(&self, cx: &Context<Self>) -> Div {
         let ws = self.workspace.read(cx);
         let (Some(state), Some(me)) = (ws.snapshot.as_ref(), ws.me()) else {
@@ -477,7 +1260,7 @@ impl SubWindow {
                 );
                 if let Some(page) = ws.updates.server_release_page() {
                     build = build.child(secondary(crate::i18n::tr(
-                        "请在服务器本机备份并升级，所有客户端须使用同一版本。",
+                        "请在服务器本机备份并升级；服务端变更前两位版本后，客户端须同步升级至同系列版本。",
                     )));
                     buttons = buttons.child(
                         win_action(
@@ -898,126 +1681,75 @@ impl SubWindow {
             );
         }
 
-        let limits_data = [
-            (
-                0usize,
-                crate::i18n::tr("保留天数"),
-                policy.days,
-                1u16,
-                1u16,
-                90u16,
-                "天",
-            ),
-            (
-                1,
-                crate::i18n::tr("每频道消息上限"),
-                policy.per_channel,
-                50,
-                1,
-                2000,
-                "条",
-            ),
-            (
-                2,
-                crate::i18n::tr("单条字数上限"),
-                policy.characters,
-                100,
-                1,
-                2000,
-                "字",
-            ),
-            (
-                3,
-                crate::i18n::tr("每人每 10 秒条数"),
-                policy.burst,
-                1,
-                1,
-                30,
-                "条",
-            ),
-            (
-                4,
-                crate::i18n::tr("消息出口限速"),
-                policy.out_kbps,
-                32,
-                32,
-                8192,
-                "kbps",
-            ),
-        ];
-
         let mut limits_card = card().gap_1().child(section_title(
             IconName::SlidersHorizontal,
             crate::i18n::tr("留存与频率限制"),
         ));
 
-        for (i, label, value, step, min, max, unit) in limits_data {
-            limits_card = limits_card.child(
+        for &spec in CHAT_LIMIT_SPECS {
+            let value = read_chat_u16(policy, spec.key);
+            let label = crate::i18n::tr(spec.label);
+            let unit = display_unit(spec.unit);
+            let err = self.numeric.chat_errors.get(spec.key).cloned();
+            let conv = err
+                .is_none()
+                .then(|| conversion_hint(u32::from(value), spec.unit))
+                .flatten();
+            let control = if owner && let Some(input) = self.numeric.chat_fields.get(spec.key) {
                 row()
-                    .justify_between()
-                    .gap_2()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .children(conv.map(|c| secondary(c).flex_shrink_0()))
+                    .child(
+                        div().w(px(108.)).child(
+                            Input::new(input)
+                                .id(SharedString::from(format!("chat-input-{}", spec.key)))
+                                .small(),
+                        ),
+                    )
+                    .child(secondary(unit).w(px(36.)).flex_shrink_0())
+            } else {
+                row().items_center().gap_1().flex_shrink_0().child(badge(
+                    format!("{value} {unit}"),
+                    BLUE,
+                    BLUE_BG,
+                ))
+            };
+            limits_card = limits_card.child(
+                column()
+                    .gap_1()
                     .py_2()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(div().flex_1().min_w_0().child(label))
                     .child(
                         row()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
                             .child(
-                                win_action(
-                                    ("chat-step", 2 * i),
-                                    "−",
-                                    Look::Outline,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let next = value.saturating_sub(step).max(min);
-                                        this.update_ws(cx, |ws, _| {
-                                            let p = ws.chat_edit.get_or_insert(policy);
-                                            match i {
-                                                0 => p.days = next,
-                                                1 => p.per_channel = next,
-                                                2 => p.characters = next,
-                                                3 => p.burst = next,
-                                                _ => p.out_kbps = next,
-                                            }
-                                            ws.confirm = None;
-                                        });
-                                    },
-                                )
-                                .small()
-                                .disabled(!owner || value <= min),
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                                    .child(secondary(localized!(
+                                        "可设范围 {}–{} {}",
+                                        "Range {}–{} {}",
+                                        spec.min,
+                                        spec.max,
+                                        unit
+                                    ))),
                             )
-                            .child(
-                                div()
-                                    .min_w(px(78.))
-                                    .text_align(TextAlign::Center)
-                                    .child(badge(format!("{value} {unit}"), BLUE, BLUE_BG)),
-                            )
-                            .child(
-                                win_action(
-                                    ("chat-step", 2 * i + 1),
-                                    "+",
-                                    Look::Outline,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let next = value.saturating_add(step).min(max);
-                                        this.update_ws(cx, |ws, _| {
-                                            let p = ws.chat_edit.get_or_insert(policy);
-                                            match i {
-                                                0 => p.days = next,
-                                                1 => p.per_channel = next,
-                                                2 => p.characters = next,
-                                                3 => p.burst = next,
-                                                _ => p.out_kbps = next,
-                                            }
-                                            ws.confirm = None;
-                                        });
-                                    },
-                                )
-                                .small()
-                                .disabled(!owner || value >= max),
-                            ),
-                    ),
+                            .child(control),
+                    )
+                    .children(err.map(|msg| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(RED))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(msg)
+                    })),
             );
         }
 
@@ -1031,11 +1763,19 @@ impl SubWindow {
             .child(limits_card);
 
         if owner {
-            let trim = policy.days < state.chat.days || policy.per_channel < state.chat.per_channel;
+            let chat_invalid = !self.numeric.chat_errors.is_empty() || policy.validate().is_err();
+            let trim = !chat_invalid
+                && (policy.days < state.chat.days || policy.per_channel < state.chat.per_channel);
             let warn = trim && ws.confirm.as_deref() != Some("chat-trim");
             page = page.child(
                 card()
                     .gap_2()
+                    .children(chat_invalid.then(|| {
+                        secondary(crate::i18n::tr(
+                            "部分数值格式或范围无效，请修正标红项后再保存。",
+                        ))
+                        .text_color(rgb(RED))
+                    }))
                     .children(trim.then(|| {
                         secondary(crate::i18n::tr(
                             "降低保留上限会立即清理超限历史，无法恢复。",
@@ -1052,14 +1792,25 @@ impl SubWindow {
                                     crate::i18n::tr("重置"),
                                     Look::Ghost,
                                     cx,
-                                    |this, _, cx| {
+                                    |this, w, cx| {
+                                        let live = this
+                                            .workspace
+                                            .read(cx)
+                                            .snapshot
+                                            .as_ref()
+                                            .map(|s| s.chat);
                                         this.update_ws(cx, |ws, _| {
                                             ws.chat_edit = None;
                                             ws.confirm = None;
                                         });
+                                        if let Some(chat) = live {
+                                            this.sync_chat_inputs_to(chat, w, cx);
+                                        }
                                     },
                                 )
-                                .disabled(ws.chat_edit.is_none()),
+                                .disabled(
+                                    ws.chat_edit.is_none() && self.numeric.chat_errors.is_empty(),
+                                ),
                             )
                             .child(
                                 win_action(
@@ -1072,6 +1823,11 @@ impl SubWindow {
                                     Look::Primary,
                                     cx,
                                     move |this, _, cx| {
+                                        if !this.numeric.chat_errors.is_empty()
+                                            || policy.validate().is_err()
+                                        {
+                                            return;
+                                        }
                                         this.update_ws(cx, |ws, _| {
                                             if warn {
                                                 ws.confirm = Some("chat-trim".into());
@@ -1086,7 +1842,7 @@ impl SubWindow {
                                         });
                                     },
                                 )
-                                .disabled(ws.chat_edit.is_none()),
+                                .disabled(ws.chat_edit.is_none() || chat_invalid),
                             ),
                     ),
             );
@@ -1391,8 +2147,8 @@ impl SubWindow {
         let body = match active_tab {
             FileTab::Channels => self.render_channel_media(ws, policy, cx),
             FileTab::General => self.render_files_general(ws, policy, owner, cx),
-            FileTab::Bandwidth => self.render_files_bandwidth(ws, policy, cx),
-            FileTab::Storage => self.render_files_storage(ws, policy, cx),
+            FileTab::Bandwidth => self.render_files_bandwidth(policy),
+            FileTab::Storage => self.render_files_storage(ws, policy),
             FileTab::Permissions => self.render_files_permissions(policy, cx),
             FileTab::Monitor => self.render_files_monitor(ws, owner, cx),
             FileTab::R2 => self.render_r2(ws, cx),
@@ -1410,8 +2166,8 @@ impl SubWindow {
                 crate::i18n::tr("文字频道附件"),
             ))
             .child(secondary(localized!(
-                "最多保留 {} 小时。图片、视频可设 1–256 MiB，通用文件可设 1–4096 MiB。",
-                "Stored for up to {} hours. Images and videos 1–256 MiB, general files 1–4096 MiB.",
+                "最多保留 {} 小时。图片、视频和通用文件均支持手动输入 1–4096 MiB；开启通用文件时，其上限不得小于已启用的图片或视频上限。",
+                "Stored for up to {} hours. Images, videos and general files accept 1–4096 MiB; when enabled, general file limit must be ≥ image and video limits.",
                 p.hours
             )));
         if p.channel_media.is_none() && p.enabled && p.channel {
@@ -1428,14 +2184,14 @@ impl SubWindow {
                 secondary(crate::i18n::tr("请先启用文字频道和服务器历史留存")).text_color(rgb(RED)),
             );
         }
-        for (id, key, title, hint, enabled, limit) in [
+        for (id, key, title, hint, enabled, spec) in [
             (
                 "room-images",
                 "room.images",
                 crate::i18n::tr("图片"),
                 crate::i18n::tr("自动加载小图，超过限制时按通用文件处理"),
                 m.images,
-                "room.image_mib",
+                ROOM_IMAGE_SPEC,
             ),
             (
                 "room-videos",
@@ -1443,7 +2199,7 @@ impl SubWindow {
                 crate::i18n::tr("视频"),
                 crate::i18n::tr("提供视频预览，超过限制时按通用文件处理"),
                 m.videos,
-                "room.video_mib",
+                ROOM_VIDEO_SPEC,
             ),
             (
                 "room-files",
@@ -1451,25 +2207,12 @@ impl SubWindow {
                 crate::i18n::tr("通用文件"),
                 crate::i18n::tr("包括音频、文档和超限媒体。禁用的媒体类型不能发送。"),
                 m.files,
-                "room.file_mib",
+                ROOM_FILE_SPEC,
             ),
         ] {
             panel = panel.child(self.file_switch_row(id, key, title, hint, enabled));
             if enabled {
-                panel = panel.child(self.file_limit_row(
-                    ws,
-                    p,
-                    &LimitSpec {
-                        key: limit,
-                        label: "单文件上限",
-                        hint: "点击精确输入数值",
-                        min: 1,
-                        max: if limit == "room.file_mib" { 4096 } else { 256 },
-                        step: 1,
-                        unit: "MiB",
-                    },
-                    cx,
-                ));
+                panel = panel.child(self.file_limit_row(p, &spec));
             }
         }
         if p.channel_media.is_some() {
@@ -1479,7 +2222,8 @@ impl SubWindow {
                     crate::i18n::tr("改用高级设置中的频道策略"),
                     Look::Ghost,
                     cx,
-                    |this, _, cx| {
+                    |this, w, cx| {
+                        this.reset_room_media_inputs(w, cx);
                         this.update_ws(cx, |ws, _| {
                             mutate_policy_draft(ws, |p| p.channel_media = None)
                         })
@@ -1564,7 +2308,8 @@ impl SubWindow {
                                     crate::i18n::tr("仅直连模式"),
                                     Look::Soft,
                                     cx,
-                                    |this, _, cx| {
+                                    |this, w, cx| {
+                                        this.reset_room_media_inputs(w, cx);
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
@@ -1588,7 +2333,8 @@ impl SubWindow {
                                     crate::i18n::tr("直连 + 中转"),
                                     Look::Outline,
                                     cx,
-                                    |this, _, cx| {
+                                    |this, w, cx| {
+                                        this.reset_room_media_inputs(w, cx);
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
@@ -1612,7 +2358,8 @@ impl SubWindow {
                                     crate::i18n::tr("完整模式（含留存）"),
                                     Look::Outline,
                                     cx,
-                                    |this, _, cx| {
+                                    |this, w, cx| {
+                                        this.reset_room_media_inputs(w, cx);
                                         this.update_ws(cx, |ws, _| {
                                             mutate_policy_draft(ws, |p| {
                                                 p.enabled = true;
@@ -1763,167 +2510,7 @@ impl SubWindow {
         container
     }
 
-    fn render_files_bandwidth(&self, ws: &Workspace, policy: &Policy, cx: &Context<Self>) -> Div {
-        const GLOBAL_BW: &[LimitSpec] = &[
-            LimitSpec {
-                key: "uplink_kbps",
-                label: "公网总出口带宽",
-                unit: "kbps",
-                step: 500,
-                min: 64,
-                max: 1_000_000,
-                hint: "服务器实际公网出口，用于语音预留计算",
-            },
-            LimitSpec {
-                key: "reserve_percent",
-                label: "语音带宽预留",
-                unit: "%",
-                step: 5,
-                min: 0,
-                max: 95,
-                hint: "始终优先留给语音通话的出口比例",
-            },
-            LimitSpec {
-                key: "out_kbps",
-                label: "全服文件出口上限",
-                unit: "kbps",
-                step: 256,
-                min: 1,
-                max: 1_000_000,
-                hint: "1 Mbps = 1000 kbps",
-            },
-            LimitSpec {
-                key: "in_kbps",
-                label: "全服文件入口上限",
-                unit: "kbps",
-                step: 256,
-                min: 1,
-                max: 1_000_000,
-                hint: "服务器接收上传与中转的总速率上限",
-            },
-            LimitSpec {
-                key: "day_mib",
-                label: "每日出口总配额",
-                unit: "MiB",
-                step: 256,
-                min: 1,
-                max: 16_777_216,
-                hint: "超出后当日自动限流服务器文件出口",
-            },
-        ];
-        const USER_BW: &[LimitSpec] = &[
-            LimitSpec {
-                key: "user_up_kbps",
-                label: "个人上传限速",
-                unit: "kbps",
-                step: 128,
-                min: 1,
-                max: 1_000_000,
-                hint: "单个成员上传至服务器或中转的速率上限",
-            },
-            LimitSpec {
-                key: "user_down_kbps",
-                label: "个人下载限速",
-                unit: "kbps",
-                step: 128,
-                min: 1,
-                max: 1_000_000,
-                hint: "单个成员从服务器下载的速率上限",
-            },
-            LimitSpec {
-                key: "direct_kbps",
-                label: "单任务直连限速",
-                unit: "kbps",
-                step: 500,
-                min: 1,
-                max: 1_000_000,
-                hint: "单条点对点直连任务的速率上限",
-            },
-            LimitSpec {
-                key: "direct_total_kbps",
-                label: "个人直连总限速",
-                unit: "kbps",
-                step: 500,
-                min: 1,
-                max: 1_000_000,
-                hint: "单个成员全部直连任务合计速率上限",
-            },
-        ];
-        const CONCURRENCY: &[LimitSpec] = &[
-            LimitSpec {
-                key: "direct_up",
-                label: "直连上传并发",
-                unit: "个",
-                step: 1,
-                min: 1,
-                max: 32,
-                hint: "每人同时直连发送的任务数",
-            },
-            LimitSpec {
-                key: "direct_down",
-                label: "直连下载并发",
-                unit: "个",
-                step: 1,
-                min: 1,
-                max: 32,
-                hint: "每人同时直连接收的任务数",
-            },
-            LimitSpec {
-                key: "relays",
-                label: "全服中转并发",
-                unit: "个",
-                step: 1,
-                min: 1,
-                max: 64,
-                hint: "服务器同时流式中转的任务数",
-            },
-            LimitSpec {
-                key: "uploads",
-                label: "全服留存上传并发",
-                unit: "个",
-                step: 1,
-                min: 1,
-                max: 64,
-                hint: "服务器同时写入磁盘的上传任务数",
-            },
-            LimitSpec {
-                key: "downloads_max",
-                label: "全服留存下载并发",
-                unit: "个",
-                step: 1,
-                min: 1,
-                max: 64,
-                hint: "服务器同时读取发送的下载任务数",
-            },
-            LimitSpec {
-                key: "queue",
-                label: "等待队列长度",
-                unit: "项",
-                step: 4,
-                min: 1,
-                max: 256,
-                hint: "超出并发上限时可排队的任务数量",
-            },
-            LimitSpec {
-                key: "lease_secs",
-                label: "直连授权时长",
-                unit: "秒",
-                step: 5,
-                min: 5,
-                max: 300,
-                hint: "单次直连租约的有效秒数",
-            },
-            LimitSpec {
-                key: "recovery_secs",
-                label: "高负载恢复等待",
-                unit: "秒",
-                step: 5,
-                min: 1,
-                max: 300,
-                hint: "语音降噪限流后恢复文件速率的缓冲秒数",
-            },
-        ];
-
+    fn render_files_bandwidth(&self, policy: &Policy) -> Div {
         let mut global_card = card()
             .gap_1()
             .child(section_title(
@@ -1937,186 +2524,34 @@ impl SubWindow {
                 crate::i18n::tr("按通话负载限制文件传输。通话中使用 QUIC 回退时始终保护语音。"),
                 policy.protect_voice,
             ));
-        for spec in GLOBAL_BW {
-            global_card = global_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in GLOBAL_BW_SPECS {
+            global_card = global_card.child(self.file_limit_row(policy, spec));
         }
 
         let mut user_card = card().gap_1().child(section_title(
             IconName::UsersRound,
             crate::i18n::tr("个人与直连限速"),
         ));
-        for spec in USER_BW {
-            user_card = user_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in USER_BW_SPECS {
+            user_card = user_card.child(self.file_limit_row(policy, spec));
         }
 
         let mut conc_card = card().gap_1().child(section_title(
             IconName::Layers,
             crate::i18n::tr("并发与调度时长"),
         ));
-        for spec in CONCURRENCY {
-            conc_card = conc_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in CONCURRENCY_SPECS {
+            conc_card = conc_card.child(self.file_limit_row(policy, spec));
         }
 
         column()
             .gap_3()
-            .children(self.render_exact_limit_bar(ws, cx))
             .child(global_card)
             .child(user_card)
             .child(conc_card)
     }
 
-    fn render_files_storage(&self, ws: &Workspace, policy: &Policy, cx: &Context<Self>) -> Div {
-        const SIZES: &[LimitSpec] = &[
-            LimitSpec {
-                key: "small_mib",
-                label: "大文件分界",
-                unit: "MiB",
-                step: 4,
-                min: 1,
-                max: 16_777_216,
-                hint: "超过此大小视为大文件；留存上限不得高于此值",
-            },
-            LimitSpec {
-                key: "store_mib",
-                label: "服务器留存上限",
-                unit: "MiB",
-                step: 4,
-                min: 1,
-                max: 16_777_216,
-                hint: "单文件允许上传留存到服务器的最大体积",
-            },
-            LimitSpec {
-                key: "image_mib",
-                label: "图片大小上限",
-                unit: "MiB",
-                step: 2,
-                min: 1,
-                max: 16_777_216,
-                hint: "单张图片允许的最大体积",
-            },
-            LimitSpec {
-                key: "video_mib",
-                label: "视频大小上限",
-                unit: "MiB",
-                step: 16,
-                min: 1,
-                max: 16_777_216,
-                hint: "单个视频允许的最大体积",
-            },
-            LimitSpec {
-                key: "relay_mib",
-                label: "在线中转上限",
-                unit: "MiB",
-                step: 16,
-                min: 1,
-                max: 16_777_216,
-                hint: "单文件经服务器中转的最大体积",
-            },
-            LimitSpec {
-                key: "direct_mib",
-                label: "点对点直连上限",
-                unit: "MiB",
-                step: 256,
-                min: 1,
-                max: 16_777_216,
-                hint: "单文件点对点直连的最大体积",
-            },
-        ];
-        const QUOTAS: &[LimitSpec] = &[
-            LimitSpec {
-                key: "total_mib",
-                label: "全服存储总容量",
-                unit: "MiB",
-                step: 256,
-                min: 1,
-                max: 16_777_216,
-                hint: "服务器磁盘上可留存文件的总上限",
-            },
-            LimitSpec {
-                key: "user_mib",
-                label: "单用户容量配额",
-                unit: "MiB",
-                step: 32,
-                min: 1,
-                max: 16_777_216,
-                hint: "单个成员在服务器上可占用的总空间",
-            },
-            LimitSpec {
-                key: "channel_mib",
-                label: "单频道容量配额",
-                unit: "MiB",
-                step: 64,
-                min: 1,
-                max: 16_777_216,
-                hint: "单个文字频道可留存文件的总空间",
-            },
-            LimitSpec {
-                key: "count",
-                label: "全服文件数上限",
-                unit: "个",
-                step: 100,
-                min: 1,
-                max: 1_000_000,
-                hint: "服务器留存文件总条数上限",
-            },
-            LimitSpec {
-                key: "user_count",
-                label: "单用户文件数上限",
-                unit: "个",
-                step: 10,
-                min: 1,
-                max: 100_000,
-                hint: "单个成员可留存的文件条数上限",
-            },
-        ];
-        const RETENTION: &[LimitSpec] = &[
-            LimitSpec {
-                key: "hours",
-                label: "最长留存时长",
-                unit: "小时",
-                step: 24,
-                min: 1,
-                max: 2160,
-                hint: "留存文件到期后自动清理",
-            },
-            LimitSpec {
-                key: "partial_hours",
-                label: "未完成传输保留",
-                unit: "小时",
-                step: 1,
-                min: 1,
-                max: 168,
-                hint: "中断上传的临时分片最长保留时间",
-            },
-            LimitSpec {
-                key: "free_mib",
-                label: "磁盘最小预留空间",
-                unit: "MiB",
-                step: 512,
-                min: 1,
-                max: 16_777_216,
-                hint: "剩余磁盘低于此值时拒绝新留存",
-            },
-            LimitSpec {
-                key: "high",
-                label: "自动清理触发水位",
-                unit: "%",
-                step: 5,
-                min: 2,
-                max: 100,
-                hint: "容量占比达到此值时触发自动回收",
-            },
-            LimitSpec {
-                key: "low",
-                label: "自动清理目标水位",
-                unit: "%",
-                step: 5,
-                min: 1,
-                max: 99,
-                hint: "回收旧文件直至占比低于此值（须小于触发水位）",
-            },
-        ];
-
+    fn render_files_storage(&self, ws: &Workspace, policy: &Policy) -> Div {
         let affected = ws.files.activity.as_ref().map_or(0, |a| {
             a.tasks
                 .iter()
@@ -2135,8 +2570,8 @@ impl SubWindow {
             IconName::File,
             crate::i18n::tr("单文件体积限制"),
         ));
-        for spec in SIZES {
-            size_card = size_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in SIZE_SPECS {
+            size_card = size_card.child(self.file_limit_row(policy, spec));
         }
         let ws_finish = self.workspace.clone();
         size_card = size_card.child(
@@ -2177,8 +2612,8 @@ impl SubWindow {
             IconName::Folder,
             crate::i18n::tr("空间与数量配额"),
         ));
-        for spec in QUOTAS {
-            quota_card = quota_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in QUOTA_SPECS {
+            quota_card = quota_card.child(self.file_limit_row(policy, spec));
         }
 
         let mut retention_card = card()
@@ -2194,13 +2629,12 @@ impl SubWindow {
                 crate::i18n::tr("关闭后仍会执行硬容量上限和文件到期清理。"),
                 policy.auto_clean,
             ));
-        for spec in RETENTION {
-            retention_card = retention_card.child(self.file_limit_row(ws, policy, spec, cx));
+        for spec in RETENTION_SPECS {
+            retention_card = retention_card.child(self.file_limit_row(policy, spec));
         }
 
         column()
             .gap_3()
-            .children(self.render_exact_limit_bar(ws, cx))
             .child(size_card)
             .child(quota_card)
             .child(retention_card)
@@ -2665,71 +3099,15 @@ impl SubWindow {
             .children(owner.then_some(clean_card))
     }
 
-    fn render_exact_limit_bar(&self, ws: &Workspace, cx: &Context<Self>) -> Option<Div> {
-        let key = ws.files.limit?;
-        let input = self.inputs.file_value.as_ref()?;
-        Some(
-            row()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(rgb(BLUE_BG))
-                .border_1()
-                .border_color(rgb(BLUE))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.))
-                        .text_color(rgb(BLUE))
-                        .child(localized!("精确输入（{key}）", "Exact value ({key})")),
-                )
-                .child(div().flex_1().min_w(px(100.)).child(Input::new(input)))
-                .child(
-                    win_action(
-                        "change-limit",
-                        crate::i18n::tr("写入草稿"),
-                        Look::Primary,
-                        cx,
-                        move |this, _, cx| {
-                            let Some(input) = this.inputs.file_value.clone() else {
-                                return;
-                            };
-                            let raw = input.read(cx).value().trim().to_owned();
-                            if let Ok(n) = raw.parse::<u32>() {
-                                this.update_ws(cx, |ws, _| {
-                                    set_policy_key(ws, key, n.into());
-                                    ws.files.limit = None;
-                                });
-                            } else {
-                                this.update_ws(cx, |ws, _| {
-                                    ws.inform(crate::i18n::tr("请输入正整数").into());
-                                });
-                            }
-                        },
-                    )
-                    .small(),
-                )
-                .child(
-                    win_action(
-                        "cancel-limit",
-                        crate::i18n::tr("取消"),
-                        Look::Ghost,
-                        cx,
-                        |this, _, cx| {
-                            this.update_ws(cx, |ws, _| ws.files.limit = None);
-                        },
-                    )
-                    .small(),
-                ),
-        )
-    }
-
     fn render_file_draft_bar(&self, ws: &Workspace, cx: &Context<Self>) -> Div {
         let Some(draft) = ws.files.edit.as_ref() else {
             return div();
         };
-        let validation = draft.validate();
+        let input_err = self.active_file_input_error(draft);
+        let validation = match input_err {
+            Some(err) => Err(err),
+            None => draft.validate().map_err(|e| e.to_string()),
+        };
         let valid = validation.is_ok();
         let status = match validation {
             Ok(()) => div()
@@ -2741,7 +3119,7 @@ impl SubWindow {
                 .text_size(px(12.))
                 .text_color(rgb(RED))
                 .font_weight(FontWeight::MEDIUM)
-                .child(err.to_string()),
+                .child(err),
         };
 
         row()
@@ -2762,11 +3140,15 @@ impl SubWindow {
                         crate::i18n::tr("放弃修改"),
                         Look::Ghost,
                         cx,
-                        |this, _, cx| {
+                        |this, w, cx| {
+                            let live = this.workspace.read(cx).files.policy.clone();
                             this.update_ws(cx, |ws, _| {
                                 ws.files.edit = None;
                                 ws.files.limit = None;
                             });
+                            if let Some(policy) = live.as_ref() {
+                                this.sync_file_inputs_to(policy, w, cx);
+                            }
                         },
                     ))
                     .child(
@@ -2776,10 +3158,16 @@ impl SubWindow {
                             Look::Primary,
                             cx,
                             |this, _, cx| {
+                                let Some(p) = this.workspace.read(cx).files.edit.clone() else {
+                                    return;
+                                };
+                                if this.active_file_input_error(&p).is_some()
+                                    || p.validate().is_err()
+                                {
+                                    return;
+                                }
                                 this.update_ws(cx, |ws, _| {
-                                    if let Some(p) = ws.files.edit.clone() {
-                                        ws.apply_files_policy(p);
-                                    }
+                                    ws.apply_files_policy(p);
                                 });
                             },
                         )
@@ -2823,88 +3211,65 @@ impl SubWindow {
             )
     }
 
-    fn file_limit_row(
-        &self,
-        ws: &Workspace,
-        policy: &Policy,
-        spec: &LimitSpec,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn file_limit_row(&self, policy: &Policy, spec: &LimitSpec) -> Div {
         let key = spec.key;
         let val = read_policy_u32(policy, key);
-        let selected = ws.files.limit == Some(key);
-        let step = spec.step;
-        let min = spec.min;
-        let max = spec.max;
         let label = crate::i18n::tr(spec.label);
         let hint = crate::i18n::tr(spec.hint);
-        let unit = spec.unit;
-        row()
-            .justify_between()
-            .gap_3()
+        let unit = display_unit(spec.unit);
+        let err = self.file_limit_error(policy, key);
+        let conv = err
+            .is_none()
+            .then(|| conversion_hint(val, spec.unit))
+            .flatten();
+        let control = if let Some(input) = self.numeric.file_fields.get(key) {
+            row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .children(conv.map(|c| secondary(c).flex_shrink_0()))
+                .child(
+                    div().w(px(108.)).child(
+                        Input::new(input)
+                            .id(SharedString::from(format!("lim-input-{key}")))
+                            .small(),
+                    ),
+                )
+                .child(secondary(unit).w(px(38.)).flex_shrink_0())
+        } else {
+            row().items_center().flex_shrink_0().child(badge(
+                format!("{val} {unit}"),
+                BLUE,
+                BLUE_BG,
+            ))
+        };
+        column()
+            .gap_1()
             .py_2()
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                    .child(secondary(hint)),
-            )
-            .child(
                 row()
-                    .gap_1()
-                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
-                        win_action(
-                            SharedString::from(format!("lim-dec-{key}")),
-                            "−",
-                            Look::Outline,
-                            cx,
-                            move |this, _, cx| {
-                                let next = val.saturating_sub(step).max(min);
-                                this.update_ws(cx, |ws, _| set_policy_key(ws, key, next.into()));
-                            },
-                        )
-                        .small()
-                        .disabled(val <= min),
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(secondary(hint)),
                     )
-                    .child(
-                        win_action(
-                            SharedString::from(format!("lim-val-{key}")),
-                            format_limit_value(val, unit),
-                            if selected { Look::Primary } else { Look::Soft },
-                            cx,
-                            move |this, w, cx| {
-                                if let Some(input) = this.inputs.file_value.clone() {
-                                    set(&input, &val.to_string(), w, cx);
-                                    input.read(cx).focus_handle(cx).focus(w, cx);
-                                }
-                                this.update_ws(cx, |ws, _| {
-                                    ws.files.limit = Some(key);
-                                });
-                            },
-                        )
-                        .tooltip(crate::i18n::tr("点击精确输入数值"))
-                        .small(),
-                    )
-                    .child(
-                        win_action(
-                            SharedString::from(format!("lim-inc-{key}")),
-                            "+",
-                            Look::Outline,
-                            cx,
-                            move |this, _, cx| {
-                                let next = val.saturating_add(step).min(max);
-                                this.update_ws(cx, |ws, _| set_policy_key(ws, key, next.into()));
-                            },
-                        )
-                        .small()
-                        .disabled(val >= max),
-                    ),
+                    .child(control),
             )
+            .children(err.map(|msg| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(RED))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(msg)
+            }))
     }
 }
 

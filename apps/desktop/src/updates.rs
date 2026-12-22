@@ -285,6 +285,7 @@ impl Workspace {
         };
         self.capture_main_window_bounds(w);
         self.flush_window_bounds();
+        self.force_quit = true;
         self.updates.work = Work::Installing;
         let job = self
             .runtime

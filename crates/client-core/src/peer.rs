@@ -282,8 +282,9 @@ fn require_matching_server(server: Option<ServerBuild>) -> Result<ServerBuild> {
     match server {
         Some(info) if info.matches_client(VERSION, APP_VERSION) => Ok(info),
         _ => Err(ConnectError::Rejected(format!(
-            "服务端版本不匹配或缺少版本信息，请联系服主。当前客户端 {APP_VERSION}（协议 v{VERSION}）"
-        )).into()),
+            "服务端版本不匹配或缺少版本信息，请确认两端前两位版本一致或联系服主。当前客户端 {APP_VERSION}（协议 v{VERSION}）"
+        ))
+        .into()),
     }
 }
 
@@ -294,6 +295,26 @@ fn challenge_requires_a_matching_build_before_authentication() {
         require_matching_server(Some(expected.clone())).unwrap(),
         expected
     );
+    if let Some((maj, min, patch)) = pigeon_protocol::parse_stable_release(APP_VERSION) {
+        let same_series = ServerBuild {
+            release: format!("{maj}.{min}.{}", patch + 1),
+            ..expected.clone()
+        };
+        assert_eq!(
+            require_matching_server(Some(same_series.clone())).unwrap(),
+            same_series
+        );
+        let diff_minor = ServerBuild {
+            release: format!("{maj}.{}.0", min + 1),
+            ..expected.clone()
+        };
+        assert!(matches!(
+            require_matching_server(Some(diff_minor))
+                .unwrap_err()
+                .downcast_ref::<ConnectError>(),
+            Some(ConnectError::Rejected(_))
+        ));
+    }
     for build in [
         None,
         Some(ServerBuild {

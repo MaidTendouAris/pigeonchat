@@ -456,7 +456,7 @@
 无人发言时自动收起	Hide when silent
 有人说话时淡入，安静片刻后淡出。关闭后语音栏常驻。	Fade in for speech and out after a pause. Turn off to keep visible.
 右下角 · 新消息	Bottom right · Messages
-只显示当前语音频道的文字，保留 6 秒，最多 3 条。	Only text in your voice channel. Up to 3 messages for 6 seconds.
+显示当前语音频道的文字消息与频道通知，保留 6 秒，最多 3 条。	Shows text messages and channel notices in your current voice channel. Up to 3 items for 6 seconds.
 显示消息正文	Show message text
 关闭后只显示来源和发件人。直播或共享屏幕时建议关闭。	Turn off for sender only when streaming or sharing your screen.
 建议使用无边框全屏。独占全屏游戏可能无法显示覆盖层。	Borderless full screen recommended. Exclusive mode may hide the overlay.
@@ -1742,17 +1742,17 @@ GitHub 发布页	GitHub releases
 每 24 小时自动检查	Check automatically every 24 hours
 仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。	Stable releases only. You choose when to download and restart. The server and community data stay untouched.
 正在安装并重启…	Installing and restarting…
-已通过 SHA-256 校验。请先保存草稿，并确认服务端将使用相同版本。	SHA-256 verified. Save your drafts and confirm that the server will run the same version.
+已通过 SHA-256 校验。请先保存草稿；服务端与客户端前两位版本一致即可连接。	SHA-256 verified. Save your drafts; clients connect as long as MAJOR.MINOR matches the server.
 此正式版没有适用于当前服务器的可校验程序。	No verifiable server package for this platform in this release.
-请先断开服务器连接，再安装匹配版本。	Disconnect from the server before installing the matching version.
-升级后只能连接同一版本的服务器。请与服主约定升级时间。	You can only connect to servers on the same version. Coordinate with the owner before updating.
-版本不匹配，请使用与服务端相同的客户端版本 {}（协议 v{}）或联系服主。	Version mismatch. Use client {} (protocol v{}) to match the server or contact the owner.
-服务端版本不匹配或缺少版本信息，请联系服主。当前客户端 {}（协议 v{}）	Server version missing or incompatible. Contact the owner. Your client is {} (protocol v{}).
+请先断开服务器连接，再安装更新。	Disconnect from the server before installing the update.
+仅末位版本号变更时无需升级服务端；前两位版本号变更时请与服主同步升级。	Patch-only updates do not require upgrading the server; coordinate with the owner when MAJOR.MINOR changes.
+版本不匹配，请使用前两位版本匹配服务端 {} 的客户端（协议 v{}）或联系服主。	Version mismatch. Use a client matching server {}'s MAJOR.MINOR version (protocol v{}) or contact the owner.
+服务端版本不匹配或缺少版本信息，请确认两端前两位版本一致或联系服主。当前客户端 {}（协议 v{}）	Server version missing or incompatible. Ensure MAJOR.MINOR matches or contact the owner. Your client is {} (protocol v{}).
 检查服务端更新	Check server updates
 服务端已是最新版本。	The server is up to date.
 服务器正在维护，请稍后再连接	Server maintenance in progress. Reconnect later.
 查看发布说明	Release notes
-请在服务器本机备份并升级，所有客户端须使用同一版本。	Back up and update on the server host. All clients must run the same version.
+请在服务器本机备份并升级；服务端变更前两位版本后，客户端须同步升级至同系列版本。	Back up and update on the server host; clients must upgrade to the matching MAJOR.MINOR series.
 请等待文件传输和身份备份操作结束。	Wait for file transfers and identity operations to finish.
 安装并重启	Install and restart
 放弃本次下载	Discard download
@@ -1871,3 +1871,20 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 路径 MTU / 窗口	Path MTU / window
 路径拥塞事件	Congestion events
 未开启	Disabled
+天	days
+条	msgs
+字	chars
+个	count
+项	items
+小时	hours
+秒	secs
+部分数值格式或范围无效，请修正标红项后再保存。	Some values are invalid or out of range. Fix highlighted fields before saving.
+范围 1–4096 MiB	Range 1–4096 MiB
+须不小于已启用的图片与视频上限	Must be ≥ enabled image and video limits
+文字频道新消息	New text channel messages
+文字频道消息	Text channel message
+关闭窗口时最小化到系统托盘	Minimize to system tray on close
+开启后点击关闭按钮将最小化到系统托盘并保持后台运行，右键托盘图标选择「退出」才会彻底关闭。	When enabled, closing the window hides PigeonChat to the system tray and keeps calls active. Right-click the tray icon and choose Quit to exit.
+通知	Notice
+加入了服务器	joined the server
+离开了服务器	left the server

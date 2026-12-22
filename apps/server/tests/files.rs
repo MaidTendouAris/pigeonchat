@@ -945,6 +945,7 @@ async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
         serde_json::json!({"type":"hello","version":VERSION}),
         serde_json::json!({"type":"hello","version":VERSION-1,"app_version":APP_VERSION}),
         serde_json::json!({"type":"hello","version":VERSION,"app_version":"999.0.0"}),
+        serde_json::json!({"type":"hello","version":VERSION,"app_version":"0.999.0"}),
         serde_json::json!({"type":"hello","version":VERSION,"app_version":format!("{APP_VERSION}-rc.1")}),
     ] {
         let rejected = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
@@ -957,11 +958,14 @@ async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
         assert_eq!(close.error_code, 3u8.into());
         assert!(String::from_utf8_lossy(&close.reason).contains(APP_VERSION));
     }
+    // Clients with a different patch version in the same MAJOR.MINOR series must be accepted.
+    let (maj, min, patch) = pigeon_protocol::parse_stable_release(APP_VERSION).unwrap();
+    let patch_compat_version = format!("{maj}.{min}.{}", patch + 5);
     let c = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
     let (mut out, mut input) = c.open_bi().await?;
     send(
         &mut out,
-        &serde_json::json!({"type":"hello","version":VERSION,"app_version":APP_VERSION}),
+        &serde_json::json!({"type":"hello","version":VERSION,"app_version":patch_compat_version}),
     )
     .await?;
     let ServerFrame::Challenge { nonce, server } = receive(&mut input).await? else {

@@ -881,8 +881,16 @@ impl Workspace {
     pub fn file_event(&mut self, event: FileEvent) {
         match event {
             FileEvent::Unread { rooms, marker } => {
+                let had_marker = !self.files.marker.is_nil();
+                let has_new_unread = had_marker
+                    && rooms.iter().any(|(room, count)| {
+                        *count > self.files.unread.get(room).copied().unwrap_or_default()
+                    });
                 self.files.marker = marker;
                 self.files.unread = rooms.into_iter().collect();
+                if has_new_unread && self.profile.preferences.notifications.channel_messages {
+                    self.play_sound(pigeon_audio::Sound::ChannelMessage);
+                }
             }
             FileEvent::Status { policy, activity } => {
                 let first = policy.enabled
@@ -1046,9 +1054,31 @@ impl Workspace {
                     self.files.touch_temp(id);
                 }
                 let new = !self.files.cards.contains_key(&id);
+                let incoming_room = match &c.file.target {
+                    Target::Room(r)
+                        if new && self.snapshot.as_ref().is_some_and(|s| s.me != c.sender) =>
+                    {
+                        Some((*r, c.sender.clone(), c.file.name.clone()))
+                    }
+                    _ => None,
+                };
                 self.insert_card(c, true);
                 if self.files.sources.contains_key(&id) {
                     self.persist_media(id);
+                }
+                if let Some((room, sender_id, file_name)) = incoming_room {
+                    if self.text_room() == Some(room)
+                        && self.profile.preferences.notifications.channel_messages
+                    {
+                        self.play_sound(pigeon_audio::Sound::ChannelMessage);
+                    }
+                    #[cfg(windows)]
+                    if self.current_room() == Some(room) {
+                        let sender_name = self.peer_display_name(&sender_id);
+                        let summary = localized!("[文件] {file_name}", "[File] {file_name}");
+                        self.overlay
+                            .message(crate::overlay::Kind::Channel, &sender_name, &summary);
+                    }
                 }
                 if visible && new {
                     self.incoming_line();

@@ -2452,6 +2452,7 @@ impl Workspace {
         let child_indent = tree_indent(depth + 1);
         let category = item.channel.category;
         let actively_reading = selected
+            && self.private_active.is_none()
             && self.panel == Panel::Chat
             && self.focused
             && self.new_below == 0
@@ -2777,7 +2778,11 @@ impl Workspace {
         let open = member.id.clone();
         let subject = open.clone();
         let model = cx.weak_entity();
-        let selected = self.has_subwindow(&SubWindowKey::Member(member.id.clone()));
+        let selected = if mine {
+            self.has_subwindow(&SubWindowKey::Member(member.id.clone()))
+        } else {
+            self.private_active.as_deref() == Some(member.id.as_str())
+        };
         let disabled = member.server_muted
             || member.mic_muted
             || member.deafened
@@ -2818,8 +2823,12 @@ impl Workspace {
                     |drag, _, _, cx| cx.new(|_| drag.clone()),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_member(open.clone(), cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if mine {
+                    this.show_member(open.clone(), cx);
+                } else {
+                    this.open_direct(open.clone(), window, cx);
+                }
                 cx.notify();
             }))
             .child(if talking {
@@ -3534,8 +3543,18 @@ impl Workspace {
                 .child(self.channel_preview(id, cx));
         }
         let log = self.messages.get(&id);
+        let notices: Vec<&VoiceNotice> =
+            if !room.channel.text_only && self.current_room() == Some(id) {
+                self.voice_notices
+                    .iter()
+                    .filter(|notice| notice.channel == id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let has_log = self.has_chat_files()
             || log.is_some_and(|log| !log.is_empty())
+            || !notices.is_empty()
             || self.pending.values().any(|item| item.channel == Some(id));
         let feed_model = cx.weak_entity();
         let msg_list = self
@@ -3588,35 +3607,47 @@ impl Workspace {
                     }),
             )
             .children((!has_log).then(|| self.welcome(room, cx)))
-            .children(self.timeline(
-                cx,
-                log.into_iter().flat_map(|log| log.values()).map(|message| {
-                    let mine = message.sender == state.me;
-                    let can_chat =
-                        room.can_chat && (!room.channel.text_only || self.text_ready == Some(id));
-                    let bubble = if message.recalled {
-                        self.recalled_message_row(id, message, mine, cx)
-                    } else if room.channel.text_only {
-                        self.text_channel_message_row(id, message, mine, can_chat, cx)
-                    } else {
-                        self.channel_message_row(id, message, mine, can_chat, cx)
-                    };
-                    let animate = !message.recalled
-                        && self.motion.is_live_message(
-                            message.client_id,
-                            self.profile.preferences.page_animations,
-                        );
-                    (
-                        message.sent_at,
-                        animate_message_bubble(
-                            bubble,
-                            animate.then_some(("msg-anim", message.client_id.as_u128() as usize)),
-                            mine,
-                            room.channel.text_only,
+            .children(
+                self.timeline(
+                    cx,
+                    log.into_iter()
+                        .flat_map(|log| log.values())
+                        .map(|message| {
+                            let mine = message.sender == state.me;
+                            let can_chat = room.can_chat
+                                && (!room.channel.text_only || self.text_ready == Some(id));
+                            let bubble = if message.recalled {
+                                self.recalled_message_row(id, message, mine, cx)
+                            } else if room.channel.text_only {
+                                self.text_channel_message_row(id, message, mine, can_chat, cx)
+                            } else {
+                                self.channel_message_row(id, message, mine, can_chat, cx)
+                            };
+                            let animate = !message.recalled
+                                && self.motion.is_live_message(
+                                    message.client_id,
+                                    self.profile.preferences.page_animations,
+                                );
+                            (
+                                message.sent_at,
+                                animate_message_bubble(
+                                    bubble,
+                                    animate.then_some((
+                                        "msg-anim",
+                                        message.client_id.as_u128() as usize,
+                                    )),
+                                    mine,
+                                    room.channel.text_only,
+                                ),
+                            )
+                        })
+                        .chain(
+                            notices
+                                .iter()
+                                .map(|notice| (notice.at, self.voice_notice_row(notice))),
                         ),
-                    )
-                }),
-            ))
+                ),
+            )
             .children(
                 self.pending
                     .iter()
@@ -3884,6 +3915,7 @@ impl Workspace {
             .children(members.map(|member| {
                 let peer = member.id.clone();
                 let menu_peer = member.id.clone();
+                let mine = member.id == state.me;
                 let model = cx.weak_entity();
                 let speaking = if member.id == state.me {
                     self.status.transmitting
@@ -3920,10 +3952,15 @@ impl Workspace {
                             anim,
                         )
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_member(peer.clone(), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !is_text && !mine {
+                            this.open_direct(peer.clone(), window, cx);
+                        } else {
+                            this.show_member(peer.clone(), cx);
+                        }
                         cx.notify();
                     }))
+                    .test_support()
                     .context_menu(move |menu, w, cx| {
                         menus::member_menu(menu, &model, &menu_peer, w, cx)
                     })
@@ -4344,6 +4381,45 @@ impl Workspace {
                 )
                 .into_any_element()
             })
+    }
+
+    fn voice_notice_row(&self, notice: &VoiceNotice) -> AnyElement {
+        let joined = matches!(notice.kind, VoiceNoticeKind::JoinedServer);
+        let text = if joined {
+            localized!("{} 加入了服务器", "{} joined the server", notice.member)
+        } else {
+            localized!("{} 离开了服务器", "{} left the server", notice.member)
+        };
+        let time = local_time(notice.at);
+        row()
+            .w_full()
+            .justify_center()
+            .py_1()
+            .child(
+                row()
+                    .id(("voice-notice", notice.id as usize))
+                    .test_support()
+                    .aria_label(format!("{time} · {text}"))
+                    .gap_1p5()
+                    .px_3()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(WASH))
+                    .border_1()
+                    .border_color(rgb(0xe5ecf4))
+                    .child(icon(
+                        if joined {
+                            IconName::UserRound
+                        } else {
+                            IconName::LogOut
+                        },
+                        if joined { GREEN } else { DIM },
+                        12.,
+                    ))
+                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(text))
+                    .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(time)),
+            )
+            .into_any_element()
     }
 
     fn recalled_message_row(

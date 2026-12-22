@@ -324,7 +324,7 @@ async fn authenticate(
     let build = ServerBuild::local();
     ensure!(
         build.matches_client(version, &app_version),
-        "版本不匹配，请使用与服务端相同的客户端版本 {}（协议 v{}）或联系服主。",
+        "版本不匹配，请使用前两位版本匹配服务端 {} 的客户端（协议 v{}）或联系服主。",
         build.release,
         build.protocol
     );

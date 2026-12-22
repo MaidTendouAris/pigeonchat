@@ -923,8 +923,11 @@ fn receive_agc_toggle_and_member_slider_persist(cx: &mut TestAppContext) {
     });
     visual.run_until_parked();
     visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.show_member("remote".into(), cx);
+            cx.notify();
+        });
         w.render_frame(cx);
-        w.click("member-remote", cx);
     });
     with_subwindow(
         visual,
@@ -972,8 +975,11 @@ fn receive_agc_toggle_and_member_slider_persist(cx: &mut TestAppContext) {
 fn local_contacts_follow_the_server_certificate_and_survive_reload(cx: &mut TestAppContext) {
     let (model, visual, temp, _runtime) = client(cx);
     visual.update(|window, cx| {
+        model.update(cx, |this, cx| {
+            this.show_member("remote".into(), cx);
+            cx.notify();
+        });
         window.render_frame(cx);
-        window.click("member-remote", cx);
     });
     with_subwindow(
         visual,
@@ -2288,7 +2294,8 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
         w.click(("srv-nav", 1usize), cx);
         w.render_frame(cx);
         assert!(w.find(("chat-toggle", 0usize)).visible());
-        assert!(w.find(("chat-step", 0usize)).visible());
+        assert!(w.find("chat-input-days").visible());
+        assert!(w.try_find("chat-input-out_kbps").is_some());
 
         // Section 2: File Transfer and owner-only R2 settings.
         w.click(("srv-nav", 2usize), cx);
@@ -2308,15 +2315,12 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
         w.click(("file-tab", 1usize), cx);
         w.render_frame(cx);
         assert!(w.find("file-sw-protect-voice").visible());
+        assert!(w.find("lim-input-uplink_kbps").visible());
 
         w.click(("file-tab", 2usize), cx);
         w.render_frame(cx);
-        assert!(w.find("lim-val-small_mib").visible());
-        w.click("lim-val-small_mib", cx);
-        w.render_frame(cx);
-        assert!(w.find("change-limit").visible());
-        w.click("cancel-limit", cx);
-        w.render_frame(cx);
+        assert!(w.find("lim-input-small_mib").visible());
+        assert!(w.find("lim-input-store_mib").visible());
         assert!(w.try_find("file-sw-auto-clean").is_some());
 
         w.click(("file-tab", 3usize), cx);
@@ -3150,12 +3154,17 @@ fn offline_member_opens_direct_and_media_limits_are_editable(cx: &mut TestAppCon
         w.render_frame(cx);
         w.click("room-images", cx);
         w.render_frame(cx);
-        w.click("lim-inc-room.image_mib", cx);
+        w.click("lim-input-room.image_mib", cx);
+        w.press("secondary-a", cx);
+        w.input("12", cx);
+        w.render_frame(cx);
+    });
+    visual.update(|_, cx| {
         let policy = model.read(cx).files.edit.as_ref().unwrap();
         assert!(policy.enabled && policy.channel && !policy.private);
         let rules = policy.channel_media.unwrap();
         assert!(rules.images && !rules.videos && !rules.files);
-        assert_eq!(rules.image_mib, 9);
+        assert_eq!(rules.image_mib, 12);
     });
 }
 
@@ -4727,4 +4736,310 @@ fn member_connection_info_tabs_and_fingerprint_visibility(cx: &mut TestAppContex
             w.press("escape", cx);
         },
     );
+}
+
+#[gpui_kit::test]
+fn server_settings_manual_inputs_and_cross_field_validation(cx: &mut TestAppContext) {
+    use pigeon_protocol::files::{ChannelMedia, Policy};
+
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.members[0].role = Role::Owner;
+            if let Some(tools) = state.tools.as_mut() {
+                tools.channel_media = true;
+            }
+            ws.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                channel_media: Some(ChannelMedia {
+                    images: true,
+                    videos: true,
+                    files: true,
+                    image_mib: 8,
+                    video_mib: 32,
+                    file_mib: 64,
+                }),
+                ..Default::default()
+            });
+            ws.open_server_settings(cx);
+            cx.notify();
+        });
+    });
+
+    let type_into = |visual: &mut VisualTestContext,
+                     model: &Entity<Workspace>,
+                     id: &'static str,
+                     value: &str| {
+        with_subwindow(visual, model, &SubWindowKey::ServerSettings, |w, cx| {
+            w.click(id, cx);
+            w.press("secondary-a", cx);
+            w.input(value, cx);
+            w.render_frame(cx);
+        });
+    };
+
+    // 1. Messaging section uses manual numeric inputs with validation.
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        w.click(("srv-nav", 1usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("chat-step", 0usize)).is_none());
+    });
+    type_into(visual, &model, "chat-input-days", "999");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        // Out of range (1..=90) must fail validation and block apply.
+        assert!(model.read(cx).chat_edit.unwrap().validate().is_err());
+        assert!(w.find("apply-chat").disabled().unwrap_or_default());
+    });
+    type_into(visual, &model, "chat-input-days", "30");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        assert_eq!(model.read(cx).chat_edit.unwrap().days, 30);
+        assert!(model.read(cx).chat_edit.unwrap().validate().is_ok());
+        assert!(!w.find("apply-chat").disabled().unwrap_or_default());
+        w.scroll(
+            "chat-input-days",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
+            cx,
+        );
+        w.render_frame(cx);
+        w.click("reset-chat", cx);
+        w.render_frame(cx);
+        assert!(model.read(cx).chat_edit.is_none());
+
+        // 2. Channel Media section: no +/- steppers, direct manual input for video = 300 MiB.
+        w.click(("srv-nav", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("lim-inc-room.video_mib").is_none());
+        assert!(w.try_find("lim-dec-room.video_mib").is_none());
+    });
+
+    type_into(visual, &model, "lim-input-room.video_mib", "abc");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, _| {
+        assert!(w.find("apply-files").disabled().unwrap_or_default());
+    });
+
+    type_into(visual, &model, "lim-input-room.video_mib", "300");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        let draft = model.read(cx).files.edit.as_ref().unwrap();
+        let rules = draft.channel_media.unwrap();
+        assert_eq!(rules.video_mib, 300);
+        assert_eq!(rules.file_mib, 64);
+        // Video 300 MiB > general file 64 MiB -> MUST fail validation and disable apply!
+        assert!(draft.validate().is_err());
+        assert!(w.find("apply-files").disabled().unwrap_or_default());
+        w.scroll(
+            "lim-input-room.video_mib",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-400.))),
+            cx,
+        );
+        w.render_frame(cx);
+    });
+
+    // Raising general file limit to 300 MiB makes validation pass!
+    type_into(visual, &model, "lim-input-room.file_mib", "300");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        let draft = model.read(cx).files.edit.as_ref().unwrap();
+        let rules = draft.channel_media.unwrap();
+        assert_eq!(rules.video_mib, 300);
+        assert_eq!(rules.file_mib, 300);
+        assert!(draft.validate().is_ok());
+        assert!(!w.find("apply-files").disabled().unwrap_or_default());
+
+        // 3. Advanced Storage tab: store_mib > small_mib fails validation until small_mib is raised.
+        w.scroll(
+            "lim-input-room.file_mib",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(400.))),
+            cx,
+        );
+        w.render_frame(cx);
+        w.click("advanced-files", cx);
+        w.render_frame(cx);
+        w.click(("file-tab", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("lim-inc-store_mib").is_none());
+    });
+
+    type_into(visual, &model, "lim-input-store_mib", "64");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        assert!(
+            model
+                .read(cx)
+                .files
+                .edit
+                .as_ref()
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(w.find("apply-files").disabled().unwrap_or_default());
+    });
+
+    type_into(visual, &model, "lim-input-small_mib", "64");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        assert!(
+            model
+                .read(cx)
+                .files
+                .edit
+                .as_ref()
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        assert!(!w.find("apply-files").disabled().unwrap_or_default());
+
+        // Discarding restores live policy cleanly.
+        w.click("discard-files", cx);
+        w.render_frame(cx);
+        assert!(model.read(cx).files.edit.is_none());
+        w.press("escape", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
+    cx: &mut TestAppContext,
+) {
+    use pigeon_protocol::{Presence, ServerFrame, TextState};
+
+    let (model, visual, temp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1200.), px(820.)));
+
+    // 1. Left-clicking a member in the voice channel tree or voice roster opens DM (not Member subwindow).
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(model.read(cx).private_active.is_none());
+        w.click("member-remote", cx);
+        w.render_frame(cx);
+        assert_eq!(model.read(cx).private_active.as_deref(), Some("remote"));
+        assert!(
+            !model
+                .read(cx)
+                .has_subwindow(&SubWindowKey::Member("remote".into()))
+        );
+
+        // Return to voice channel and click roster-member-remote -> also opens DM.
+        model.update(cx, |this, cx| {
+            this.private_active = None;
+            this.selected = Some(1);
+            this.show_members = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("roster-member-remote", cx);
+        w.render_frame(cx);
+        assert_eq!(model.read(cx).private_active.as_deref(), Some("remote"));
+        assert!(
+            !model
+                .read(cx)
+                .has_subwindow(&SubWindowKey::Member("remote".into()))
+        );
+    });
+
+    // 2. Voice channel server join/leave notices appear with timestamp inside voice channel and disappear when not in voice.
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            this.private_active = None;
+            this.selected = Some(1);
+            this.control(ServerFrame::Presence {
+                event: Presence::ServerJoined,
+                in_channel: false,
+                member: Some("Alice".into()),
+            });
+            this.control(ServerFrame::Presence {
+                event: Presence::ServerLeft,
+                in_channel: false,
+                member: Some("Bob".into()),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(model.read(cx).voice_notices.len(), 2);
+        let n1 = w.find(("voice-notice", 1usize));
+        let n2 = w.find(("voice-notice", 2usize));
+        assert!(n1.visible());
+        assert!(n2.visible());
+        assert!(n1.label().is_some_and(|l| l.contains("Alice")));
+        assert!(n2.label().is_some_and(|l| l.contains("Bob")));
+
+        // Leaving the voice channel clears notices and prevents new notices while outside any voice channel.
+        model.update(cx, |this, cx| {
+            let mut left = this.snapshot.clone().unwrap();
+            left.room = None;
+            this.control(ServerFrame::Snapshot { state: left });
+            this.control(ServerFrame::Presence {
+                event: Presence::ServerJoined,
+                in_channel: false,
+                member: Some("Charlie".into()),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(model.read(cx).voice_notices.is_empty());
+        assert!(w.try_find(("voice-notice", 1usize)).is_none());
+        assert!(w.try_find(("voice-notice", 3usize)).is_none());
+    });
+
+    // 3. Text channel unread pill stays visible on the right even when a DM is open, and new channel sound setting exists.
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            let state = this.snapshot.as_mut().unwrap();
+            state.channels[1].channel.text_only = true;
+            this.selected = Some(2);
+            this.text_ready = Some(2);
+            this.private_active = Some("remote".into());
+            this.control(ServerFrame::TextState {
+                state: TextState {
+                    channel: 2,
+                    oldest: 1,
+                    latest: 3,
+                    unread: 3,
+                },
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(("room-unread", 2usize)).visible());
+        assert!(
+            model
+                .read(cx)
+                .profile
+                .preferences
+                .notifications
+                .channel_messages
+        );
+    });
+
+    // 4. Close-to-tray defaults to enabled and can be toggled and persisted in Settings -> Appearance.
+    visual.update(|w, cx| {
+        assert!(model.read(cx).profile.preferences.close_to_tray);
+        assert!(model.read(cx).should_hide_on_close());
+        w.click("dock-settings", cx);
+        w.click(("settings-page", SettingsPage::Notifications as usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("sounds-channel-messages").visible());
+        w.click("sounds-channel-messages", cx);
+        assert!(
+            !model
+                .read(cx)
+                .profile
+                .preferences
+                .notifications
+                .channel_messages
+        );
+
+        w.click(("settings-page", SettingsPage::Appearance as usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("close-to-tray").visible());
+        w.click("close-to-tray", cx);
+        assert!(!model.read(cx).profile.preferences.close_to_tray);
+        assert!(!model.read(cx).should_hide_on_close());
+    });
+    let saved = ProfileStore::open(temp.path().into())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert!(!saved.preferences.close_to_tray);
+    assert!(!saved.preferences.notifications.channel_messages);
 }

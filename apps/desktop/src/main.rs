@@ -14,6 +14,7 @@ mod overlay;
 mod scrolling;
 mod settings;
 mod subwindows;
+mod tray;
 #[cfg(test)]
 mod ui_tests;
 mod updates;

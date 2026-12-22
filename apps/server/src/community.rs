@@ -927,6 +927,7 @@ impl Community {
                 observer.send(ServerFrame::Presence {
                     event,
                     in_channel: member.room.is_some() && observer.user.room == member.room,
+                    member: Some(member.name.clone()),
                 });
             }
         }
@@ -1157,6 +1158,7 @@ impl Community {
                 observer.send(ServerFrame::Presence {
                     event,
                     in_channel: true,
+                    member: self.online.get(id).map(|s| s.user.name.clone()),
                 });
             }
         }

@@ -815,8 +815,9 @@ async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
                 frame,
                 ServerFrame::Presence {
                     event: Presence::ServerJoined,
-                    in_channel: false
-                }
+                    in_channel: false,
+                    member: Some(name),
+                } if name == "Guest"
             )
         })
         .await?;
@@ -841,7 +842,8 @@ async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
                 frame,
                 ServerFrame::Presence {
                     event: Presence::ChannelJoined,
-                    in_channel: true
+                    in_channel: true,
+                    ..
                 }
             )
         })
@@ -853,7 +855,8 @@ async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
                 frame,
                 ServerFrame::Presence {
                     event: Presence::ChannelLeft,
-                    in_channel: true
+                    in_channel: true,
+                    ..
                 }
             )
         })
@@ -971,8 +974,9 @@ async fn presence_away_and_pokes_follow_room_visibility() -> Result<()> {
                 frame,
                 ServerFrame::Presence {
                     event: Presence::ServerLeft,
-                    in_channel: false
-                }
+                    in_channel: false,
+                    member: Some(name),
+                } if name == "Observer"
             )
         })
         .await?;

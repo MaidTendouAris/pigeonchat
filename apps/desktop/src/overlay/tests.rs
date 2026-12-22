@@ -253,6 +253,37 @@ fn only_live_incoming_frames_reach_the_overlay(cx: &mut TestAppContext) {
             state.room = Some(2);
             w.control(ServerFrame::Snapshot { state });
             assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
+
+            // Voice channel server join/leave notices reach the overlay while in a voice channel,
+            // survive voice text chat toggle off, and clear when leaving the voice channel.
+            w.control(ServerFrame::Presence {
+                event: pigeon_protocol::Presence::ServerJoined,
+                in_channel: false,
+                member: Some("Alice".into()),
+            });
+            w.control(ServerFrame::Message {
+                message: message(5, 2, "remote"),
+            });
+            let msgs = &w.overlay.session.as_ref().unwrap().messages;
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0].kind, Kind::Notice);
+            assert_eq!(msgs[0].name, "Alice");
+            assert_eq!(msgs[1].kind, Kind::Channel);
+            w.overlay.clear_channel_messages();
+            let msgs = &w.overlay.session.as_ref().unwrap().messages;
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].kind, Kind::Notice);
+
+            let mut left = w.snapshot.clone().unwrap();
+            left.room = None;
+            w.control(ServerFrame::Snapshot { state: left });
+            assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
+            w.control(ServerFrame::Presence {
+                event: pigeon_protocol::Presence::ServerLeft,
+                in_channel: false,
+                member: Some("Alice".into()),
+            });
+            assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
         })
     });
 }

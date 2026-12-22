@@ -475,6 +475,7 @@ impl Display {
             for message in messages {
                 let (label, color) = match message.kind {
                     Kind::Channel => (crate::i18n::tr("频道"), BLUE),
+                    Kind::Notice => (crate::i18n::tr("通知"), MINT),
                 };
                 let y = top as f32;
                 let height = if message.text.is_some() { 62 } else { 38 };

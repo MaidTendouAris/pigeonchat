@@ -81,6 +81,9 @@ impl Updates {
         let session = self.server.as_ref()?;
         if let Some(Check::Done(Ok(release))) = &session.check
             && release.is_newer_than(&session.build.release)
+            && !session
+                .build
+                .matches_client(session.build.protocol, release.tag.trim_start_matches('v'))
         {
             return Some(release);
         }
@@ -144,8 +147,8 @@ impl Workspace {
             && self.me().is_some_and(|m| m.role == Role::Owner)
         {
             self.center.push(localized!(
-                "{} 的服务端可升级到 {}，请同步更新客户端。",
-                "Server update for {} · {}. Update clients together.",
+                "{} 的服务端可升级到 {}，前两位版本变更时请同步更新客户端。",
+                "Server update for {} · {}. Update clients together when MAJOR.MINOR changes.",
                 state.server,
                 release.tag
             ));
@@ -221,6 +224,23 @@ mod tests {
                 updates.server_logout();
                 assert!(pending.unwrap().send(Err(Problem::Network)).is_err());
                 updates.server_login(ServerBuild::local());
+                // A client-only patch release (same MAJOR.MINOR) must not nag the server owner.
+                if let Some((maj, min, patch)) =
+                    pigeon_protocol::parse_stable_release(pigeon_protocol::APP_VERSION)
+                {
+                    updates.observe_owner(true, false, |_, tx| {
+                        tx.send(Ok(Release {
+                            tag: format!("v{maj}.{min}.{}", patch + 1),
+                            package: None,
+                        }))
+                        .unwrap();
+                    });
+                    assert!(ws.poll_server_update());
+                    assert!(ws.updates.available_server().is_none());
+                    ws.updates.server_logout();
+                    ws.updates.server_login(ServerBuild::local());
+                }
+                let updates = &mut ws.updates;
                 updates.observe_owner(true, false, |target, tx| {
                     assert_eq!(target, ServerTarget::local());
                     tx.send(Ok(Release {

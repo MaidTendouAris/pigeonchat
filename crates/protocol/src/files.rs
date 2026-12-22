@@ -264,12 +264,27 @@ impl Policy {
     pub fn validate(&self) -> Result<()> {
         if let Some(r) = self.channel_media {
             ensure!(
-                [r.image_mib, r.video_mib]
+                [r.image_mib, r.video_mib, r.file_mib]
                     .iter()
-                    .all(|n| (1..=256).contains(n))
-                    && (1..=4096).contains(&r.file_mib),
-                "频道图片和视频限制须为 1–256 MiB，通用文件为 1–4096 MiB"
+                    .all(|n| (1..=4096).contains(n)),
+                "频道图片、视频和通用文件单文件上限须为 1–4096 MiB"
             );
+            if r.files && r.images {
+                ensure!(
+                    r.file_mib >= r.image_mib,
+                    "通用文件上限（{} MiB）不得小于图片上限（{} MiB）",
+                    r.file_mib,
+                    r.image_mib
+                );
+            }
+            if r.files && r.videos {
+                ensure!(
+                    r.file_mib >= r.video_mib,
+                    "通用文件上限（{} MiB）不得小于视频上限（{} MiB）",
+                    r.file_mib,
+                    r.video_mib
+                );
+            }
         }
         for n in [
             self.uplink_kbps,
@@ -932,7 +947,53 @@ fn media_fallback_obeys_size_and_disabled_types() {
     assert!(rules.classify("X.mp4", 3 * MIB + 1).is_err());
     rules.images = false;
     assert!(rules.classify("X.PNG", 2 * MIB).is_err());
-    rules.video_mib = 257;
+
+    // Video limit >= 300 MiB is allowed when file_mib >= video_mib, rejected when file_mib < video_mib.
+    let valid_large_video = ChannelMedia {
+        images: true,
+        videos: true,
+        files: true,
+        image_mib: 64,
+        video_mib: 300,
+        file_mib: 300,
+    };
+    assert!(
+        Policy {
+            channel_media: Some(valid_large_video),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        Policy {
+            channel_media: Some(ChannelMedia {
+                file_mib: 299,
+                ..valid_large_video
+            }),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    // Image limit larger than general file limit is also rejected when both are enabled.
+    assert!(
+        Policy {
+            channel_media: Some(ChannelMedia {
+                images: true,
+                videos: false,
+                files: true,
+                image_mib: 128,
+                video_mib: 32,
+                file_mib: 64,
+            }),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    // Exceeding 4096 MiB hard cap is rejected.
+    rules.video_mib = 4097;
     assert!(
         Policy {
             channel_media: Some(rules),
