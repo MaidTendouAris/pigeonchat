@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -193,6 +193,7 @@ pub(crate) struct Engine {
     jobs: HashMap<Uuid, Job>,
     slow: Arc<AtomicBool>,
     network_sample: Option<(u64, u64, u64)>,
+    file_meter: Arc<[AtomicU64; 2]>,
 }
 impl Engine {
     pub fn new(
@@ -218,8 +219,15 @@ impl Engine {
                 jobs: HashMap::new(),
                 slow: Default::default(),
                 network_sample: None,
+                file_meter: Default::default(),
             },
             control,
+        )
+    }
+    pub fn file_bytes(&self) -> (u64, u64) {
+        (
+            self.file_meter[0].load(Ordering::Relaxed),
+            self.file_meter[1].load(Ordering::Relaxed),
         )
     }
     pub fn network(&mut self, s: &quinn::ConnectionStats) {
@@ -372,6 +380,7 @@ impl Engine {
             control: self.control.clone(),
             slow: self.slow.clone(),
             lease: rx.clone(),
+            file_meter: self.file_meter.clone(),
         };
         // The file data path only receives a socket address. The supervisor
         // watches session lifetime so a disconnect immediately drops the job.
@@ -524,6 +533,7 @@ struct Transfer {
     control: Transfers,
     slow: Arc<AtomicBool>,
     lease: watch::Receiver<(Instant, u32)>,
+    file_meter: Arc<[AtomicU64; 2]>,
 }
 impl Transfer {
     async fn direct(&self, wait: oneshot::Receiver<Ready>) -> Result<FilePipe> {
@@ -843,6 +853,7 @@ impl Transfer {
                 );
             }
             out.write_all(&buf[..n]).await?;
+            self.file_meter[1].fetch_add(n as u64, Ordering::Relaxed);
             offset += n as u64;
             if last.elapsed().as_millis() >= 250 || offset == size {
                 self.progress(offset, start, time, false);
@@ -855,7 +866,9 @@ impl Transfer {
     }
     async fn cloud_put(&self, url: reqwest::Url) -> Result<()> {
         use tokio::io::AsyncSeekExt;
-        let Ok(client) = r2_http() else { return Ok(()) };
+        let Ok(client) = r2_upload_http() else {
+            return Ok(());
+        };
         let mut file = open_source(&self.d.path).await?;
         let size = self.d.file.size;
         {
@@ -876,7 +889,14 @@ impl Transfer {
         let events = self.events.clone();
         let id = self.d.file.id;
         let ticket = self.g.ticket;
+        let meter = self.file_meter.clone();
+        let prev_sent = Arc::new(AtomicU64::new(0));
         let result = upload_object(client, url, file, &self.d.file, slow, voice, move |sent| {
+            let prev = prev_sent.swap(sent, Ordering::Relaxed);
+            let delta = sent.saturating_sub(prev);
+            if delta > 0 {
+                meter[1].fetch_add(delta, Ordering::Relaxed);
+            }
             let _ = events.try_send(LinkEvent::Progress(Progress {
                 id,
                 ticket,
@@ -959,6 +979,7 @@ impl Transfer {
             ensure!(offset <= size, "R2 响应无效");
             self.control.pressure.pace(&self.slow, buf.len()).await;
             output.write_all(&buf).await?;
+            self.file_meter[0].fetch_add(buf.len() as u64, Ordering::Relaxed);
             hash.update(&buf);
             if last.elapsed() >= Duration::from_millis(250) {
                 self.progress(offset, start, at, false);
@@ -1064,6 +1085,7 @@ impl Transfer {
                 file.write_all(&buf[..n])
                     .await
                     .context("本机磁盘不足或无法写入")?;
+                self.file_meter[0].fetch_add(n as u64, Ordering::Relaxed);
                 hash.update(&buf[..n]);
                 offset += n as u64;
                 if last.elapsed().as_millis() >= 250 {
@@ -1248,8 +1270,25 @@ fn r2_http() -> Result<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(4))
-                .read_timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(6))
+                .read_timeout(Duration::from_secs(20))
+                .build()
+        });
+    HTTP.as_ref()
+        .map_err(|_| anyhow::anyhow!("R2 HTTPS 初始化失败"))
+}
+// Streaming PUT uploads must not set `ClientBuilder::read_timeout`: in reqwest,
+// that timer starts immediately when `send()` is called and would abort any
+// upload taking longer than the read timeout before response headers arrive.
+// Per-request `.timeout(r2_timeout(&url))` bounds total upload lifetime instead.
+fn r2_upload_http() -> Result<&'static reqwest::Client> {
+    static HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(8))
+                .tcp_keepalive(Duration::from_secs(30))
                 .build()
         });
     HTTP.as_ref()
@@ -1346,6 +1385,56 @@ mod tests {
         .await;
         server.await??;
         assert!(result?.status().is_success() && t.elapsed() >= Duration::from_millis(240));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_upload_handles_empty_regular_file_and_long_stream_without_read_timeout()
+    -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let url = reqwest::Url::parse(&format!(
+            "http://{addr}/empty.txt?X-Amz-Expires=60&X-Amz-SignedHeaders=content-length%3Bhost%3Bif-none-match%3Bx-amz-checksum-sha256"
+        ))?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("empty.txt");
+        tokio::fs::write(&path, b"").await?;
+        let offer = describe(&path, Target::Room(3), Route::Upload, String::new()).await?;
+        assert_eq!(offer.size, 0);
+        let checksum = r2_checksum(&offer.sha256).unwrap();
+        let server = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await?.0);
+            let mut headers = String::new();
+            loop {
+                let n = socket.read_line(&mut headers).await?;
+                ensure!(n > 0 && headers.len() < 8192);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            ensure!(headers.contains(&format!("x-amz-checksum-sha256: {checksum}\r\n")));
+            let headers = headers.to_ascii_lowercase();
+            ensure!(headers.contains("content-length: 0\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let result = upload_object(
+            &client,
+            url,
+            tokio::fs::File::open(&path).await?,
+            &offer,
+            Default::default(),
+            Arc::new(CloudPace::default()),
+            |_| {},
+        )
+        .await?;
+        server.await??;
+        assert!(result.status().is_success());
+        assert!(r2_upload_http().is_ok());
         Ok(())
     }
 

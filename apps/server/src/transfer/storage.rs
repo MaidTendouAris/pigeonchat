@@ -7,6 +7,7 @@ pub(super) struct Record {
     pub card: Card,
     pub blob: Uuid,
     pub ready: bool,
+    pub cloud_only: bool,
 }
 pub(super) struct Vault {
     pub db: Connection,
@@ -58,14 +59,23 @@ impl Vault {
             .transpose()?
             .unwrap_or_default();
         policy.validate()?;
+        let mut cloud_only = HashSet::new();
+        {
+            let mut query = db.prepare("SELECT blob FROM file_cloud_only")?;
+            for id in query.query_map([], |r| r.get::<_, String>(0))? {
+                cloud_only.insert(id?.parse()?);
+            }
+        }
         let mut records = HashMap::new();
         {
             let mut query = db.prepare("SELECT blob,card,ready FROM attachments")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let card: Card = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let blob: Uuid = row.get::<_, String>(0)?.parse()?;
                 let record = Record {
-                    blob: row.get::<_, String>(0)?.parse()?,
+                    cloud_only: cloud_only.contains(&blob),
+                    blob,
                     ready: row.get(2)?,
                     card,
                 };
@@ -82,13 +92,6 @@ impl Vault {
             let mut q = db.prepare("SELECT id FROM file_retired")?;
             for row in q.query_map([], |r| r.get::<_, String>(0))? {
                 pending.insert(row?.parse()?);
-            }
-        }
-        let mut cloud_only = HashSet::new();
-        {
-            let mut query = db.prepare("SELECT blob FROM file_cloud_only")?;
-            for id in query.query_map([], |r| r.get::<_, String>(0))? {
-                cloud_only.insert(id?.parse()?);
             }
         }
         let mut v = Self {
@@ -202,7 +205,7 @@ impl Vault {
     pub fn counters(&self) -> (u64, u64) {
         let mut used = 0;
         let mut reserved = 0;
-        for r in self.records.values() {
+        for r in self.records.values().filter(|r| !r.cloud_only) {
             if r.ready {
                 used += r.card.file.size
             } else {
@@ -222,18 +225,22 @@ impl Vault {
         ensure!(!self.fault, "留存目录异常，请服主修复后重启");
         let f = &card.file;
         let size = f.size;
-        let mut personal = size;
+        let mut personal_local = if cloud_only { 0 } else { size };
         let mut count = 1;
-        let mut room = size;
+        let mut room_local = if cloud_only { 0 } else { size };
         let mut recipient = 0;
         let mut from = 0;
         for r in self.records.values() {
             if r.card.sender == card.sender {
-                personal += r.card.file.size;
+                if !r.cloud_only {
+                    personal_local += r.card.file.size;
+                }
                 count += 1;
             }
             if r.card.file.target == f.target {
-                room += r.card.file.size;
+                if !r.cloud_only {
+                    room_local += r.card.file.size;
+                }
                 recipient += 1;
                 if r.card.sender == card.sender {
                     from += 1
@@ -241,11 +248,14 @@ impl Vault {
             }
         }
         ensure!(
-            personal <= mib(p.user_mib) && count <= p.user_count,
+            count <= p.user_count && (cloud_only || personal_local <= mib(p.user_mib)),
             "个人留存容量或文件数不足"
         );
         if f.target.room().is_some() {
-            ensure!(room <= mib(p.channel_mib), "频道留存容量不足");
+            ensure!(
+                cloud_only || room_local <= mib(p.channel_mib),
+                "频道留存容量不足"
+            );
         } else {
             ensure!(
                 recipient < 32 && from < 5,
@@ -254,7 +264,8 @@ impl Vault {
         }
         let (used, reserved) = self.counters();
         ensure!(
-            self.records.len() < p.count as usize && used + reserved + size <= mib(p.total_mib),
+            self.records.len() < p.count as usize
+                && (cloud_only || used + reserved + size <= mib(p.total_mib)),
             "服务器留存容量或文件数不足"
         );
         // Free space already excludes bytes present on disk. Only remaining
@@ -262,7 +273,7 @@ impl Vault {
         let growth: u64 = self
             .records
             .values()
-            .filter(|r| !r.ready)
+            .filter(|r| !r.ready && !r.cloud_only)
             .map(|r| {
                 let written = regular(&self.path(r.blob, false)).unwrap_or(0);
                 r.card.file.size.saturating_sub(written)
@@ -293,6 +304,7 @@ impl Vault {
                 card,
                 blob,
                 ready: false,
+                cloud_only,
             },
         );
         Ok(())
@@ -358,6 +370,7 @@ impl Vault {
                 card: card.clone(),
                 blob: r.blob,
                 ready: true,
+                cloud_only,
             },
         );
         Ok(card)
@@ -405,7 +418,7 @@ impl Vault {
         let mut candidates: Vec<_> = self
             .records
             .values()
-            .filter(|r| r.ready && !busy.contains(&r.card.file.id))
+            .filter(|r| r.ready && !r.cloud_only && !busy.contains(&r.card.file.id))
             .collect();
         candidates.sort_by_key(|r| {
             (
@@ -542,6 +555,7 @@ mod tests {
                     card: c,
                     blob: Uuid::new_v4(),
                     ready: true,
+                    cloud_only: false,
                 },
             );
         }
@@ -578,6 +592,30 @@ mod tests {
         fs::create_dir(file)?;
         assert!(v.remove(id).is_err());
         assert_eq!(v.counters(), (0, mib(5)));
+        Ok(())
+    }
+    #[test]
+    fn cloud_only_reservations_bypass_local_disk_byte_caps_and_auto_clean() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::Store::open(&dir.path().join("community.sqlite3"), 7)?;
+        let (mut v, mut p) = Vault::open(dir.path(), 7)?;
+        p.total_mib = 10;
+        p.user_mib = 6;
+        p.channel_mib = 7;
+        p.free_mib = 16_777_216;
+        p.user_count = 2;
+        let big = card(mib(120), now(), "a", 1);
+        v.reserve_for(big.clone(), &p, true)?;
+        assert_eq!(v.counters(), (0, 0));
+        v.records.get_mut(&big.file.id).unwrap().ready = true;
+        assert_eq!(v.counters(), (0, 0));
+        assert!(v.preview(&p, &HashSet::new(), false).is_empty());
+        v.reserve_for(card(mib(80), now(), "a", 1), &p, true)?;
+        // Count cap still applies to cloud-only objects to prevent spam.
+        assert!(
+            v.reserve_for(card(mib(1), now(), "a", 1), &p, true)
+                .is_err()
+        );
         Ok(())
     }
 }

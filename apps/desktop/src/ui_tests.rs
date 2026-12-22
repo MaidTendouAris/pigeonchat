@@ -1276,10 +1276,11 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
     });
     with_subwindow(visual, &model, &SubWindowKey::Media, |w, cx| {
         assert!(w.find("viewer-canvas").visible());
+        assert!(w.try_find("media-close").is_none());
         w.click("zoom-in", cx);
         w.render_frame(cx);
         assert!(w.find("zoom-fit").visible());
-        w.click("media-close", cx);
+        w.press("escape", cx);
     });
     visual.run_until_parked();
     visual.update(|w, cx| {
@@ -3803,7 +3804,11 @@ fn media_viewer_supports_light_theme_drag_pan_wheel_zoom_and_rotate(cx: &mut Tes
                 "90° rotation should flip 800x400 to portrait: {rotated:?}"
             );
 
-            w.click("media-close", cx);
+            assert!(
+                w.try_find("media-close").is_none(),
+                "image viewer should not render a duplicate header close button"
+            );
+            w.press("escape", cx);
         })
         .unwrap();
 }
@@ -4304,4 +4309,422 @@ fn channel_switch_preserves_image_layout_without_reflow(cx: &mut TestAppContext)
             "warm media row height changed across channel switch: {warm_row_before:?} -> {warm_row_after:?}"
         );
     });
+}
+
+#[gpui_kit::test]
+fn animated_gif_viewer_and_hidden_staging_details_for_members(cx: &mut TestAppContext) {
+    use image::codecs::gif::GifEncoder;
+    use pigeon_protocol::{TextState, files::*};
+    use std::time::{Duration, Instant};
+
+    let (model, visual, dir, _rt) = client(cx);
+    visual.executor().allow_parking();
+    let gif_path = dir.path().join("dance.gif");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut bytes);
+        for (i, rgb) in [[220u8, 40, 40], [40, 200, 80], [50, 90, 240]]
+            .into_iter()
+            .enumerate()
+        {
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(
+                        32,
+                        24,
+                        image::Rgba([rgb[0], rgb[1], rgb[2], 255]),
+                    ),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(if i == 0 { 0 } else { 80 }, 1),
+                ))
+                .unwrap();
+        }
+    }
+    std::fs::write(&gif_path, &bytes).unwrap();
+    let sha256 = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes));
+    let gif_id = uuid::Uuid::new_v4();
+    let staging_id = uuid::Uuid::new_v4();
+
+    // 1. Incoming FileEvent::Staging from another member is ignored (never shown prematurely).
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.channels[0].channel.text_only = true;
+            state.unread = vec![TextState {
+                channel: 1,
+                oldest: 0,
+                latest: 0,
+                unread: 0,
+            }];
+            ws.selected = Some(1);
+            ws.text_ready = Some(1);
+            ws.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                channel_media: Some(ChannelMedia {
+                    images: true,
+                    videos: true,
+                    files: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            ws.file_event(FileEvent::Staging {
+                card: Card {
+                    file: Offer {
+                        id: staging_id,
+                        target: Target::Room(1),
+                        route: Route::Upload,
+                        name: "uploading.png".into(),
+                        size: 4096,
+                        sha256: "b".repeat(64),
+                        caption: String::new(),
+                        width: Some(200),
+                        height: Some(200),
+                    },
+                    sender: "other".into(),
+                    author: "Other".into(),
+                    created: 100,
+                    expires: 0,
+                    unavailable: None,
+                },
+                cancel: false,
+            });
+            assert!(
+                !ws.files.cards.contains_key(&staging_id),
+                "staging event must not show premature card to other clients"
+            );
+
+            // 2. Published animated GIF decodes all 3 frames for inline chat preview & viewer.
+            ws.files.sources.insert(gif_id, gif_path.clone());
+            ws.file_event(FileEvent::Published(Card {
+                file: Offer {
+                    id: gif_id,
+                    target: Target::Room(1),
+                    route: Route::Upload,
+                    name: "dance.gif".into(),
+                    size: bytes.len() as u64,
+                    sha256: sha256.clone(),
+                    caption: String::new(),
+                    width: Some(32),
+                    height: Some(24),
+                },
+                sender: "me".into(),
+                author: "我".into(),
+                created: 101,
+                expires: i64::MAX,
+                unavailable: None,
+            }));
+            ws.preview_saved(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+    });
+    let start = Instant::now();
+    loop {
+        visual.run_until_parked();
+        if visual.update(|w, cx| {
+            w.render_frame(cx);
+            model
+                .read(cx)
+                .files
+                .previews
+                .get(&gif_id)
+                .is_some_and(|img| img.frame_count() == 3)
+        }) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "animated GIF preview did not decode all 3 frames"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Open animated GIF in MediaViewer: no duplicate close button, multi-frame render & rotation.
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click(("expand-image", 0usize), cx);
+    });
+    with_subwindow(visual, &model, &SubWindowKey::Media, |w, cx| {
+        assert!(w.find("viewer-canvas").visible());
+        assert!(w.try_find("media-close").is_none());
+        w.click("media-rotate", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+    });
+
+    // 3. Regular members do not see owner/admin-only file policy internals in Server Settings.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            if let Some(s) = ws.snapshot.as_mut()
+                && let Some(me) = s.members.iter_mut().find(|m| m.id == s.me)
+            {
+                me.role = Role::Member;
+            }
+            ws.open_server_settings(cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        w.click(("srv-nav", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("inspect-files").is_none());
+        assert!(w.try_find(("file-tab", 0usize)).is_none());
+        assert!(w.try_find(("admin-file-tab", 0usize)).is_none());
+        w.press("escape", cx);
+    });
+
+    // 4. Admins get read-only monitor access without owner-only stop/clean controls.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            if let Some(s) = ws.snapshot.as_mut()
+                && let Some(me) = s.members.iter_mut().find(|m| m.id == s.me)
+            {
+                me.role = Role::Admin;
+            }
+            ws.files.activity = Some(Activity::default());
+            ws.open_server_settings(cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        w.click(("srv-nav", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("inspect-files").visible());
+        assert!(w.try_find("stop-files").is_none());
+        w.click(("admin-file-tab", 1usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("preview-clean").is_none());
+        w.press("escape", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn member_connection_info_tabs_and_fingerprint_visibility(cx: &mut TestAppContext) {
+    use pigeon_protocol::{MemberConnectionInfo, MemberQuotaStats, TrafficStats};
+    use std::time::Instant;
+
+    let (model, visual, _dir, _rt) = client(cx);
+    let owner_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let admin_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let member_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+    let guest_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+
+    let make_member = |id: &str, voice_id: u64, name: &str, role: Role| Member {
+        id: id.into(),
+        voice_id,
+        name: name.into(),
+        role,
+        room: Some(1),
+        server_muted: false,
+        mic_muted: false,
+        deafened: false,
+        away: None,
+        description: String::new(),
+        avatar: None,
+        voice_granted: false,
+    };
+
+    let sample_info = |target: &str, viewer_role: Role, target_role: Role, is_self: bool| {
+        let can_fp = pigeon_protocol::can_view_fingerprint(viewer_role, target_role);
+        let can_addr = pigeon_protocol::can_view_client_address(viewer_role, target_role, is_self);
+        MemberConnectionInfo {
+            member: target.into(),
+            connected_secs: 5545, // 01:32:25
+            idle_secs: 4883,      // 01:21:23
+            ping_ms: 265.0,
+            ping_jitter_ms: 151.7,
+            client_address: can_addr.then(|| "117.182.23.85:4760".into()),
+            identity_fingerprint: can_fp.then(|| target.into()),
+            total: TrafficStats {
+                loss_total_pct: 20.42,
+                loss_in_pct: 1.51,
+                loss_out_pct: 19.20,
+                packets_in: 42_440,
+                packets_out: 31_410,
+                bytes_in: 8_147_435,
+                bytes_out: 5_305_794,
+                bps_in_1s: 182,
+                bps_out_1s: 600,
+                bps_in_1m: 85,
+                bps_out_1m: 129,
+            },
+            speech: TrafficStats::default(),
+            keepalive: TrafficStats::default(),
+            control: TrafficStats::default(),
+            file_bps_in: 0,
+            file_bps_out: 0,
+            quota: MemberQuotaStats {
+                chat_burst_used: 1,
+                chat_burst_limit: 10,
+                history_pages_used: 2,
+                history_pages_limit: 12,
+                voice_pps_used: 0,
+                voice_pps_limit: 65,
+                voice_target_kbps: Some(28),
+                chat_out_kbps: 256,
+                file_enabled: true,
+                file_up_kbps: 512,
+                file_down_kbps: 1024,
+                file_stored_bytes: 2 * 1024 * 1024,
+                file_stored_limit_mib: 64,
+                file_stored_count: 3,
+                file_stored_count_limit: 50,
+                file_bytes_in: 1024,
+                file_bytes_out: 2048,
+                current_mtu: 1200,
+                cwnd: 14_720,
+                congestion_events: 0,
+            },
+        }
+    };
+
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            let state = ws.snapshot.as_mut().unwrap();
+            state.me = owner_id.clone();
+            state.members = vec![
+                make_member(&owner_id, 1, "服主大人", Role::Owner),
+                make_member(&admin_id, 2, "管理员甲", Role::Admin),
+                make_member(&member_id, 3, "高人来了", Role::Member),
+                make_member(&guest_id, 4, "路过访客", Role::Guest),
+            ];
+            ws.member_info.insert(
+                member_id.clone(),
+                (
+                    sample_info(&member_id, Role::Owner, Role::Member, false),
+                    Instant::now(),
+                ),
+            );
+            ws.open_member_window(member_id.clone(), cx);
+            cx.notify();
+        });
+    });
+
+    // 1. Owner inspects Member: sees fingerprint, address, and can switch through all 5 tabs.
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member(member_id.clone()),
+        |w, cx| {
+            assert!(w.find("copy-member-fp").visible());
+            assert!(w.find("copy-member-addr").visible());
+            for tab in 0usize..5 {
+                w.click(("member-stats-tab", tab), cx);
+                w.render_frame(cx);
+            }
+            w.press("escape", cx);
+        },
+    );
+
+    // 2. Admin inspects Owner: MUST NEVER see fingerprint OR owner address!
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().me = admin_id.clone();
+            ws.member_info.insert(
+                owner_id.clone(),
+                (
+                    sample_info(&owner_id, Role::Admin, Role::Owner, false),
+                    Instant::now(),
+                ),
+            );
+            ws.open_member_window(owner_id.clone(), cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member(owner_id.clone()),
+        |w, cx| {
+            assert!(
+                w.try_find("copy-member-fp").is_none(),
+                "Admin must NEVER see Owner's identity fingerprint in UI"
+            );
+            assert!(w.try_find("copy-member-addr").is_none());
+            w.press("escape", cx);
+        },
+    );
+
+    // 3. Admin inspects Member: CAN see fingerprint and address.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.member_info.insert(
+                member_id.clone(),
+                (
+                    sample_info(&member_id, Role::Admin, Role::Member, false),
+                    Instant::now(),
+                ),
+            );
+            ws.open_member_window(member_id.clone(), cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member(member_id.clone()),
+        |w, cx| {
+            assert!(w.find("copy-member-fp").visible());
+            assert!(w.find("copy-member-addr").visible());
+            w.press("escape", cx);
+        },
+    );
+
+    // 4. Member inspects self & Admin: NEVER sees fingerprint, sees own address only.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().me = member_id.clone();
+            ws.member_info.insert(
+                member_id.clone(),
+                (
+                    sample_info(&member_id, Role::Member, Role::Member, true),
+                    Instant::now(),
+                ),
+            );
+            ws.open_member_window(member_id.clone(), cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member(member_id.clone()),
+        |w, cx| {
+            assert!(
+                w.try_find("copy-member-fp").is_none(),
+                "Member must NEVER see identity fingerprint in member info"
+            );
+            assert!(w.find("copy-member-addr").visible());
+            w.press("escape", cx);
+        },
+    );
+
+    // 5. Guest inspects Member: NEVER sees fingerprint or peer address.
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().me = guest_id.clone();
+            ws.member_info.insert(
+                member_id.clone(),
+                (
+                    sample_info(&member_id, Role::Guest, Role::Member, false),
+                    Instant::now(),
+                ),
+            );
+            ws.open_member_window(member_id.clone(), cx);
+            cx.notify();
+        });
+    });
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Member(member_id.clone()),
+        |w, cx| {
+            assert!(w.try_find("copy-member-fp").is_none());
+            assert!(w.try_find("copy-member-addr").is_none());
+            w.press("escape", cx);
+        },
+    );
 }

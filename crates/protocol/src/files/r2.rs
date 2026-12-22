@@ -109,7 +109,6 @@ impl R2Settings {
     pub fn includes(&self, f: &Offer) -> bool {
         self.enabled
             && f.route == Route::Upload
-            && f.size > 0
             && f.size >= u64::from(self.min_kib) * 1024
             && f.size <= mib(self.max_mib)
             && if f.target.room().is_some() {
@@ -206,6 +205,22 @@ mod tests {
             caption: String::new(),
         };
         assert!(settings.includes(&f));
+        assert!(settings.includes(&Offer {
+            name: "empty.txt".into(),
+            size: 0,
+            ..f.clone()
+        }));
+        assert!(
+            !R2Settings {
+                min_kib: 1,
+                ..settings.clone()
+            }
+            .includes(&Offer {
+                name: "empty.txt".into(),
+                size: 0,
+                ..f.clone()
+            })
+        );
         assert!(p.check(&f).is_err());
         p.channel_media.as_mut().unwrap().file_mib = 2;
         p.check(&f).unwrap();

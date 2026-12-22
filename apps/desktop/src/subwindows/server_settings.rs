@@ -1119,6 +1119,7 @@ impl SubWindow {
             badge(crate::i18n::tr("文件服务已开启"), GREEN, GREEN_BG)
         };
 
+        let admin = ws.admin();
         let mut header_bar = card().gap_2p5().child(
             row()
                 .justify_between()
@@ -1129,13 +1130,15 @@ impl SubWindow {
                         .gap_2()
                         .flex_wrap()
                         .child(status_badge)
-                        .child(secondary(localized!(
-                            "策略版本 v{}",
-                            "Policy v{}",
-                            live_policy.revision
-                        ))),
+                        .children(admin.then(|| {
+                            secondary(localized!(
+                                "策略版本 v{}",
+                                "Policy v{}",
+                                live_policy.revision
+                            ))
+                        })),
                 )
-                .children(owner.then(|| {
+                .children(admin.then(|| {
                     row()
                         .gap_1p5()
                         .flex_wrap()
@@ -1154,7 +1157,7 @@ impl SubWindow {
                             .icon(IconName::RefreshCw)
                             .small(),
                         )
-                        .child(
+                        .children(owner.then(|| {
                             win_action(
                                 "stop-jobs",
                                 crate::i18n::tr("停止全部任务"),
@@ -1166,9 +1169,9 @@ impl SubWindow {
                                     });
                                 },
                             )
-                            .small(),
-                        )
-                        .child(
+                            .small()
+                        }))
+                        .children(owner.then(|| {
                             win_action(
                                 "stop-files",
                                 crate::i18n::tr("紧急关闭"),
@@ -1183,8 +1186,8 @@ impl SubWindow {
                                     });
                                 },
                             )
-                            .small(),
-                        )
+                            .small()
+                        }))
                 })),
         );
 
@@ -1196,7 +1199,7 @@ impl SubWindow {
             }
         };
         let simple = owner && self.file_tab == FileTab::Channels;
-        if !simple {
+        if admin && !simple {
             header_bar = header_bar.child(
                 row()
                     .gap_1p5()
@@ -1231,7 +1234,9 @@ impl SubWindow {
             .gap_3()
             .child(page_heading(
                 crate::i18n::tr("文件传输"),
-                if simple {
+                if !admin {
+                    crate::i18n::tr("管理本机文件接收隐私设置。")
+                } else if simple {
                     crate::i18n::tr("设置文字频道允许的附件类型和单文件上限。")
                 } else {
                     crate::i18n::tr(
@@ -1332,10 +1337,53 @@ impl SubWindow {
             if self.file_tab != FileTab::Channels {
                 page = page.child(tab_bar);
             }
+        } else if admin {
+            let tabs = [
+                (
+                    FileTab::General,
+                    crate::i18n::tr("本机接收隐私"),
+                    IconName::Shield,
+                ),
+                (FileTab::Monitor, crate::i18n::tr("实时监控"), IconName::Eye),
+            ];
+            let tab_bar = row()
+                .gap_1()
+                .p_1()
+                .rounded_lg()
+                .bg(rgb(CLOUD))
+                .border_1()
+                .border_color(rgb(LINE))
+                .flex_wrap()
+                .children(tabs.into_iter().enumerate().map(|(i, (tab, label, sym))| {
+                    let active = if self.file_tab == FileTab::Monitor {
+                        tab == FileTab::Monitor
+                    } else {
+                        tab == FileTab::General
+                    };
+                    win_action(
+                        ("admin-file-tab", i),
+                        label,
+                        if active { Look::Primary } else { Look::Ghost },
+                        cx,
+                        move |this, _, cx| {
+                            this.file_tab = tab;
+                            if tab == FileTab::Monitor {
+                                this.update_ws(cx, |ws, _| {
+                                    ws.file_request(FileRequest::Inspect);
+                                });
+                            }
+                        },
+                    )
+                    .icon(sym)
+                    .small()
+                }));
+            page = page.child(tab_bar);
         }
 
         let active_tab = if owner {
             self.file_tab
+        } else if admin && self.file_tab == FileTab::Monitor {
+            FileTab::Monitor
         } else {
             FileTab::General
         };
@@ -1346,7 +1394,7 @@ impl SubWindow {
             FileTab::Bandwidth => self.render_files_bandwidth(ws, policy, cx),
             FileTab::Storage => self.render_files_storage(ws, policy, cx),
             FileTab::Permissions => self.render_files_permissions(policy, cx),
-            FileTab::Monitor => self.render_files_monitor(ws, cx),
+            FileTab::Monitor => self.render_files_monitor(ws, owner, cx),
             FileTab::R2 => self.render_r2(ws, cx),
         };
 
@@ -2357,7 +2405,7 @@ impl SubWindow {
         column().gap_3().child(role_card).child(deny_card)
     }
 
-    fn render_files_monitor(&self, ws: &Workspace, cx: &Context<Self>) -> Div {
+    fn render_files_monitor(&self, ws: &Workspace, owner: bool, cx: &Context<Self>) -> Div {
         let Some(a) = ws.files.activity.as_ref() else {
             return card().gap_2().child(secondary(crate::i18n::tr(
                 "尚未获取到监控数据，请点击上方「刷新监控」。",
@@ -2474,14 +2522,26 @@ impl SubWindow {
                                         .text_size(px(13.))
                                         .child(format!(
                                             "{} · {} / {} · {}",
-                                            t.user.chars().take(8).collect::<String>(),
+                                            ws.member(&t.user)
+                                                .map(|m| m.name.clone())
+                                                .unwrap_or_else(|| {
+                                                    if owner {
+                                                        t.user.chars().take(8).collect::<String>()
+                                                    } else if pigeon_protocol::files::valid_digest(
+                                                        &t.user,
+                                                    ) {
+                                                        crate::i18n::tr("成员").into()
+                                                    } else {
+                                                        t.user.clone()
+                                                    }
+                                                }),
                                             fmt_bytes(t.done),
                                             fmt_bytes(t.size),
                                             crate::i18n::system(&t.state)
                                         )),
                                 ),
                         )
-                        .child(
+                        .children(owner.then(|| {
                             row()
                                 .gap_1()
                                 .child(
@@ -2512,8 +2572,8 @@ impl SubWindow {
                                         },
                                     )
                                     .small(),
-                                ),
-                        ),
+                                )
+                        })),
                 );
             }
         }
@@ -2602,7 +2662,7 @@ impl SubWindow {
             .gap_3()
             .child(kpi_row)
             .child(tasks_card)
-            .child(clean_card)
+            .children(owner.then_some(clean_card))
     }
 
     fn render_exact_limit_bar(&self, ws: &Workspace, cx: &Context<Self>) -> Option<Div> {

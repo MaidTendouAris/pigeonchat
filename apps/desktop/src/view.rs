@@ -4783,10 +4783,11 @@ impl Workspace {
         let transfers_open = self.has_subwindow(&SubWindowKey::Transfers);
         let active_files = self
             .files
-            .states
-            .values()
-            .filter(|state| *state != "已完成" && *state != "已取消")
-            .count();
+            .tickets
+            .keys()
+            .filter(|id| !self.files.auto.contains(id))
+            .count()
+            + self.files.drafts.len();
         let attach_btn = Button::new("attach-file")
             .ghost()
             .small()

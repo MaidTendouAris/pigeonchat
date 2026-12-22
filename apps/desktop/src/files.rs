@@ -24,6 +24,9 @@ mod viewer;
 
 // Bound the number of rendered cards independently from the 20-item network page.
 const CHAT_CARDS: usize = PAGE * 5;
+const MAX_ANIM_FRAMES: usize = 300;
+pub(super) const PREVIEW_ANIM_BUDGET: usize = 96 * MIB as usize;
+pub(super) const VIEWER_ANIM_BUDGET: usize = 192 * MIB as usize;
 
 pub(crate) struct Draft {
     pub(crate) file: Offer,
@@ -51,7 +54,7 @@ pub(crate) struct Files {
     preview_order: VecDeque<Uuid>,
     pub(crate) preview_dims: HashMap<Uuid, (u32, u32)>,
     queue: VecDeque<Uuid>,
-    auto: HashSet<Uuid>,
+    pub(crate) auto: HashSet<Uuid>,
     decoding: HashSet<Uuid>,
     attempts: HashSet<Uuid>,
     pub(crate) view_after: Option<Uuid>,
@@ -176,11 +179,17 @@ impl Files {
             self.temp_order.push_back(id);
         }
     }
-    fn cache_preview(&mut self, id: Uuid, image: Arc<RenderImage>, active_room: Option<i64>) {
+    fn cache_preview(
+        &mut self,
+        id: Uuid,
+        image: Arc<RenderImage>,
+        active_room: Option<i64>,
+    ) -> Option<Arc<RenderImage>> {
         let dims = image.size(0);
         self.cache_dims(id, dims.width.0.max(1) as u32, dims.height.0.max(1) as u32);
         // Bound memory for sent and received media together. Keep staged thumbnails
         // and prefer keeping the active room's previews on LRU eviction.
+        let mut evicted = None;
         if self.previews.len() >= 24 && !self.previews.contains_key(&id) {
             let is_draft = |key: Uuid| self.drafts.iter().any(|draft| draft.file.id == key);
             let is_active = |key: Uuid| {
@@ -203,12 +212,13 @@ impl Files {
                 })
                 .or_else(|| self.previews.keys().copied().find(|key| !is_draft(*key)));
             if let Some(old) = victim {
-                self.previews.remove(&old);
+                evicted = self.previews.remove(&old);
                 self.preview_order.retain(|x| *x != old);
             }
         }
-        self.previews.insert(id, image);
+        let replaced = self.previews.insert(id, image);
         self.touch_preview(id);
+        replaced.or(evicted)
     }
     fn unstage(&mut self, id: Uuid) {
         if let Some(index) = self.drafts.iter().position(|d| d.file.id == id) {
@@ -245,7 +255,7 @@ fn duration(seconds: u64) -> String {
         localized!("{seconds} 秒", "{seconds}s")
     }
 }
-fn progress_line(p: &Progress, total: u64, active: Option<Uuid>) -> String {
+fn progress_line_for(p: &Progress, total: u64, active: Option<Uuid>, detailed: bool) -> String {
     let prefix = format!("{} / {}", size(p.bytes), size(total));
     let status = if p.saved {
         crate::i18n::tr("已保存")
@@ -254,9 +264,19 @@ fn progress_line(p: &Progress, total: u64, active: Option<Uuid>) -> String {
     } else if active != Some(p.ticket) {
         crate::i18n::tr("已结束")
     } else if p.bytes >= total {
-        crate::i18n::tr("校验中")
+        if detailed {
+            crate::i18n::tr("校验中")
+        } else {
+            crate::i18n::tr("即将完成")
+        }
     } else if p.speed == 0 || p.bytes == 0 {
-        crate::i18n::tr("等待传输")
+        if detailed {
+            crate::i18n::tr("等待传输")
+        } else {
+            crate::i18n::tr("准备中")
+        }
+    } else if !detailed {
+        return prefix;
     } else {
         let eta = duration((total - p.bytes).div_ceil(p.speed));
         let speed = p.speed as f64 / 1024.;
@@ -266,6 +286,10 @@ fn progress_line(p: &Progress, total: u64, active: Option<Uuid>) -> String {
         );
     };
     format!("{prefix} · {status}")
+}
+#[cfg(test)]
+fn progress_line(p: &Progress, total: u64, active: Option<Uuid>) -> String {
+    progress_line_for(p, total, active, true)
 }
 fn relay_estimate(p: &Policy, bytes: u64) -> String {
     let cap = p
@@ -302,7 +326,128 @@ fn decode_preview(
     input: impl std::io::BufRead + std::io::Seek,
     poster: bool,
 ) -> Option<Arc<RenderImage>> {
-    decode_image(input, poster, 720, 480)
+    let frames = decode_frames(input, poster, 720, 480, 720, 480, PREVIEW_ANIM_BUDGET)?;
+    Some(frames_to_render(&frames))
+}
+fn normalize_frame_delay(delay: image::Delay) -> image::Delay {
+    let dur = std::time::Duration::from(delay);
+    // Match browser GIF timing: 0ms and 10ms frame delays default to 100ms.
+    if dur < std::time::Duration::from_millis(20) {
+        image::Delay::from_numer_denom_ms(100, 1)
+    } else {
+        delay
+    }
+}
+fn fit_dimensions(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w <= max_w && h <= max_h {
+        return (w.max(1), h.max(1));
+    }
+    let scale = (max_w as f64 / w.max(1) as f64).min(max_h as f64 / h.max(1) as f64);
+    (
+        ((w as f64 * scale).round() as u32).clamp(1, max_w),
+        ((h as f64 * scale).round() as u32).clamp(1, max_h),
+    )
+}
+fn collect_animated_frames<'a>(
+    decoder: impl image::AnimationDecoder<'a>,
+    tw: u32,
+    th: u32,
+    max_bytes: usize,
+) -> Option<Vec<image::Frame>> {
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    for frame_res in decoder.into_frames() {
+        if frames.len() >= MAX_ANIM_FRAMES {
+            break;
+        }
+        let Ok(frame) = frame_res else {
+            break;
+        };
+        let delay = normalize_frame_delay(frame.delay());
+        let buf = frame.into_buffer();
+        let buf = if buf.width() != tw || buf.height() != th {
+            image::imageops::resize(&buf, tw, th, image::imageops::FilterType::Triangle)
+        } else {
+            buf
+        };
+        let frame_bytes = buf.as_raw().len();
+        if !frames.is_empty() && total_bytes.saturating_add(frame_bytes) > max_bytes {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(frame_bytes);
+        frames.push(image::Frame::from_parts(buf, 0, 0, delay));
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * MIB);
+    limits
+}
+pub(super) fn decode_frames(
+    mut input: impl std::io::BufRead + std::io::Seek,
+    poster: bool,
+    max_w: u32,
+    max_h: u32,
+    anim_max_w: u32,
+    anim_max_h: u32,
+    max_bytes: usize,
+) -> Option<Vec<image::Frame>> {
+    use image::ImageDecoder as _;
+    let format = image::ImageReader::new(&mut input)
+        .with_guessed_format()
+        .ok()?
+        .format()?;
+    // Windows may return BMP for a new video and JPEG for its cached poster.
+    if !(poster && format == image::ImageFormat::Bmp)
+        && !matches!(
+            format,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif
+        )
+    {
+        return None;
+    }
+    input.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let limits = image_limits();
+    if format == image::ImageFormat::Gif {
+        let mut decoder = image::codecs::gif::GifDecoder::new(&mut input).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let (w, h) = decoder.dimensions();
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+            return None;
+        }
+        let (tw, th) = fit_dimensions(w, h, anim_max_w, anim_max_h);
+        return collect_animated_frames(decoder, tw, th, max_bytes);
+    }
+    if format == image::ImageFormat::WebP {
+        let mut decoder = image::codecs::webp::WebPDecoder::new(&mut input).ok()?;
+        decoder.set_limits(limits.clone()).ok()?;
+        if decoder.has_animation() {
+            let (w, h) = decoder.dimensions();
+            if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+                return None;
+            }
+            let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
+            let (tw, th) = fit_dimensions(w, h, anim_max_w, anim_max_h);
+            return collect_animated_frames(decoder, tw, th, max_bytes);
+        }
+        input.seek(std::io::SeekFrom::Start(0)).ok()?;
+    }
+    let mut reader = image::ImageReader::with_format(input, format);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let pic = if decoded.width() > max_w || decoded.height() > max_h {
+        decoded.thumbnail(max_w, max_h)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    Some(vec![image::Frame::new(pic)])
 }
 pub(super) fn decode_rgba(
     input: impl std::io::BufRead + std::io::Seek,
@@ -324,11 +469,7 @@ pub(super) fn decode_rgba(
     {
         return None;
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(64 * MIB);
-    reader.limits(limits);
+    reader.limits(image_limits());
     let decoded = reader.decode().ok()?;
     let pic = if decoded.width() > width || decoded.height() > height {
         decoded.thumbnail(width, height)
@@ -338,12 +479,18 @@ pub(super) fn decode_rgba(
     .into_rgba8();
     Some(pic)
 }
-pub(super) fn rgba_to_render(rgba: &image::RgbaImage) -> Arc<RenderImage> {
-    let mut pic = rgba.clone();
-    for p in pic.pixels_mut() {
-        p.0.swap(0, 2);
-    }
-    Arc::new(RenderImage::new(vec![image::Frame::new(pic)]))
+pub(super) fn frames_to_render(frames: &[image::Frame]) -> Arc<RenderImage> {
+    let converted: Vec<image::Frame> = frames
+        .iter()
+        .map(|frame| {
+            let mut pic = frame.buffer().clone();
+            for p in pic.pixels_mut() {
+                p.0.swap(0, 2);
+            }
+            image::Frame::from_parts(pic, 0, 0, frame.delay())
+        })
+        .collect();
+    Arc::new(RenderImage::new(converted))
 }
 pub(super) fn encode_png(rgba: &image::RgbaImage) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -352,15 +499,6 @@ pub(super) fn encode_png(rgba: &image::RgbaImage) -> Option<Vec<u8>> {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .ok()?;
     Some(bytes)
-}
-fn decode_image(
-    input: impl std::io::BufRead + std::io::Seek,
-    poster: bool,
-    width: u32,
-    height: u32,
-) -> Option<Arc<RenderImage>> {
-    let rgba = decode_rgba(input, poster, width, height)?;
-    Some(rgba_to_render(&rgba))
 }
 pub(crate) fn previewable(f: &Offer) -> bool {
     match media(&f.name) {
@@ -863,29 +1001,23 @@ impl Workspace {
                     }
                 }
             }
-            FileEvent::Staging { mut card, cancel } => {
+            FileEvent::Staging { card, cancel } => {
+                // Attachments are only surfaced to other clients once uploaded
+                // and ready; still clean up any transient card if an older
+                // server sends a cancellation.
                 let id = card.file.id;
-                if cancel {
-                    if self.files.cards.get(&id).is_some_and(|c| c.expires == 0)
-                        && !self.files.sources.contains_key(&id)
-                    {
-                        self.files.cards.remove(&id);
-                    }
-                } else if card.file.target.room().is_some()
-                    && card.file.target.room() == self.text_room()
-                    && self
-                        .files
-                        .policy
-                        .as_ref()
-                        .is_some_and(|p| p.channel_media.is_some() && p.enabled && p.channel)
+                if cancel
+                    && self.files.cards.get(&id).is_some_and(|c| c.expires == 0)
+                    && !self.files.sources.contains_key(&id)
                 {
-                    card.expires = 0;
-                    self.files.cards.entry(id).or_insert(card);
-                    self.incoming_line();
+                    self.files.cards.remove(&id);
                 }
             }
             FileEvent::Published(c) => {
                 if self.files.sources.contains_key(&c.file.id) {
+                    if c.file.route == Route::Upload {
+                        self.files.progress.remove(&c.file.id);
+                    }
                     self.files.states.insert(
                         c.file.id,
                         if c.file.route == Route::Upload {
@@ -964,7 +1096,10 @@ impl Workspace {
                     } else {
                         self.files.preview_failed(id, &text);
                     }
-                } else if ended && !self.files.attempts.contains(&id) {
+                } else if ended
+                    && !self.files.attempts.contains(&id)
+                    && (!success || !self.files.sources.contains_key(&id))
+                {
                     self.center.push(text.clone());
                 }
                 if ended && !success && self.files.view_after == Some(id) {
@@ -1133,17 +1268,15 @@ impl Workspace {
         .unwrap());
         self.files.busy += n;
         if self.files.drafts.is_empty() {
-            self.files.route = Some(
-                if managed || (channel && p.store && p.downloads && p.previews) {
-                    Route::Upload
-                } else if (p.public || p.lan) && self.direct_allowed(&target) {
-                    Route::Direct
-                } else if p.relay && target.room().is_none() {
-                    Route::Relay
-                } else {
-                    Route::Upload
-                },
-            );
+            self.files.route = Some(if managed || (channel && p.store && p.downloads) {
+                Route::Upload
+            } else if (p.public || p.lan) && self.direct_allowed(&target) {
+                Route::Direct
+            } else if p.relay && target.room().is_none() {
+                Route::Relay
+            } else {
+                Route::Upload
+            });
             set(&self.fields.file_caption, "", w, cx);
         }
         if self.files.drafts.iter().any(|d| d.file.target != target) {
@@ -1719,7 +1852,9 @@ impl Workspace {
                         let (w_px, h_px) =
                             (dims.width.0.max(1) as u32, dims.height.0.max(1) as u32);
                         let room = this.text_room();
-                        this.files.cache_preview(id, image, room);
+                        if let Some(evicted) = this.files.cache_preview(id, image, room) {
+                            cx.drop_image(evicted, None);
+                        }
                         if let Some(draft) = this.files.drafts.iter_mut().find(|d| d.file.id == id)
                         {
                             if draft.file.width.is_none() {
@@ -1893,9 +2028,11 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.previews_for(f));
         let local = self.files.local_media(id).is_some();
+        let detailed = self.admin();
         let staging = stored && !mine && c.expires == 0;
-        let availability = if staging {
-            crate::i18n::tr("正在上传…").to_owned()
+        let uploading = stored && mine && c.expires == 0 && c.unavailable.is_none();
+        let availability = if staging || uploading {
+            crate::i18n::tr("正在发送…").to_owned()
         } else if let Some(msg) = &c.unavailable {
             crate::i18n::system(msg)
         } else if expired {
@@ -1917,6 +2054,40 @@ impl Workspace {
             && stored
             && can_preview
             && matches!(kind, Media::Image | Media::Video);
+        let channel_file_post = timeline && f.target.room().is_some() && !inline;
+        let meta_line = if channel_file_post {
+            if let Some(msg) = &c.unavailable {
+                Some(crate::i18n::system(msg))
+            } else if expired {
+                Some(crate::i18n::tr("附件已过期").into())
+            } else if uploading {
+                Some(crate::i18n::tr("正在发送…").into())
+            } else if !stored {
+                Some(format!(
+                    "{} · {}",
+                    crate::i18n::tr(f.route.label()),
+                    availability
+                ))
+            } else if detailed {
+                Some(availability.clone())
+            } else {
+                None
+            }
+        } else if !detailed && stored {
+            let mut parts = vec![c.author.clone(), local_time(c.created)];
+            if c.unavailable.is_some() || expired || uploading {
+                parts.push(availability.clone());
+            }
+            Some(parts.join(" · "))
+        } else {
+            Some(format!(
+                "{} · {} · {} · {}",
+                c.author,
+                local_time(c.created),
+                crate::i18n::tr(f.route.label()),
+                availability
+            ))
+        };
         let mut body = if inline {
             column().w_full().min_w_0().gap_1().text_size(px(15.))
         } else {
@@ -1924,6 +2095,7 @@ impl Workspace {
                 .gap_2()
                 .p_3()
                 .min_w_0()
+                .when(channel_file_post, |box_| box_.max_w(px(460.)))
                 .child(
                     row()
                         .gap_2()
@@ -1945,13 +2117,7 @@ impl Workspace {
                                 .child(title),
                         ),
                 )
-                .child(secondary(format!(
-                    "{} · {} · {} · {}",
-                    c.author,
-                    local_time(c.created),
-                    crate::i18n::tr(f.route.label()),
-                    availability
-                )))
+                .children(meta_line.map(secondary))
         };
         body = body
             .children((!f.caption.is_empty()).then(|| div().min_w_0().child(f.caption.clone())))
@@ -2053,6 +2219,7 @@ impl Workspace {
                     .children(thumb.map(|t| {
                         img(t.clone())
                             .object_fit(ObjectFit::Contain)
+                            .id(SharedString::from(format!("media-img-{id}")))
                             .when(inline, |image| image.absolute().inset_0().size_full())
                             .when(!inline, |image| image.max_w(relative(1.)).max_h(px(260.)))
                     }))
@@ -2099,25 +2266,46 @@ impl Workspace {
                         }),
                     )
             }))
-            .children(
-                self.files
-                    .states
+            .children({
+                let progress_err = self
+                    .files
+                    .progress
                     .get(&id)
-                    .filter(|_| {
-                        !inline
-                            || (!local
-                                && !staging
-                                && active.is_none()
-                                && !self.files.auto.contains(&id))
-                            || self
-                                .files
-                                .progress
-                                .get(&id)
-                                .is_some_and(|p| p.error.is_some())
-                            || (mine && c.expires == 0 && active.is_none())
-                    })
-                    .map(|state| secondary(crate::i18n::system(state)).text_color(rgb(BLUE))),
-            );
+                    .is_some_and(|p| p.error.is_some());
+                let show_state = self.files.states.get(&id).and_then(|state| {
+                    if detailed && !timeline {
+                        return Some(crate::i18n::system(state));
+                    }
+                    let raw = state.as_str();
+                    let completed_backend = matches!(
+                        raw,
+                        "已完成" | "已校验留存" | "已校验缓存" | "已校验保存" | "传输中"
+                    );
+                    if completed_backend {
+                        return None;
+                    }
+                    if matches!(raw, "等待服务器授权" | "排队中") {
+                        if inline && !uploading {
+                            return None;
+                        }
+                        if uploading {
+                            return (!channel_file_post && !self.files.progress.contains_key(&id))
+                                .then(|| crate::i18n::tr("正在发送…").to_owned());
+                        }
+                        return (active.is_some() && !self.files.progress.contains_key(&id))
+                            .then(|| crate::i18n::tr("正在下载…").to_owned());
+                    }
+                    let visible = !inline
+                        || (!local
+                            && !staging
+                            && active.is_none()
+                            && !self.files.auto.contains(&id))
+                        || progress_err
+                        || (mine && c.expires == 0 && active.is_none());
+                    visible.then(|| crate::i18n::system(state))
+                });
+                show_state.map(|state| secondary(state).text_color(rgb(BLUE)))
+            });
         let progress = self.files.progress.get(&id);
         if let Some(p) = progress.filter(|p| {
             !(p.saved && self.files.temporary.contains_key(&id))
@@ -2143,10 +2331,10 @@ impl Workspace {
                         format!(
                             "{:.0}% · {}",
                             fraction * 100.,
-                            progress_line(p, f.size, active)
+                            progress_line_for(p, f.size, active, detailed)
                         )
                     } else {
-                        progress_line(p, f.size, active)
+                        progress_line_for(p, f.size, active, detailed)
                     },
                 ));
         }
@@ -2449,6 +2637,12 @@ impl Workspace {
                         crate::menus::media_post_menu(menu, &model, id, cx)
                     }),
             )
+        } else if channel_file_post {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .child(self.channel_post(&c.sender, &c.author, c.created, body.child(bar)))
         } else {
             body.child(bar)
         }
@@ -2590,12 +2784,12 @@ impl Workspace {
                 row()
                     .flex_shrink_0()
                     .gap_2()
-                    .children(
-                        self.files
-                            .previews
-                            .get(&f.id)
-                            .map(|t| img(t.clone()).max_w(px(80.)).max_h(px(60.))),
-                    )
+                    .children(self.files.previews.get(&f.id).map(|t| {
+                        img(t.clone())
+                            .id(SharedString::from(format!("draft-img-{}", f.id)))
+                            .max_w(px(80.))
+                            .max_h(px(60.))
+                    }))
                     .child(div().min_w_0().flex_1().truncate().child(format!(
                         "{} · {} → {}",
                         if managed
@@ -2633,9 +2827,7 @@ impl Workspace {
         }
         view = view.child(drafts);
         if managed && !full {
-            return view.child(secondary(crate::i18n::tr(
-                "随消息发送 · 附件将由服务器留存",
-            )));
+            return view.child(secondary(crate::i18n::tr("随消息发送")));
         }
         let mut choices = row().gap_2().flex_wrap();
         for (i, (r, ok)) in [
@@ -2676,11 +2868,12 @@ impl Workspace {
             )
             .into(),
             Route::Relay => relay_estimate(p, self.files.drafts.iter().map(|d| d.file.size).sum()),
-            _ => localized!(
-                "服务器保存文件和说明，最长 {} 小时，空间不足可能提前清理。",
-                "Server keeps files and captions up to {} hours. Space limits may shorten this.",
+            _ if self.admin() => localized!(
+                "托管文件和说明，最长 {} 小时，空间不足可能提前清理。",
+                "Hosted with captions up to {} hours. Space limits may shorten this.",
                 p.hours
             ),
+            _ => crate::i18n::tr("附件将随消息发送，方便成员随时下载。").into(),
         };
         let caption_for_send = caption.clone();
         view.children((!managed).then_some(choices))
@@ -2829,5 +3022,59 @@ mod progress_tests {
         assert!(progress_line(&p, 1024, None).ends_with("已结束"));
         p.saved = true;
         assert!(progress_line(&p, 1024, None).ends_with("已保存"));
+    }
+    #[test]
+    fn animated_gif_decodes_all_frames_with_normalized_delays() {
+        use image::codecs::gif::GifEncoder;
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            let f0 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 12, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(0, 1),
+            );
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 12, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(60, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(16, 12, image::Rgba([0, 0, 255, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(120, 1),
+            );
+            encoder.encode_frames([f0, f1, f2]).unwrap();
+        }
+        let frames = super::decode_frames(
+            std::io::Cursor::new(&bytes),
+            false,
+            720,
+            480,
+            720,
+            480,
+            super::PREVIEW_ANIM_BUDGET,
+        )
+        .expect("gif should decode");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            std::time::Duration::from(frames[0].delay()),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            std::time::Duration::from(frames[1].delay()),
+            std::time::Duration::from_millis(60)
+        );
+        assert_eq!(
+            std::time::Duration::from(frames[2].delay()),
+            std::time::Duration::from_millis(120)
+        );
+        let render = super::frames_to_render(&frames);
+        assert_eq!(render.frame_count(), 3);
+        assert_eq!(render.size(0).width.0, 16);
+        assert_eq!(render.size(0).height.0, 12);
     }
 }

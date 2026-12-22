@@ -216,6 +216,22 @@ impl Role {
     }
 }
 
+/// Identity fingerprints are only visible to Admins and Owners, and Admins must
+/// never see an Owner's identity fingerprint.
+pub fn can_view_fingerprint(viewer: Role, target: Role) -> bool {
+    match viewer {
+        Role::Owner => true,
+        Role::Admin => target != Role::Owner,
+        Role::Guest | Role::Member => false,
+    }
+}
+
+/// Client IP:port addresses are visible to the user themselves, to Owners for
+/// all members, and to Admins for non-Owner members.
+pub fn can_view_client_address(viewer: Role, target: Role, is_self: bool) -> bool {
+    is_self || can_view_fingerprint(viewer, target)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Access {
     pub view: Option<Role>,
@@ -430,6 +446,83 @@ pub struct Ban {
     pub reason: String,
 }
 
+/// Direction-split traffic counters from the inspected member's perspective:
+/// `in` = Server -> Client, `out` = Client -> Server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrafficStats {
+    pub loss_total_pct: f32,
+    pub loss_in_pct: f32,
+    pub loss_out_pct: f32,
+    pub packets_in: u64,
+    pub packets_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub bps_in_1s: u64,
+    pub bps_out_1s: u64,
+    pub bps_in_1m: u64,
+    pub bps_out_1m: u64,
+}
+
+/// Active per-member limits, quotas and QUIC transport path state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberQuotaStats {
+    pub chat_burst_used: u16,
+    pub chat_burst_limit: u16,
+    pub history_pages_used: u16,
+    pub history_pages_limit: u16,
+    pub voice_pps_used: u16,
+    pub voice_pps_limit: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_target_kbps: Option<u16>,
+    pub chat_out_kbps: u16,
+    pub file_enabled: bool,
+    pub file_up_kbps: u32,
+    pub file_down_kbps: u32,
+    pub file_stored_bytes: u64,
+    pub file_stored_limit_mib: u32,
+    pub file_stored_count: u32,
+    pub file_stored_count_limit: u32,
+    pub file_bytes_in: u64,
+    pub file_bytes_out: u64,
+    pub current_mtu: u16,
+    pub cwnd: u64,
+    pub congestion_events: u64,
+}
+
+/// Periodic client-observed telemetry reported to the server without resetting idle time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientTelemetry {
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub voice_rx_packets: u64,
+    pub voice_rx_lost: u64,
+    pub file_bps_in: u64,
+    pub file_bps_out: u64,
+    pub file_bytes_in: u64,
+    pub file_bytes_out: u64,
+}
+
+/// Detailed live connection telemetry for an online member.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberConnectionInfo {
+    pub member: MemberId,
+    pub connected_secs: u64,
+    pub idle_secs: u64,
+    pub ping_ms: f32,
+    pub ping_jitter_ms: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_fingerprint: Option<String>,
+    pub total: TrafficStats,
+    pub speech: TrafficStats,
+    pub keepalive: TrafficStats,
+    pub control: TrafficStats,
+    pub file_bps_in: u64,
+    pub file_bps_out: u64,
+    pub quota: MemberQuotaStats,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -632,6 +725,12 @@ pub enum Command {
         member: MemberId,
         role: Role,
     },
+    GetMemberConnectionInfo {
+        member: MemberId,
+    },
+    ReportTelemetry {
+        telemetry: ClientTelemetry,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,6 +843,9 @@ pub enum ServerFrame {
         reason: String,
         retry: bool,
     },
+    MemberConnectionInfo {
+        info: Box<MemberConnectionInfo>,
+    },
 }
 
 pub fn transport() -> quinn::TransportConfig {
@@ -774,11 +876,24 @@ pub fn encode_control<T: Serialize>(frame: &T) -> Result<Vec<u8>> {
 }
 
 pub async fn send<T: Serialize>(stream: &mut quinn::SendStream, frame: &T) -> Result<()> {
-    stream.write_all(&encode_control(frame)?).await?;
+    send_sized(stream, frame).await?;
     Ok(())
 }
 
+pub async fn send_sized<T: Serialize>(stream: &mut quinn::SendStream, frame: &T) -> Result<usize> {
+    let encoded = encode_control(frame)?;
+    let len = encoded.len();
+    stream.write_all(&encoded).await?;
+    Ok(len)
+}
+
 pub async fn receive<T: DeserializeOwned>(stream: &mut quinn::RecvStream) -> Result<T> {
+    Ok(receive_sized(stream).await?.0)
+}
+
+pub async fn receive_sized<T: DeserializeOwned>(
+    stream: &mut quinn::RecvStream,
+) -> Result<(T, usize)> {
     let size = stream.read_u32().await? as usize;
     ensure!(
         (1..=MAX_CONTROL).contains(&size),
@@ -786,7 +901,8 @@ pub async fn receive<T: DeserializeOwned>(stream: &mut quinn::RecvStream) -> Res
     );
     let mut payload = vec![0; size];
     stream.read_exact(&mut payload).await?;
-    serde_json::from_slice(&payload).context("Invalid control message")
+    let frame = serde_json::from_slice(&payload).context("Invalid control message")?;
+    Ok((frame, size + 4))
 }
 
 pub fn auth_payload(connection: &quinn::Connection, nonce: &[u8]) -> Result<Vec<u8>> {
@@ -829,3 +945,44 @@ impl Voice {
     }
 }
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_and_address_visibility_matrix() {
+        let roles = [Role::Guest, Role::Member, Role::Admin, Role::Owner];
+        for viewer in roles {
+            for target in roles {
+                let expected_fp = match viewer {
+                    Role::Owner => true,
+                    Role::Admin => target != Role::Owner,
+                    Role::Guest | Role::Member => false,
+                };
+                assert_eq!(
+                    can_view_fingerprint(viewer, target),
+                    expected_fp,
+                    "fingerprint visibility mismatch for viewer={viewer:?} target={target:?}"
+                );
+                assert_eq!(
+                    can_view_client_address(viewer, target, false),
+                    expected_fp,
+                    "peer address visibility mismatch for viewer={viewer:?} target={target:?}"
+                );
+                assert!(
+                    can_view_client_address(viewer, target, true),
+                    "self address should always be visible for viewer={viewer:?}"
+                );
+            }
+        }
+        // Explicitly double-check critical rule: Admin MUST NEVER see Owner fingerprint.
+        assert!(!can_view_fingerprint(Role::Admin, Role::Owner));
+        assert!(can_view_fingerprint(Role::Owner, Role::Owner));
+        assert!(can_view_fingerprint(Role::Owner, Role::Admin));
+        assert!(can_view_fingerprint(Role::Admin, Role::Admin));
+        assert!(can_view_fingerprint(Role::Admin, Role::Member));
+        assert!(!can_view_fingerprint(Role::Member, Role::Member));
+        assert!(!can_view_fingerprint(Role::Guest, Role::Guest));
+    }
+}

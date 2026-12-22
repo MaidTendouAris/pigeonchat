@@ -4,10 +4,10 @@ use crate::{
 };
 use pigeon_protocol::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -312,10 +312,11 @@ impl Worker {
         // Keep servicing both media directions even while the GUI event queue
         // or a reliable stream write is blocked. Drop both futures on reconnect.
         let (route, media_route) = tokio::sync::watch::channel(self.media_route(state.epoch));
+        let voice_rx = Arc::new(VoiceRxCounters::default());
         let player = self.player.clone();
         let result = tokio::select! {
-            result = self.exchange(peer, state, route) => result,
-            result = media(&connection, voice, player, media_route) => result,
+            result = self.exchange(peer, state, route, voice_rx.clone()) => result,
+            result = media(&connection, voice, player, media_route, voice_rx) => result,
         };
         match result {
             Ok(()) => ConnectError::Rejected("连接已关闭".into()),
@@ -336,6 +337,7 @@ impl Worker {
         peer: &mut Peer,
         state: Snapshot,
         route: tokio::sync::watch::Sender<MediaRoute>,
+        voice_rx: Arc<VoiceRxCounters>,
     ) -> anyhow::Result<()> {
         self.pending_password = None;
         let mut epoch = state.epoch;
@@ -370,6 +372,9 @@ impl Worker {
         let mut health = ControlHealth::new(Instant::now());
         let mut latency = tokio::time::interval(Duration::from_secs(1));
         latency.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_file_bytes = (0u64, 0u64);
+        let mut last_telemetry_at: Option<Instant> = None;
+        let mut telemetry_ids: VecDeque<Uuid> = VecDeque::with_capacity(16);
         loop {
             let mut incoming = std::pin::pin!(receive::<ServerFrame>(&mut peer.recv_stream));
             let frame = loop {
@@ -418,6 +423,41 @@ impl Worker {
                         }
                         let stats = peer.connection.stats();
                         files.network(&stats);
+                        let cur_file = files.file_bytes();
+                        let file_bps_in = cur_file.0.saturating_sub(last_file_bytes.0);
+                        let file_bps_out = cur_file.1.saturating_sub(last_file_bytes.1);
+                        last_file_bytes = cur_file;
+                        let now = Instant::now();
+                        let should_report = last_telemetry_at
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+                            || file_bps_in > 0
+                            || file_bps_out > 0;
+                        if should_report {
+                            last_telemetry_at = Some(now);
+                            let id = Uuid::new_v4();
+                            if telemetry_ids.len() >= 16 {
+                                telemetry_ids.pop_front();
+                            }
+                            telemetry_ids.push_back(id);
+                            let telemetry = ClientTelemetry {
+                                sent_packets: stats.path.sent_packets,
+                                lost_packets: stats.path.lost_packets,
+                                voice_rx_packets: voice_rx.packets.load(Ordering::Relaxed),
+                                voice_rx_lost: voice_rx.lost.load(Ordering::Relaxed),
+                                file_bps_in,
+                                file_bps_out,
+                                file_bytes_in: cur_file.0,
+                                file_bytes_out: cur_file.1,
+                            };
+                            timed(send(
+                                &mut peer.send_stream,
+                                &ClientFrame::Request {
+                                    id,
+                                    command: Command::ReportTelemetry { telemetry },
+                                },
+                            ))
+                            .await?;
+                        }
                         let _ = self.events.try_send(LinkEvent::Network(NetworkStats {
                             rtt_ms: stats.path.rtt.as_millis() as u64,
                             sent_packets: stats.path.sent_packets,
@@ -439,6 +479,10 @@ impl Worker {
                     }
                 }
                 ServerFrame::Result { id, error } => {
+                    if let Some(pos) = telemetry_ids.iter().position(|x| x == id) {
+                        telemetry_ids.remove(pos);
+                        continue;
+                    }
                     if health.acknowledge(*id, Instant::now()) {
                         continue;
                     }
@@ -483,6 +527,12 @@ impl Worker {
     }
 }
 
+#[derive(Default)]
+struct VoiceRxCounters {
+    packets: AtomicU64,
+    lost: AtomicU64,
+}
+
 #[derive(Clone, Copy)]
 struct MediaRoute {
     listen: bool,
@@ -495,13 +545,39 @@ async fn media(
     outgoing: &mut mpsc::Receiver<Voice>,
     player: mpsc::Sender<Voice>,
     route: tokio::sync::watch::Receiver<MediaRoute>,
+    voice_rx: Arc<VoiceRxCounters>,
 ) -> anyhow::Result<()> {
+    let mut seq_state: HashMap<(RoomEpoch, u64), (u32, Instant)> = HashMap::new();
     loop {
         tokio::select! {
             datagram = connection.read_datagram() => {
                 let current = *route.borrow();
                 if let Some(voice) = Voice::decode(datagram?)
                     && current.listen && voice.epoch == current.epoch {
+                    voice_rx.packets.fetch_add(1, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let key = (voice.epoch, voice.speaker);
+                    if let Some((prev_seq, prev_at)) = seq_state.get_mut(&key) {
+                        let diff = voice.sequence.wrapping_sub(*prev_seq) as i32;
+                        if diff > 1 && diff <= 50 && now.duration_since(*prev_at) < Duration::from_secs(2) {
+                            voice_rx.lost.fetch_add((diff - 1) as u64, Ordering::Relaxed);
+                            *prev_seq = voice.sequence;
+                            *prev_at = now;
+                        } else if (-50..0).contains(&diff) {
+                            let cur = voice_rx.lost.load(Ordering::Relaxed);
+                            if cur > 0 {
+                                voice_rx.lost.store(cur - 1, Ordering::Relaxed);
+                            }
+                        } else {
+                            *prev_seq = voice.sequence;
+                            *prev_at = now;
+                        }
+                    } else {
+                        if seq_state.len() >= 64 {
+                            seq_state.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+                        }
+                        seq_state.insert(key, (voice.sequence, now));
+                    }
                     let _ = player.try_send(voice);
                 }
             }

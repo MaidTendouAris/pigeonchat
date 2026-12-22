@@ -1829,3 +1829,45 @@ R2 总容量上限 (MiB，必填)	Total R2 capacity (MiB, required)
 R2 分流下限 (KiB)	R2 minimum (KiB)
 R2 分流上限 (MiB)	R2 maximum (MiB)
 分流范围只决定存放位置。范围外的合规文件使用本地留存。	The range only selects the storage location. Allowed files outside this range are stored locally.
+管理本机文件接收隐私设置。	Manage local file transfer privacy settings.
+即将完成	Finishing up
+准备中	Preparing
+正在发送…	Sending…
+正在下载…	Downloading…
+随消息发送	Sends with your message
+附件将随消息发送，方便成员随时下载。	Sent with your message for members to download anytime.
+未知成员	Unknown member
+客户端名称	Client name
+连接时间	Connected time
+闲置时间	Idle time
+网络延迟 (Ping)	Latency (Ping)
+客户端地址	Client address
+复制客户端地址	Copy client address
+已复制客户端地址	Client address copied
+已复制身份指纹	Identity fingerprint copied
+仅管理员可见	Admins only
+连接统计	Connection statistics
+总计	Total
+语音	Speech
+保持连接	Keepalive
+控制	Control
+限额	Quota
+传入	Incoming
+传出	Outgoing
+丢包率	Packet loss
+数据包传输数	Packets transferred
+数据传输量	Bytes transferred
+前一秒带宽	Bandwidth (last sec)
+前一分钟带宽	Bandwidth (last min)
+文件传输带宽	File transfer bandwidth
+消息突发限额	Chat burst limit
+历史翻页限额	History page limit
+消息出站带宽	Chat outbound cap
+语音发包速率	Voice packet rate
+频道语音码率	Channel voice bitrate
+文件传输限速	File transfer speed limit
+个人文件留存	Personal file storage
+会话文件流量	Session file traffic
+路径 MTU / 窗口	Path MTU / window
+路径拥塞事件	Congestion events
+未开启	Disabled

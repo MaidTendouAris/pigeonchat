@@ -286,6 +286,7 @@ pub struct Workspace {
     pub voice_requests: BTreeMap<MemberId, ChannelId>,
     pub avatars: crate::avatars::Avatars,
     pub network: Option<NetworkStats>,
+    pub member_info: HashMap<MemberId, (MemberConnectionInfo, std::time::Instant)>,
     pub recording: bool,
     pub tree_focus: FocusHandle,
     pub record_focus: FocusHandle,
@@ -694,6 +695,7 @@ impl Workspace {
             voice_requests: BTreeMap::new(),
             avatars: Default::default(),
             network: None,
+            member_info: HashMap::new(),
             recording: false,
             tree_focus: cx.focus_handle(),
             record_focus: cx.focus_handle(),
@@ -1153,6 +1155,8 @@ impl Workspace {
                 self.persist();
             }
         }
+        self.member_info
+            .retain(|id, _| state.members.iter().any(|m| m.id == *id));
         self.avatars.update(&state.members);
         self.snapshot = Some(state);
         self.update_owner_check(false);
@@ -1710,6 +1714,10 @@ impl Workspace {
                     self.play_sound(Sound::Poke);
                 }
             }
+            ServerFrame::MemberConnectionInfo { info } => {
+                self.member_info
+                    .insert(info.member.clone(), (*info, std::time::Instant::now()));
+            }
             ServerFrame::Challenge { .. } | ServerFrame::Disconnected { .. } => {}
         }
     }
@@ -1783,6 +1791,7 @@ impl Workspace {
         self.highlight_message = None;
         self.snapshot = None;
         self.network = None;
+        self.member_info.clear();
         self.letters.clear();
         self.letter_read_pending.clear();
         self.search = Default::default();
@@ -2550,6 +2559,33 @@ impl Workspace {
         self.me().is_some_and(|member| member.role >= Role::Admin)
     }
 
+    /// Identity fingerprints are strictly visible only to Admins and Owners,
+    /// and Admins must never see an Owner's fingerprint.
+    pub fn can_view_fingerprint(&self, target: &Member) -> bool {
+        self.me()
+            .is_some_and(|me| pigeon_protocol::can_view_fingerprint(me.role, target.role))
+    }
+
+    pub fn can_view_fingerprint_id(&self, id: &str) -> bool {
+        let Some(me) = self.me() else {
+            return false;
+        };
+        match me.role {
+            Role::Owner => true,
+            Role::Admin => self.member(id).is_some_and(|m| m.role != Role::Owner),
+            Role::Guest | Role::Member => false,
+        }
+    }
+
+    pub fn request_member_info(&mut self, member: MemberId) {
+        if self.link.is_some() && self.member(&member).is_some() {
+            self.request(
+                Command::GetMemberConnectionInfo { member },
+                Some(FollowUp::Silent),
+            );
+        }
+    }
+
     pub fn channel_management_supported(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|state| state.management)
     }
@@ -2600,7 +2636,13 @@ impl Workspace {
                     .map(|c| c.name.clone())
                     .filter(|n| !n.is_empty())
             })
-            .unwrap_or_else(|| id.get(..6).unwrap_or(id).to_owned())
+            .unwrap_or_else(|| {
+                if self.can_view_fingerprint_id(id) {
+                    id.get(..6).unwrap_or(id).to_owned()
+                } else {
+                    crate::i18n::tr("未知成员").to_owned()
+                }
+            })
     }
 
     pub fn direct_unread_for(&self, peer: &str) -> usize {

@@ -5,9 +5,9 @@ use crate::{
     menus,
     settings::SettingsPage,
     view::{
-        BLUE, BLUE_BG, CLOUD, GREEN, GREEN_BG, INK, LINE, Look, MUTED, RED, WASH, badge, card,
-        column, empty_state, field_view, icon, lifetime_name, local_time, message_line, role_name,
-        row, secondary, section_title,
+        BLUE, BLUE_BG, CLOUD, GREEN, GREEN_BG, INK, LINE, Look, MUTED, PAPER, RED, WASH, badge,
+        card, column, empty_state, field_view, icon, lifetime_name, local_time, message_line,
+        role_name, row, secondary, section_title,
     },
     workspace::{FollowUp, ProfileField, Workspace, set},
 };
@@ -21,8 +21,21 @@ use gpui_kit::{
     },
     *,
 };
-use pigeon_protocol::{ChannelId, ChannelLifetime, Command, MemberId, Role, files::FileRequest};
+use pigeon_protocol::{
+    ChannelId, ChannelLifetime, Command, MemberId, Role, TrafficStats, files::FileRequest,
+};
 use server_settings::{FileTab, ServerSection};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MemberStatsTab {
+    #[default]
+    Total,
+    Speech,
+    Keepalive,
+    Control,
+    Quota,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SubWindowKey {
@@ -118,7 +131,7 @@ impl SubWindowKind {
             Self::Search => (size(px(640.), px(560.)), size(px(460.), px(400.))),
             Self::Contacts => (size(px(600.), px(520.)), size(px(440.), px(380.))),
             Self::Bulletin => (size(px(580.), px(480.)), size(px(440.), px(360.))),
-            Self::Member(_) => (size(px(540.), px(600.)), size(px(420.), px(420.))),
+            Self::Member(_) => (size(px(580.), px(720.)), size(px(460.), px(520.))),
             Self::ChannelInfo(_) | Self::VoiceList => {
                 (size(px(560.), px(540.)), size(px(420.), px(400.)))
             }
@@ -222,6 +235,8 @@ pub struct SubWindow {
     focus: FocusHandle,
     pub(super) server_section: ServerSection,
     pub(super) file_tab: FileTab,
+    member_stats_tab: MemberStatsTab,
+    _member_poll: Option<Task<()>>,
     r2: Option<r2::Form>,
     pub(super) inputs: SubWindowInputs,
     synced_channel_rev: usize,
@@ -324,9 +339,34 @@ impl SubWindow {
         };
 
         let mut inputs = SubWindowInputs::default();
+        let mut _member_poll = None;
         match &kind {
             SubWindowKind::Member(id) => {
                 inputs.member_volume = Some(menus::MemberVolume::new(&workspace, id, cx));
+                let poll_id = id.clone();
+                let poll_ws = workspace.clone();
+                _member_poll = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let keep = this
+                            .update(cx, |_, cx| {
+                                let online = poll_ws.update(cx, |ws, _| {
+                                    if ws.member(&poll_id).is_some() {
+                                        ws.request_member_info(poll_id.clone());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                cx.notify();
+                                online
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                }));
             }
             SubWindowKind::ServerSettings => {
                 let owner = sub_input(
@@ -595,6 +635,8 @@ impl SubWindow {
             focus,
             server_section: ServerSection::default(),
             file_tab,
+            member_stats_tab: MemberStatsTab::default(),
+            _member_poll,
             r2: None,
             inputs,
             synced_channel_rev,
@@ -733,86 +775,145 @@ impl SubWindow {
         let muted = ws.locally_muted(id);
         let mute_id = id.to_owned();
         let favorite_id = id.to_owned();
-        let member_id_for_copy = member.id.clone();
+        let conn_entry = ws.member_info.get(id);
+        let age_secs = conn_entry.map_or(0, |(_, at)| at.elapsed().as_secs());
+        let conn_info = conn_entry.map(|(info, _)| info);
+
+        let connected_text = conn_info
+            .map(|i| fmt_hms(i.connected_secs.saturating_add(age_secs)))
+            .unwrap_or_else(|| "—".into());
+        let idle_text = conn_info
+            .map(|i| fmt_hms(i.idle_secs.saturating_add(age_secs)))
+            .unwrap_or_else(|| "—".into());
+        let ping_text = conn_info
+            .map(|i| format!("{:.0} ms ± {:.1}", i.ping_ms, i.ping_jitter_ms))
+            .or_else(|| {
+                mine.then(|| ws.network.map(|net| format!("{} ms", net.rtt_ms)))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "—".into());
+
+        // Strict identity fingerprint visibility: Admins and Owners only,
+        // and Admins must NEVER see an Owner's fingerprint (enforced both
+        // server-side and client-side).
+        let can_show_fp = ws.can_view_fingerprint(member)
+            && conn_info.is_none_or(|i| i.identity_fingerprint.is_some());
+        let shown_fp = conn_info
+            .and_then(|i| i.identity_fingerprint.clone())
+            .unwrap_or_else(|| member.id.clone());
+        let addr_for_copy = conn_info.and_then(|i| i.client_address.clone());
+        let refresh_id = id.to_owned();
 
         let summary = card()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .child(
                 row()
+                    .items_start()
                     .gap_3()
-                    .child(ws.avatars.member(member, 44.))
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
                             .gap_1()
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(member.name.clone()),
+                                row()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(17.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(member.name.clone()),
+                                    )
+                                    .child(badge(role_name(member.role), BLUE, BLUE_BG)),
                             )
+                            .child(secondary(room.clone()).truncate())
+                            .children((!member.description.is_empty()).then(|| {
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(INK))
+                                    .child(member.description.clone())
+                            }))
+                            .children(member.away.as_ref().map(|reason| {
+                                prop_row(
+                                    crate::i18n::tr("状态"),
+                                    if reason.is_empty() {
+                                        crate::i18n::tr("已离开").into()
+                                    } else {
+                                        localized!("已离开 · {reason}", "Away · {reason}")
+                                    },
+                                )
+                            })),
+                    )
+                    .child(
+                        row()
+                            .items_start()
+                            .gap_1()
+                            .flex_shrink_0()
                             .child(
-                                secondary(format!("{} · {room}", role_name(member.role)))
-                                    .truncate(),
-                            ),
-                    )
-                    .child(menus::member_button_for(
-                        self.workspace.downgrade(),
-                        member.id.clone(),
-                    )),
+                                div()
+                                    .p_0p5()
+                                    .rounded_xl()
+                                    .bg(rgb(WASH))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .child(ws.avatars.member(member, 56.)),
+                            )
+                            .child(menus::member_button_for(
+                                self.workspace.downgrade(),
+                                member.id.clone(),
+                            )),
+                    ),
             )
-            .children(
-                (!member.description.is_empty())
-                    .then(|| div().text_color(rgb(INK)).child(member.description.clone())),
-            )
-            .children(member.away.as_ref().map(|reason| {
-                prop_row(
-                    crate::i18n::tr("状态"),
-                    if reason.is_empty() {
-                        crate::i18n::tr("已离开").into()
-                    } else {
-                        localized!("已离开 · {reason}", "Away · {reason}")
-                    },
-                )
-            }))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(
-                        member
-                            .server_muted
-                            .then(|| badge(crate::i18n::tr("服务端禁麦"), RED, 0xffedf0)),
-                    )
-                    .children(
-                        member
-                            .mic_muted
-                            .then(|| badge(crate::i18n::tr("麦克风已关闭"), MUTED, CLOUD)),
-                    )
-                    .children(
-                        member
-                            .deafened
-                            .then(|| badge(crate::i18n::tr("耳机已静音"), MUTED, CLOUD)),
-                    )
-                    .children(
-                        member
-                            .voice_granted
-                            .then(|| badge(crate::i18n::tr("临时发言权限"), GREEN, GREEN_BG)),
-                    )
-                    .children(
-                        ws.tools()
-                            .filter(|t| t.priority.contains(&member.voice_id))
-                            .map(|_| badge(crate::i18n::tr("优先发言"), BLUE, BLUE_BG)),
-                    )
-                    .children(
-                        ws.tools()
-                            .filter(|t| t.commanders.contains(&member.voice_id))
-                            .map(|_| badge(crate::i18n::tr("频道指挥官"), GREEN, GREEN_BG)),
-                    )
-                    .children(muted.then(|| badge(crate::i18n::tr("本机静音"), MUTED, CLOUD))),
-            )
+            .children({
+                let has_badges = member.server_muted
+                    || member.mic_muted
+                    || member.deafened
+                    || member.voice_granted
+                    || muted
+                    || ws.tools().is_some_and(|t| {
+                        t.priority.contains(&member.voice_id)
+                            || t.commanders.contains(&member.voice_id)
+                    });
+                has_badges.then(|| {
+                    row()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(
+                            member
+                                .server_muted
+                                .then(|| badge(crate::i18n::tr("服务端禁麦"), RED, 0xffedf0)),
+                        )
+                        .children(
+                            member
+                                .mic_muted
+                                .then(|| badge(crate::i18n::tr("麦克风已关闭"), MUTED, CLOUD)),
+                        )
+                        .children(
+                            member
+                                .deafened
+                                .then(|| badge(crate::i18n::tr("耳机已静音"), MUTED, CLOUD)),
+                        )
+                        .children(
+                            member
+                                .voice_granted
+                                .then(|| badge(crate::i18n::tr("临时发言权限"), GREEN, GREEN_BG)),
+                        )
+                        .children(
+                            ws.tools()
+                                .filter(|t| t.priority.contains(&member.voice_id))
+                                .map(|_| badge(crate::i18n::tr("优先发言"), BLUE, BLUE_BG)),
+                        )
+                        .children(
+                            ws.tools()
+                                .filter(|t| t.commanders.contains(&member.voice_id))
+                                .map(|_| badge(crate::i18n::tr("频道指挥官"), GREEN, GREEN_BG)),
+                        )
+                        .children(muted.then(|| badge(crate::i18n::tr("本机静音"), MUTED, CLOUD)))
+                })
+            })
             .children((!mine).then(|| {
                 row()
                     .gap_2()
@@ -888,50 +989,192 @@ impl SubWindow {
                         )
                         .small(),
                     )
+            }))
+            .children((!mine).then(|| {
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(self.inputs.member_volume.as_ref().unwrap().clone())
             }));
 
-        let info = card()
-            .gap_2()
-            .child(section_title(
-                IconName::Info,
-                crate::i18n::tr("客户端连接信息"),
-            ))
-            .child(prop_row(crate::i18n::tr("所在语音"), room))
-            .child(prop_row(
-                crate::i18n::tr("服务器角色"),
-                role_name(member.role).into(),
-            ))
-            .children(mine.then(|| {
-                row()
-                    .gap_2()
-                    .justify_between()
-                    .child(secondary(
-                        ws.network
-                            .map_or(crate::i18n::tr("往返延迟 · —").into(), |net| {
-                                localized!("往返延迟 · {} ms", "Round trip · {} ms", net.rtt_ms)
-                            }),
-                    ))
-                    .child(
-                        win_action(
-                            "member-diagnostics",
-                            crate::i18n::tr("通话诊断"),
-                            Look::Ghost,
-                            cx,
-                            |this, _, cx| {
-                                this.update_ws(cx, |ws, _| {
-                                    ws.open_settings(SettingsPage::Diagnostics)
-                                });
-                                this.focus_main(cx);
-                            },
+        let address_row = if let Some(addr) = addr_for_copy {
+            let copy_addr = addr.clone();
+            row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(secondary(crate::i18n::tr("客户端地址")).flex_shrink_0())
+                .child(
+                    row()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(13.))
+                                .text_color(rgb(INK))
+                                .truncate()
+                                .child(addr),
                         )
-                        .small(),
-                    )
-            }))
+                        .child(
+                            Button::new("copy-member-addr")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .accessibility_label(crate::i18n::tr("复制客户端地址"))
+                                .tooltip(crate::i18n::tr("复制客户端地址"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_addr.clone(),
+                                    ));
+                                    this.update_ws(cx, |ws, _| {
+                                        ws.inform(crate::i18n::tr("已复制客户端地址").into());
+                                    });
+                                })),
+                        ),
+                )
+        } else {
+            conn_kv_row(
+                crate::i18n::tr("客户端地址"),
+                if conn_info.is_some() {
+                    crate::i18n::tr("仅管理员可见").into()
+                } else {
+                    "—".into()
+                },
+                false,
+                conn_info.is_some(),
+            )
+        };
+
+        let stats_tabs = [
+            (MemberStatsTab::Total, crate::i18n::tr("总计")),
+            (MemberStatsTab::Speech, crate::i18n::tr("语音")),
+            (MemberStatsTab::Keepalive, crate::i18n::tr("保持连接")),
+            (MemberStatsTab::Control, crate::i18n::tr("控制")),
+            (MemberStatsTab::Quota, crate::i18n::tr("限额")),
+        ];
+        let tab_bar = row()
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(CLOUD))
+            .border_1()
+            .border_color(rgb(LINE))
+            .flex_wrap()
+            .children(stats_tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                let active = self.member_stats_tab == tab;
+                win_action(
+                    ("member-stats-tab", i),
+                    label,
+                    if active { Look::Primary } else { Look::Ghost },
+                    cx,
+                    move |this, _, _| {
+                        this.member_stats_tab = tab;
+                    },
+                )
+                .small()
+            }));
+
+        let stats_body = match self.member_stats_tab {
+            MemberStatsTab::Total => {
+                let s = conn_info.map(|i| i.total).unwrap_or_default();
+                let file_bw = conn_info.map(|i| (i.file_bps_in, i.file_bps_out));
+                render_traffic_table(s, conn_info.is_some(), Some(file_bw.unwrap_or((0, 0))))
+            }
+            MemberStatsTab::Speech => {
+                let s = conn_info.map(|i| i.speech).unwrap_or_default();
+                render_traffic_table(s, conn_info.is_some(), None)
+            }
+            MemberStatsTab::Keepalive => {
+                let s = conn_info.map(|i| i.keepalive).unwrap_or_default();
+                render_traffic_table(s, conn_info.is_some(), None)
+            }
+            MemberStatsTab::Control => {
+                let s = conn_info.map(|i| i.control).unwrap_or_default();
+                render_traffic_table(s, conn_info.is_some(), None)
+            }
+            MemberStatsTab::Quota => render_quota_table(conn_info),
+        };
+
+        let info = card()
+            .p_3()
+            .gap_1p5()
             .child(
                 row()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
+                    .child(section_title(
+                        IconName::Info,
+                        crate::i18n::tr("客户端连接信息"),
+                    ))
+                    .child(
+                        row()
+                            .gap_1()
+                            .items_center()
+                            .children(mine.then(|| {
+                                win_action(
+                                    "member-diagnostics",
+                                    crate::i18n::tr("通话诊断"),
+                                    Look::Ghost,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.update_ws(cx, |ws, _| {
+                                            ws.open_settings(SettingsPage::Diagnostics)
+                                        });
+                                        this.focus_main(cx);
+                                    },
+                                )
+                                .small()
+                            }))
+                            .child(
+                                Button::new("refresh-member-info")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .accessibility_label(crate::i18n::tr("刷新"))
+                                    .tooltip(crate::i18n::tr("刷新"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = refresh_id.clone();
+                                        this.update_ws(cx, |ws, _| ws.request_member_info(target));
+                                    })),
+                            ),
+                    ),
+            )
+            .child(conn_kv_row(
+                crate::i18n::tr("客户端名称"),
+                member.name.clone(),
+                false,
+                false,
+            ))
+            .child(conn_kv_row(
+                crate::i18n::tr("连接时间"),
+                connected_text,
+                true,
+                false,
+            ))
+            .child(conn_kv_row(
+                crate::i18n::tr("闲置时间"),
+                idle_text,
+                true,
+                false,
+            ))
+            .child(conn_kv_row(
+                crate::i18n::tr("网络延迟 (Ping)"),
+                ping_text,
+                true,
+                false,
+            ))
+            .child(address_row)
+            .children(can_show_fp.then(|| {
+                let fp_copy = shown_fp.clone();
+                row()
+                    .gap_2()
+                    .mt_1()
                     .px_2p5()
-                    .py_2()
+                    .py_1p5()
                     .rounded_md()
                     .bg(rgb(WASH))
                     .border_1()
@@ -947,7 +1190,7 @@ impl SubWindow {
                                     .font_family("Consolas")
                                     .text_size(px(12.))
                                     .truncate()
-                                    .child(member.id.clone()),
+                                    .child(shown_fp),
                             ),
                     )
                     .child(
@@ -956,24 +1199,22 @@ impl SubWindow {
                             crate::i18n::tr("复制"),
                             Look::Ghost,
                             cx,
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    member_id_for_copy.clone(),
-                                ));
+                            move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(fp_copy.clone()));
+                                this.update_ws(cx, |ws, _| {
+                                    ws.inform(crate::i18n::tr("已复制身份指纹").into());
+                                });
                             },
                         )
                         .small(),
-                    ),
-            );
+                    )
+            }))
+            .child(div().pt_1p5().child(tab_bar))
+            .child(stats_body);
 
-        let mut panel = self
-            .sub_scroll("member-details", cx)
+        self.sub_scroll("member-details", cx)
             .child(summary)
-            .child(info);
-        if !mine {
-            panel = panel.child(card().child(self.inputs.member_volume.as_ref().unwrap().clone()));
-        }
-        panel
+            .child(info)
     }
 
     fn render_bans(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -2400,7 +2641,9 @@ impl SubWindow {
             .filter(|c| {
                 (!ws.files.channel_only || c.file.target.room() == ws.text_room())
                     && c.file.name.to_lowercase().contains(&name)
-                    && (c.author.to_lowercase().contains(&author) || c.sender.contains(&author))
+                    && (c.author.to_lowercase().contains(&author)
+                        || (ws.can_view_fingerprint_id(&c.sender)
+                            && c.sender.to_lowercase().contains(&author)))
             })
             .collect();
         files.sort_by_key(|c| {
@@ -2626,6 +2869,368 @@ fn prop_row(label: &'static str, value: String) -> Div {
         .child(div().flex_1().min_w_0().text_size(px(13.)).child(value))
 }
 
+fn conn_kv_row(label: &'static str, value: String, mono: bool, muted: bool) -> Div {
+    let mut val = div()
+        .text_size(px(13.))
+        .text_color(rgb(if muted { MUTED } else { INK }))
+        .truncate()
+        .child(value);
+    if mono {
+        val = val.font_family("Consolas");
+    }
+    row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(secondary(label).flex_shrink_0())
+        .child(val)
+}
+
+fn fmt_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn fmt_packets(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.2} M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.2} k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+fn fmt_data_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2} KiB", b / KIB)
+    } else {
+        format!("{bytes} Bytes")
+    }
+}
+
+fn fmt_bandwidth(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MIB {
+        format!("{:.2} MiB/s", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2} KiB/s", b / KIB)
+    } else {
+        format!("{bps} Bytes/s")
+    }
+}
+
+fn loss_color(pct: f32) -> u32 {
+    if pct >= 5.0 {
+        RED
+    } else if pct >= 1.0 {
+        0xb45309
+    } else {
+        INK
+    }
+}
+
+fn render_traffic_table(stats: TrafficStats, loaded: bool, file_bw: Option<(u64, u64)>) -> Div {
+    let cell = |text: String, color: u32| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .justify_end()
+            .font_family("Consolas")
+            .text_size(px(12.5))
+            .text_color(rgb(color))
+            .truncate()
+            .child(text)
+    };
+    let table_row = |label: &'static str,
+                     total: (String, u32),
+                     incoming: (String, u32),
+                     outgoing: (String, u32),
+                     bordered: bool| {
+        let mut r = row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .child(
+                div()
+                    .w(px(116.))
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .text_color(rgb(INK))
+                    .child(label),
+            )
+            .child(cell(total.0, total.1))
+            .child(cell(incoming.0, incoming.1))
+            .child(cell(outgoing.0, outgoing.1));
+        if bordered {
+            r = r.border_t_1().border_color(rgb(LINE));
+        }
+        r
+    };
+    let dash = || ("—".to_owned(), MUTED);
+    let empty = || (String::new(), MUTED);
+    let loss = |pct: f32| {
+        if loaded {
+            (format!("{pct:.2} %"), loss_color(pct))
+        } else {
+            dash()
+        }
+    };
+    let pkts = |n: u64| {
+        if loaded {
+            (fmt_packets(n), INK)
+        } else {
+            dash()
+        }
+    };
+    let data = |n: u64| {
+        if loaded {
+            (fmt_data_bytes(n), INK)
+        } else {
+            dash()
+        }
+    };
+    let bw = |n: u64| {
+        if loaded {
+            (fmt_bandwidth(n), INK)
+        } else {
+            dash()
+        }
+    };
+
+    let header = row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .bg(rgb(WASH))
+        .border_b_1()
+        .border_color(rgb(LINE))
+        .child(div().w(px(116.)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .justify_end()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(MUTED))
+                .child(crate::i18n::tr("总计")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .justify_end()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(MUTED))
+                .child(crate::i18n::tr("传入")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .justify_end()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(MUTED))
+                .child(crate::i18n::tr("传出")),
+        );
+
+    column()
+        .rounded_lg()
+        .bg(rgb(PAPER))
+        .border_1()
+        .border_color(rgb(LINE))
+        .overflow_hidden()
+        .child(header)
+        .child(table_row(
+            crate::i18n::tr("丢包率"),
+            loss(stats.loss_total_pct),
+            loss(stats.loss_in_pct),
+            loss(stats.loss_out_pct),
+            false,
+        ))
+        .child(table_row(
+            crate::i18n::tr("数据包传输数"),
+            empty(),
+            pkts(stats.packets_in),
+            pkts(stats.packets_out),
+            true,
+        ))
+        .child(table_row(
+            crate::i18n::tr("数据传输量"),
+            empty(),
+            data(stats.bytes_in),
+            data(stats.bytes_out),
+            true,
+        ))
+        .child(table_row(
+            crate::i18n::tr("前一秒带宽"),
+            empty(),
+            bw(stats.bps_in_1s),
+            bw(stats.bps_out_1s),
+            true,
+        ))
+        .child(table_row(
+            crate::i18n::tr("前一分钟带宽"),
+            empty(),
+            bw(stats.bps_in_1m),
+            bw(stats.bps_out_1m),
+            true,
+        ))
+        .children(file_bw.map(|(f_in, f_out)| {
+            table_row(
+                crate::i18n::tr("文件传输带宽"),
+                empty(),
+                bw(f_in),
+                bw(f_out),
+                true,
+            )
+        }))
+}
+
+fn render_quota_table(info: Option<&pigeon_protocol::MemberConnectionInfo>) -> Div {
+    let Some(info) = info else {
+        return column()
+            .rounded_lg()
+            .bg(rgb(WASH))
+            .border_1()
+            .border_color(rgb(LINE))
+            .p_3()
+            .child(secondary("—"));
+    };
+    let q = info.quota;
+    let q_row = |label: &'static str, value: String, bordered: bool| {
+        let mut r = row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .child(secondary(label).flex_shrink_0())
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(12.5))
+                    .text_color(rgb(INK))
+                    .truncate()
+                    .child(value),
+            );
+        if bordered {
+            r = r.border_t_1().border_color(rgb(LINE));
+        }
+        r
+    };
+    let file_speed = if q.file_enabled {
+        localized!(
+            "上传 {} kbps · 下载 {} kbps",
+            "Up {} kbps · Down {} kbps",
+            q.file_up_kbps,
+            q.file_down_kbps
+        )
+    } else {
+        crate::i18n::tr("未开启").into()
+    };
+    let file_storage = if q.file_enabled {
+        localized!(
+            "{} / {} MiB（{} / {} 个）",
+            "{} / {} MiB ({} / {} files)",
+            fmt_data_bytes(q.file_stored_bytes),
+            q.file_stored_limit_mib,
+            q.file_stored_count,
+            q.file_stored_count_limit
+        )
+    } else {
+        "—".into()
+    };
+    column()
+        .rounded_lg()
+        .bg(rgb(PAPER))
+        .border_1()
+        .border_color(rgb(LINE))
+        .overflow_hidden()
+        .child(q_row(
+            crate::i18n::tr("消息突发限额"),
+            localized!(
+                "{} / {} 条 · 10 秒",
+                "{} / {} msgs · 10s",
+                q.chat_burst_used,
+                q.chat_burst_limit
+            ),
+            false,
+        ))
+        .child(q_row(
+            crate::i18n::tr("历史翻页限额"),
+            localized!(
+                "{} / {} 次 · 10 秒",
+                "{} / {} pages · 10s",
+                q.history_pages_used,
+                q.history_pages_limit
+            ),
+            true,
+        ))
+        .child(q_row(
+            crate::i18n::tr("消息出站带宽"),
+            format!("{} kbps", q.chat_out_kbps),
+            true,
+        ))
+        .child(q_row(
+            crate::i18n::tr("语音发包速率"),
+            localized!(
+                "{} / {} 包/秒",
+                "{} / {} pkt/s",
+                q.voice_pps_used,
+                q.voice_pps_limit
+            ),
+            true,
+        ))
+        .children(q.voice_target_kbps.map(|kbps| {
+            q_row(
+                crate::i18n::tr("频道语音码率"),
+                format!("{kbps} kbps"),
+                true,
+            )
+        }))
+        .child(q_row(crate::i18n::tr("文件传输限速"), file_speed, true))
+        .child(q_row(crate::i18n::tr("个人文件留存"), file_storage, true))
+        .child(q_row(
+            crate::i18n::tr("会话文件流量"),
+            localized!(
+                "传入 {} · 传出 {}",
+                "In {} · Out {}",
+                fmt_data_bytes(q.file_bytes_in),
+                fmt_data_bytes(q.file_bytes_out)
+            ),
+            true,
+        ))
+        .child(q_row(
+            crate::i18n::tr("路径 MTU / 窗口"),
+            format!("{} Bytes · CWND {}", q.current_mtu, fmt_data_bytes(q.cwnd)),
+            true,
+        ))
+        .child(q_row(
+            crate::i18n::tr("路径拥塞事件"),
+            q.congestion_events.to_string(),
+            true,
+        ))
+}
+
 impl Workspace {
     pub fn has_subwindow(&self, key: &SubWindowKey) -> bool {
         self.subwindows.contains_key(key)
@@ -2712,6 +3317,7 @@ impl Workspace {
 
     pub fn open_member_window(&mut self, member: MemberId, cx: &mut Context<Self>) {
         self.notice = None;
+        self.request_member_info(member.clone());
         self.open_subwindow(SubWindowKind::Member(member), cx);
     }
 

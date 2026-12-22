@@ -3,6 +3,11 @@ use pigeon_protocol::*;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -12,12 +17,19 @@ use crate::{
     Credentials,
     password::ServerPassword,
     store::{Store, now},
+    transfer::FileSummary,
 };
 
 pub(crate) type TextIndex = HashMap<ChannelId, VecDeque<(i64, i64)>>;
 #[derive(Default)]
 struct WindowLimit(VecDeque<Instant>);
 impl WindowLimit {
+    fn active_count(&self, now: Instant) -> u16 {
+        self.0
+            .iter()
+            .filter(|at| now.duration_since(**at) < Duration::from_secs(10))
+            .count() as u16
+    }
     fn take(&mut self, limit: u16) -> Result<()> {
         let now = Instant::now();
         while self
@@ -69,6 +81,257 @@ fn page_size(messages: &[Message]) -> usize {
         .sum::<usize>()
         + 256
 }
+#[derive(Default)]
+pub(crate) struct SessionCounters {
+    voice_in_packets: AtomicU64,
+    voice_in_bytes: AtomicU64,
+    voice_out_packets: AtomicU64,
+    voice_out_bytes: AtomicU64,
+    control_in_packets: AtomicU64,
+    control_in_bytes: AtomicU64,
+    control_out_packets: AtomicU64,
+    control_out_bytes: AtomicU64,
+    keepalive_in_packets: AtomicU64,
+    keepalive_in_bytes: AtomicU64,
+    keepalive_out_packets: AtomicU64,
+    keepalive_out_bytes: AtomicU64,
+    keepalive_ids: Mutex<VecDeque<Uuid>>,
+}
+
+impl SessionCounters {
+    pub(crate) fn record_voice_in(&self, bytes: u64) {
+        self.voice_in_packets.fetch_add(1, Ordering::Relaxed);
+        self.voice_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_voice_out(&self, bytes: u64) {
+        self.voice_out_packets.fetch_add(1, Ordering::Relaxed);
+        self.voice_out_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_control_in(&self, bytes: usize, keepalive: bool) {
+        if keepalive {
+            self.keepalive_in_packets.fetch_add(1, Ordering::Relaxed);
+            self.keepalive_in_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        } else {
+            self.control_in_packets.fetch_add(1, Ordering::Relaxed);
+            self.control_in_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_control_out(&self, bytes: usize, keepalive: bool) {
+        if keepalive {
+            self.keepalive_out_packets.fetch_add(1, Ordering::Relaxed);
+            self.keepalive_out_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        } else {
+            self.control_out_packets.fetch_add(1, Ordering::Relaxed);
+            self.control_out_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn mark_keepalive_request(&self, id: Uuid) {
+        let mut ids = self.keepalive_ids.lock().expect("keepalive ids");
+        if ids.len() >= 64 {
+            ids.pop_front();
+        }
+        ids.push_back(id);
+    }
+
+    pub(crate) fn take_keepalive_reply(&self, id: Uuid) -> bool {
+        let mut ids = self.keepalive_ids.lock().expect("keepalive ids");
+        if let Some(pos) = ids.iter().position(|x| *x == id) {
+            ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TelemetrySample {
+    at: Instant,
+    rtt_ms: f32,
+    total_in_bytes: u64,
+    total_out_bytes: u64,
+    voice_in_bytes: u64,
+    voice_out_bytes: u64,
+    keepalive_in_bytes: u64,
+    keepalive_out_bytes: u64,
+    control_in_bytes: u64,
+    control_out_bytes: u64,
+}
+
+struct SessionTelemetry {
+    connected_at: Instant,
+    last_active: Instant,
+    last_sample: Instant,
+    history: VecDeque<TelemetrySample>,
+    client: ClientTelemetry,
+    voice_seq: Option<(RoomEpoch, u32, Instant)>,
+    voice_out_lost: u64,
+}
+
+fn loss_pct(lost: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        ((lost.min(total) as f64 / total as f64) * 100.0) as f32
+    }
+}
+
+fn combined_loss_pct(in_pct: f32, out_pct: f32) -> f32 {
+    let p_in = (f64::from(in_pct) / 100.0).clamp(0.0, 1.0);
+    let p_out = (f64::from(out_pct) / 100.0).clamp(0.0, 1.0);
+    ((1.0 - (1.0 - p_in) * (1.0 - p_out)) * 100.0) as f32
+}
+
+fn quic_keepalive_counts(stats: &quinn::ConnectionStats) -> (u64, u64) {
+    let in_pkts =
+        stats.frame_tx.ping + stats.frame_tx.path_challenge + stats.frame_tx.path_response;
+    let out_pkts =
+        stats.frame_rx.ping + stats.frame_rx.path_challenge + stats.frame_rx.path_response;
+    (in_pkts, out_pkts)
+}
+
+impl SessionTelemetry {
+    fn new(stats: &quinn::ConnectionStats, counters: &SessionCounters) -> Self {
+        let now = Instant::now();
+        let initial = Self::make_sample(now, stats, counters);
+        let mut history = VecDeque::with_capacity(64);
+        history.push_back(initial);
+        Self {
+            connected_at: now,
+            last_active: now,
+            last_sample: now,
+            history,
+            client: ClientTelemetry::default(),
+            voice_seq: None,
+            voice_out_lost: 0,
+        }
+    }
+
+    fn touch(&mut self) {
+        self.last_active = Instant::now();
+    }
+
+    fn make_sample(
+        now: Instant,
+        stats: &quinn::ConnectionStats,
+        counters: &SessionCounters,
+    ) -> TelemetrySample {
+        let (q_ka_in, q_ka_out) = quic_keepalive_counts(stats);
+        let keepalive_in_bytes = q_ka_in
+            .saturating_mul(36)
+            .saturating_add(counters.keepalive_in_bytes.load(Ordering::Relaxed));
+        let keepalive_out_bytes = q_ka_out
+            .saturating_mul(36)
+            .saturating_add(counters.keepalive_out_bytes.load(Ordering::Relaxed));
+        TelemetrySample {
+            at: now,
+            rtt_ms: stats.path.rtt.as_secs_f32() * 1000.0,
+            total_in_bytes: stats.udp_tx.bytes,
+            total_out_bytes: stats.udp_rx.bytes,
+            voice_in_bytes: counters.voice_in_bytes.load(Ordering::Relaxed),
+            voice_out_bytes: counters.voice_out_bytes.load(Ordering::Relaxed),
+            keepalive_in_bytes,
+            keepalive_out_bytes,
+            control_in_bytes: counters.control_in_bytes.load(Ordering::Relaxed),
+            control_out_bytes: counters.control_out_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sample(&mut self, stats: &quinn::ConnectionStats, counters: &SessionCounters, now: Instant) {
+        let sample = Self::make_sample(now, stats, counters);
+        self.history.push_back(sample);
+        self.last_sample = now;
+        while self.history.len() > 62
+            || (self.history.len() > 2
+                && self
+                    .history
+                    .front()
+                    .is_some_and(|s| now.duration_since(s.at) > Duration::from_secs(62)))
+        {
+            self.history.pop_front();
+        }
+    }
+
+    fn note_voice_out(&mut self, epoch: RoomEpoch, seq: u32, now: Instant) {
+        if let Some((prev_epoch, prev_seq, prev_at)) = self.voice_seq
+            && prev_epoch == epoch
+        {
+            let diff = seq.wrapping_sub(prev_seq) as i32;
+            if diff > 1 && diff <= 50 && now.duration_since(prev_at) < Duration::from_secs(2) {
+                self.voice_out_lost = self.voice_out_lost.saturating_add((diff - 1) as u64);
+            } else if (-50..0).contains(&diff) {
+                self.voice_out_lost = self.voice_out_lost.saturating_sub(1);
+                return;
+            }
+        }
+        self.voice_seq = Some((epoch, seq, now));
+    }
+
+    fn rates(
+        &self,
+        now: Instant,
+        current: &TelemetrySample,
+        field: impl Fn(&TelemetrySample) -> u64,
+    ) -> (u64, u64) {
+        let cur_val = field(current);
+        // 1-second window: find the newest sample at least 500ms old, or oldest available.
+        let base_1s = self
+            .history
+            .iter()
+            .rev()
+            .find(|s| now.duration_since(s.at) >= Duration::from_millis(500))
+            .or_else(|| self.history.front());
+        let bps_1s = base_1s.map_or(0, |s| {
+            let dt = now.duration_since(s.at).as_secs_f64().max(1.0);
+            (cur_val.saturating_sub(field(s)) as f64 / dt) as u64
+        });
+        // 1-minute window: compare against the oldest sample within 60 seconds.
+        let base_1m = self
+            .history
+            .iter()
+            .find(|s| now.duration_since(s.at) <= Duration::from_secs(61))
+            .or_else(|| self.history.front());
+        let bps_1m = base_1m.map_or(0, |s| {
+            let dt = now.duration_since(s.at).as_secs_f64().max(1.0);
+            (cur_val.saturating_sub(field(s)) as f64 / dt) as u64
+        });
+        (bps_1s, bps_1m)
+    }
+
+    fn ping_and_jitter(&self, current_rtt_ms: f32) -> (f32, f32) {
+        let n = self.history.len() + 1;
+        if n < 2 {
+            return (current_rtt_ms, 0.0);
+        }
+        let sum: f64 = self
+            .history
+            .iter()
+            .map(|s| f64::from(s.rtt_ms))
+            .sum::<f64>()
+            + f64::from(current_rtt_ms);
+        let mean = sum / n as f64;
+        let var = (self
+            .history
+            .iter()
+            .map(|s| {
+                let d = f64::from(s.rtt_ms) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            + (f64::from(current_rtt_ms) - mean).powi(2))
+            / n as f64;
+        (current_rtt_ms, var.sqrt() as f32)
+    }
+}
+
 pub struct Community {
     budget: ChatBudget,
     chat: ChatPolicy,
@@ -88,6 +351,7 @@ pub struct Community {
     file_revision: u64,
     pub(crate) voice_bytes: [u64; 2],
     last_voice: Option<Instant>,
+    file_summary: Arc<Mutex<FileSummary>>,
 }
 
 struct Session {
@@ -116,6 +380,8 @@ struct Session {
     targets: WhisperTargets,
     last_voice_request: Option<Instant>,
     last_poke: Option<Instant>,
+    counters: Arc<SessionCounters>,
+    telemetry: SessionTelemetry,
 }
 
 pub(super) enum PasswordJob {
@@ -158,7 +424,7 @@ enum Action {
 }
 
 impl Community {
-    pub fn new(store: Store, name: String) -> Result<Self> {
+    pub fn new(store: Store, name: String, file_summary: Arc<Mutex<FileSummary>>) -> Result<Self> {
         let stored = store.channels()?;
         let expired: Vec<_> = stored
             .iter()
@@ -202,7 +468,38 @@ impl Community {
             voice_bytes: [0; 2],
             last_voice: None,
             next_epoch: u64::from_be_bytes(base) >> 2,
+            file_summary,
         })
+    }
+
+    pub(super) fn sample_telemetry(&mut self) {
+        let now = Instant::now();
+        for session in self.online.values_mut() {
+            let stats = session.connection.stats();
+            session.telemetry.sample(&stats, &session.counters, now);
+        }
+    }
+
+    pub(super) fn touch_activity(&mut self, id: &str, voice_id: u64) {
+        if self.is_current(id, voice_id)
+            && let Some(session) = self.online.get_mut(id)
+        {
+            session.telemetry.touch();
+        }
+    }
+
+    pub(super) fn is_keepalive_audio_probe(
+        &self,
+        id: &str,
+        voice_id: u64,
+        mic_muted: bool,
+        deafened: bool,
+    ) -> bool {
+        self.is_current(id, voice_id)
+            && self
+                .online
+                .get(id)
+                .is_some_and(|s| s.user.mic_muted == mic_muted && s.user.deafened == deafened)
     }
 
     fn next_epoch(&mut self) -> u64 {
@@ -220,7 +517,7 @@ impl Community {
         credentials: Credentials,
         connection: quinn::Connection,
         outbound: mpsc::Sender<ServerFrame>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Arc<SessionCounters>)> {
         ensure!(!self.draining, "服务器正在维护，请稍后再连接");
         let Credentials {
             id,
@@ -234,6 +531,8 @@ impl Community {
             channel_media,
             r2_sha256,
             password: _,
+            handshake_in_bytes,
+            handshake_out_bytes,
         } = credentials;
         ensure!(
             self.online.len() < MAX_SESSIONS || self.online.contains_key(&id),
@@ -261,6 +560,15 @@ impl Community {
                 .connection
                 .close(3u8.into(), "同一身份已在另一客户端连接".as_bytes());
         }
+        let counters = Arc::new(SessionCounters::default());
+        counters.record_control_in(handshake_in_bytes, false);
+        // Hello + Authenticate = 2 outgoing handshake frames.
+        counters.control_out_packets.fetch_add(2, Ordering::Relaxed);
+        counters
+            .control_out_bytes
+            .fetch_add(handshake_out_bytes as u64, Ordering::Relaxed);
+        let initial_stats = connection.stats();
+        let telemetry = SessionTelemetry::new(&initial_stats, &counters);
         self.online.insert(
             id.clone(),
             Session {
@@ -302,6 +610,8 @@ impl Community {
                 commander: false,
                 targets: WhisperTargets::default(),
                 last_poke: None,
+                counters: counters.clone(),
+                telemetry,
             },
         );
         self.broadcast_snapshot();
@@ -312,7 +622,7 @@ impl Community {
             Some(session) => self.channel_presence(&id, session.user.room, room),
             None => self.server_presence(&self.online[&id].user, Presence::ServerJoined),
         }
-        Ok(voice_id)
+        Ok((voice_id, counters))
     }
 
     pub fn leave(&mut self, id: &str, voice_id: u64) {
@@ -1050,6 +1360,22 @@ impl Community {
     ) -> Result<()> {
         let who = self.online[actor].user.clone();
         let role = who.role;
+        // Background probes, telemetry heartbeats, read receipts, and inspecting
+        // connection info must NOT reset the user's idle timer.
+        let is_user_activity = !matches!(
+            &command,
+            Command::GetMemberConnectionInfo { .. }
+                | Command::ReportTelemetry { .. }
+                | Command::ConfirmDirect { .. }
+                | Command::SetAudio { .. }
+        );
+        if is_user_activity {
+            self.online
+                .get_mut(actor)
+                .expect("authenticated")
+                .telemetry
+                .touch();
+        }
         if matches!(
             command,
             Command::Whisper { .. } | Command::Say { .. } | Command::SendMail { .. }
@@ -1587,10 +1913,11 @@ impl Community {
                 mic_muted,
                 deafened,
             } => {
-                let user = &mut self.online.get_mut(actor).expect("authenticated").user;
-                if user.mic_muted != mic_muted || user.deafened != deafened {
-                    user.mic_muted = mic_muted;
-                    user.deafened = deafened;
+                let session = self.online.get_mut(actor).expect("authenticated");
+                if session.user.mic_muted != mic_muted || session.user.deafened != deafened {
+                    session.user.mic_muted = mic_muted;
+                    session.user.deafened = deafened;
+                    session.telemetry.touch();
                     self.broadcast_snapshot();
                 }
             }
@@ -1924,8 +2251,265 @@ impl Community {
                 self.relocate(&member, room);
                 self.broadcast_snapshot();
             }
+            Command::ReportTelemetry { telemetry } => {
+                self.online
+                    .get_mut(actor)
+                    .expect("authenticated")
+                    .telemetry
+                    .client = telemetry;
+            }
+            Command::GetMemberConnectionInfo { member } => {
+                let info = self.member_connection_info(actor, role, &member)?;
+                self.send_to(
+                    actor,
+                    ServerFrame::MemberConnectionInfo {
+                        info: Box::new(info),
+                    },
+                );
+            }
         }
         Ok(())
+    }
+
+    fn member_connection_info(
+        &mut self,
+        viewer_id: &str,
+        viewer_role: Role,
+        target_id: &str,
+    ) -> Result<MemberConnectionInfo> {
+        let now = Instant::now();
+        let target_room = self.online.get(target_id).context("成员已离线")?.user.room;
+        ensure!(
+            self.can_see_member(viewer_role, target_room),
+            "对方当前不可见"
+        );
+        let target_voice_kbps = target_room
+            .and_then(|r| self.channels.get(&r))
+            .and_then(|c| c.voice_kbps);
+        let chat_burst_limit = self.chat.burst;
+        let chat_out_kbps = self.chat.out_kbps;
+
+        let target = self.online.get_mut(target_id).context("成员已离线")?;
+        let stats = target.connection.stats();
+        if now.duration_since(target.telemetry.last_sample) >= Duration::from_millis(500) {
+            target.telemetry.sample(&stats, &target.counters, now);
+        }
+        let current = SessionTelemetry::make_sample(now, &stats, &target.counters);
+        let (ping_ms, ping_jitter_ms) = target.telemetry.ping_and_jitter(current.rtt_ms);
+
+        let connected_secs = now.duration_since(target.telemetry.connected_at).as_secs();
+        let idle_secs = now.duration_since(target.telemetry.last_active).as_secs();
+
+        let client_address =
+            can_view_client_address(viewer_role, target.user.role, viewer_id == target.user.id)
+                .then(|| {
+                    let remote = target.connection.remote_address();
+                    SocketAddr::new(remote.ip().to_canonical(), remote.port()).to_string()
+                });
+        let identity_fingerprint =
+            can_view_fingerprint(viewer_role, target.user.role).then(|| target.user.id.clone());
+
+        // Total QUIC path traffic & loss
+        let total_loss_in = loss_pct(stats.path.lost_packets, stats.path.sent_packets);
+        let total_loss_out = loss_pct(
+            target.telemetry.client.lost_packets,
+            target.telemetry.client.sent_packets,
+        );
+        let (total_bps_in_1s, total_bps_in_1m) =
+            target.telemetry.rates(now, &current, |s| s.total_in_bytes);
+        let (total_bps_out_1s, total_bps_out_1m) =
+            target.telemetry.rates(now, &current, |s| s.total_out_bytes);
+        let total = TrafficStats {
+            loss_total_pct: combined_loss_pct(total_loss_in, total_loss_out),
+            loss_in_pct: total_loss_in,
+            loss_out_pct: total_loss_out,
+            packets_in: stats.udp_tx.datagrams,
+            packets_out: stats.udp_rx.datagrams,
+            bytes_in: current.total_in_bytes,
+            bytes_out: current.total_out_bytes,
+            bps_in_1s: total_bps_in_1s,
+            bps_out_1s: total_bps_out_1s,
+            bps_in_1m: total_bps_in_1m,
+            bps_out_1m: total_bps_out_1m,
+        };
+
+        // Voice / Speech traffic & loss
+        let voice_in_pkts = target.counters.voice_in_packets.load(Ordering::Relaxed);
+        let voice_out_pkts = target.counters.voice_out_packets.load(Ordering::Relaxed);
+        let voice_loss_in = loss_pct(
+            target.telemetry.client.voice_rx_lost,
+            target
+                .telemetry
+                .client
+                .voice_rx_packets
+                .saturating_add(target.telemetry.client.voice_rx_lost),
+        );
+        let voice_loss_out = loss_pct(
+            target.telemetry.voice_out_lost,
+            voice_out_pkts.saturating_add(target.telemetry.voice_out_lost),
+        );
+        let (voice_bps_in_1s, voice_bps_in_1m) =
+            target.telemetry.rates(now, &current, |s| s.voice_in_bytes);
+        let (voice_bps_out_1s, voice_bps_out_1m) =
+            target.telemetry.rates(now, &current, |s| s.voice_out_bytes);
+        let speech = TrafficStats {
+            loss_total_pct: combined_loss_pct(voice_loss_in, voice_loss_out),
+            loss_in_pct: voice_loss_in,
+            loss_out_pct: voice_loss_out,
+            packets_in: voice_in_pkts,
+            packets_out: voice_out_pkts,
+            bytes_in: current.voice_in_bytes,
+            bytes_out: current.voice_out_bytes,
+            bps_in_1s: voice_bps_in_1s,
+            bps_out_1s: voice_bps_out_1s,
+            bps_in_1m: voice_bps_in_1m,
+            bps_out_1m: voice_bps_out_1m,
+        };
+
+        // Keepalive traffic
+        let (q_ka_in, q_ka_out) = quic_keepalive_counts(&stats);
+        let ka_in_pkts =
+            q_ka_in.saturating_add(target.counters.keepalive_in_packets.load(Ordering::Relaxed));
+        let ka_out_pkts = q_ka_out.saturating_add(
+            target
+                .counters
+                .keepalive_out_packets
+                .load(Ordering::Relaxed),
+        );
+        let ka_loss_in = if ka_in_pkts > 0 { total_loss_in } else { 0.0 };
+        let ka_loss_out = if ka_out_pkts > 0 { total_loss_out } else { 0.0 };
+        let (ka_bps_in_1s, ka_bps_in_1m) = target
+            .telemetry
+            .rates(now, &current, |s| s.keepalive_in_bytes);
+        let (ka_bps_out_1s, ka_bps_out_1m) = target
+            .telemetry
+            .rates(now, &current, |s| s.keepalive_out_bytes);
+        let keepalive = TrafficStats {
+            loss_total_pct: combined_loss_pct(ka_loss_in, ka_loss_out),
+            loss_in_pct: ka_loss_in,
+            loss_out_pct: ka_loss_out,
+            packets_in: ka_in_pkts,
+            packets_out: ka_out_pkts,
+            bytes_in: current.keepalive_in_bytes,
+            bytes_out: current.keepalive_out_bytes,
+            bps_in_1s: ka_bps_in_1s,
+            bps_out_1s: ka_bps_out_1s,
+            bps_in_1m: ka_bps_in_1m,
+            bps_out_1m: ka_bps_out_1m,
+        };
+
+        // Control stream traffic
+        let ctrl_in_pkts = target.counters.control_in_packets.load(Ordering::Relaxed);
+        let ctrl_out_pkts = target.counters.control_out_packets.load(Ordering::Relaxed);
+        let ctrl_loss_in = if ctrl_in_pkts > 0 { total_loss_in } else { 0.0 };
+        let ctrl_loss_out = if ctrl_out_pkts > 0 {
+            total_loss_out
+        } else {
+            0.0
+        };
+        let (ctrl_bps_in_1s, ctrl_bps_in_1m) = target
+            .telemetry
+            .rates(now, &current, |s| s.control_in_bytes);
+        let (ctrl_bps_out_1s, ctrl_bps_out_1m) = target
+            .telemetry
+            .rates(now, &current, |s| s.control_out_bytes);
+        let control = TrafficStats {
+            loss_total_pct: combined_loss_pct(ctrl_loss_in, ctrl_loss_out),
+            loss_in_pct: ctrl_loss_in,
+            loss_out_pct: ctrl_loss_out,
+            packets_in: ctrl_in_pkts,
+            packets_out: ctrl_out_pkts,
+            bytes_in: current.control_in_bytes,
+            bytes_out: current.control_out_bytes,
+            bps_in_1s: ctrl_bps_in_1s,
+            bps_out_1s: ctrl_bps_out_1s,
+            bps_in_1m: ctrl_bps_in_1m,
+            bps_out_1m: ctrl_bps_out_1m,
+        };
+
+        let chat_burst_used = target.sent.active_count(now);
+        let history_pages_used = target.pages.active_count(now);
+        let voice_pps_used = if target.voice_window.elapsed() < Duration::from_secs(1) {
+            target.voice_count
+        } else {
+            0
+        };
+        let client_file_bps_in = target.telemetry.client.file_bps_in;
+        let client_file_bps_out = target.telemetry.client.file_bps_out;
+        let client_file_bytes_in = target.telemetry.client.file_bytes_in;
+        let client_file_bytes_out = target.telemetry.client.file_bytes_out;
+        let member = target.user.id.clone();
+
+        let (
+            file_enabled,
+            file_up_kbps,
+            file_down_kbps,
+            file_stored_bytes,
+            file_stored_limit_mib,
+            file_stored_count,
+            file_stored_count_limit,
+            srv_file_rate,
+            srv_file_total,
+        ) = {
+            let summary = self.file_summary.lock().expect("file summary");
+            let stored = summary.stored.get(target_id).copied().unwrap_or((0, 0));
+            let rate = summary.rates.get(target_id).copied().unwrap_or([0, 0]);
+            let total = summary.totals.get(target_id).copied().unwrap_or([0, 0]);
+            (
+                summary.enabled,
+                summary.user_up_kbps,
+                summary.user_down_kbps,
+                stored.0,
+                summary.user_mib,
+                stored.1,
+                summary.user_count,
+                rate,
+                total,
+            )
+        };
+
+        let file_bps_in = client_file_bps_in.max(srv_file_rate[0]);
+        let file_bps_out = client_file_bps_out.max(srv_file_rate[1]);
+        let file_bytes_in = client_file_bytes_in.max(srv_file_total[0]);
+        let file_bytes_out = client_file_bytes_out.max(srv_file_total[1]);
+
+        Ok(MemberConnectionInfo {
+            member,
+            connected_secs,
+            idle_secs,
+            ping_ms,
+            ping_jitter_ms,
+            client_address,
+            identity_fingerprint,
+            total,
+            speech,
+            keepalive,
+            control,
+            file_bps_in,
+            file_bps_out,
+            quota: MemberQuotaStats {
+                chat_burst_used,
+                chat_burst_limit,
+                history_pages_used,
+                history_pages_limit: 12,
+                voice_pps_used,
+                voice_pps_limit: 65,
+                voice_target_kbps: target_voice_kbps,
+                chat_out_kbps,
+                file_enabled,
+                file_up_kbps,
+                file_down_kbps,
+                file_stored_bytes,
+                file_stored_limit_mib,
+                file_stored_count,
+                file_stored_count_limit,
+                file_bytes_in,
+                file_bytes_out,
+                current_mtu: stats.path.current_mtu,
+                cwnd: stats.path.cwnd,
+                congestion_events: stats.path.congestion_events,
+            },
+        })
     }
 
     fn poke(&mut self, sender: &Member, recipient: &str, text: &str) -> Result<()> {
@@ -2038,8 +2622,18 @@ impl Community {
         if directed && (role < Role::Member || !source.tools) {
             return;
         }
-        self.voice_bytes[0] += frame.opus.len() as u64 + 20;
-        self.last_voice = Some(Instant::now());
+        let voice_len = frame.opus.len() as u64 + 20;
+        let now = Instant::now();
+        if let Some(speaker_session) = self.online.get_mut(actor) {
+            speaker_session.counters.record_voice_out(voice_len);
+            speaker_session
+                .telemetry
+                .note_voice_out(frame.epoch, frame.sequence, now);
+            speaker_session.telemetry.touch();
+        }
+        let source = &self.online[actor];
+        self.voice_bytes[0] += voice_len;
+        self.last_voice = Some(now);
         frame.speaker |= voice_id;
         for target in self.online.values() {
             if target.user.voice_id == voice_id || target.user.deafened {
@@ -2058,7 +2652,8 @@ impl Community {
             if deliver {
                 frame.epoch = target.epoch;
                 if target.connection.send_datagram(frame.encode()).is_ok() {
-                    self.voice_bytes[1] += frame.opus.len() as u64 + 20;
+                    self.voice_bytes[1] += voice_len;
+                    target.counters.record_voice_in(voice_len);
                 }
             }
         }

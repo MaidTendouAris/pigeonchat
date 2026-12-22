@@ -85,8 +85,8 @@ pub(super) fn http() -> Result<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(4))
-                .read_timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(6))
+                .read_timeout(Duration::from_secs(20))
                 .build()
         });
     CLIENT
@@ -393,8 +393,11 @@ impl Cloud {
         };
         let (key, method) = match t.route {
             Route::Upload => {
-                // Resume partials through the regular verified stream.
-                if !self.status.online || !s.includes(f) || v.path(blob, false).exists() {
+                // Resume non-empty local partials through the regular verified stream.
+                if !self.status.online
+                    || !s.includes(f)
+                    || regular(&v.path(blob, false)).unwrap_or(0) > 0
+                {
                     return None;
                 }
                 let key = format!("{}/{}", s.prefix, Uuid::new_v4());

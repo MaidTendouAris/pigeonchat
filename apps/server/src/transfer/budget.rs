@@ -222,6 +222,8 @@ impl Budget {
         active: &HashSet<Uuid>,
         v: &Vault,
         p: &Policy,
+        user_window: &mut HashMap<String, [u64; 2]>,
+        user_total: &mut HashMap<String, [u64; 2]>,
     ) -> std::result::Result<(), Uuid> {
         let elapsed = self.grant.elapsed().as_secs_f64().min(0.1);
         self.grant = Instant::now();
@@ -273,11 +275,17 @@ impl Budget {
                 }
             }
             if reply.send(n).is_ok() {
-                if t.up_id().is_some() {
-                    self.usage[0] += n as u64
+                if let Some(up) = t.up_id() {
+                    self.usage[0] += n as u64;
+                    // Client uploading to server = client outgoing (`[1]`)
+                    user_window.entry(up.to_owned()).or_default()[1] += n as u64;
+                    user_total.entry(up.to_owned()).or_default()[1] += n as u64;
                 }
-                if t.down_id().is_some() {
-                    self.usage[1] += n as u64
+                if let Some(down) = t.down_id() {
+                    self.usage[1] += n as u64;
+                    // Client downloading from server = client incoming (`[0]`)
+                    user_window.entry(down.to_owned()).or_default()[0] += n as u64;
+                    user_total.entry(down.to_owned()).or_default()[0] += n as u64;
                 }
                 t.progress += n as u64;
             }

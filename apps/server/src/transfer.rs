@@ -78,6 +78,18 @@ enum Input {
     Finished(Uuid, Result<()>),
     Shutdown(oneshot::Sender<()>),
 }
+#[derive(Clone, Default)]
+pub(crate) struct FileSummary {
+    pub enabled: bool,
+    pub user_up_kbps: u32,
+    pub user_down_kbps: u32,
+    pub user_mib: u32,
+    pub user_count: u32,
+    pub stored: HashMap<String, (u64, u32)>,
+    pub rates: HashMap<String, [u64; 2]>,
+    pub totals: HashMap<String, [u64; 2]>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Service(mpsc::SyncSender<Input>);
 impl Service {
@@ -86,6 +98,7 @@ impl Service {
         days: u16,
         community: &Arc<Mutex<Community>>,
         quic_only: bool,
+        summary: Arc<Mutex<FileSummary>>,
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
         let Ok(runtime) = file_runtime() else {
@@ -115,11 +128,16 @@ impl Service {
             rates: HashMap::new(),
             served: HashMap::new(),
             last_cleanup: Instant::now(),
+            last_summary: Instant::now(),
+            user_window: HashMap::new(),
+            user_total: HashMap::new(),
+            summary,
             unread: HashMap::new(),
             pending_delete: vault.pending.clone(),
             auto_suspended: vault.suspended,
             vault,
         };
+        state.refresh_summary(1.0);
         let _ = std::thread::Builder::new()
             .name("files".into())
             .spawn(move || state.run(rx));
@@ -314,6 +332,10 @@ struct Manager {
     rates: HashMap<String, (Instant, u32)>,
     served: HashMap<(Route, String), Instant>,
     last_cleanup: Instant,
+    last_summary: Instant,
+    user_window: HashMap<String, [u64; 2]>,
+    user_total: HashMap<String, [u64; 2]>,
+    summary: Arc<Mutex<FileSummary>>,
     unread: HashMap<String, FileUnread>,
     pending_delete: HashSet<Uuid>,
     auto_suspended: bool,
@@ -595,27 +617,6 @@ impl Manager {
             });
         }
     }
-    fn staging(&self, c: &Card, cancel: bool) {
-        let Some(room) = c.file.target.room() else {
-            return;
-        };
-        if c.file.route != Route::Upload || (!cancel && self.policy.channel_media.is_none()) {
-            return;
-        }
-        for (id, u) in &self.view.users {
-            if u.channel_media
-                && u.files
-                && *id != c.sender
-                && u.reading == Some(room)
-                && self.can_read(id, c)
-            {
-                u.send(FileEvent::Staging {
-                    card: c.clone(),
-                    cancel,
-                });
-            }
-        }
-    }
     fn publish(&mut self, c: &Card) {
         for (id, u) in &self.view.users {
             if id == &c.sender
@@ -737,10 +738,12 @@ impl Manager {
         if !u.channel_media && p.channel_media.take().is_some() {
             p.channel = false;
         }
-        let activity = if u.role == Role::Owner && inspect {
+        let activity = if u.role >= Role::Admin && inspect {
             let (used, reserved) = self.vault.counters();
             let mut a = self.budget.activity(&self.vault);
-            a.r2 = Some(self.cloud.status(&self.vault));
+            if u.role == Role::Owner {
+                a.r2 = Some(self.cloud.status(&self.vault));
+            }
             if self.auto_suspended {
                 a.reason.push_str("　自动清理等待服主确认");
             }
@@ -752,22 +755,38 @@ impl Manager {
                 a.session_rx += stats.udp_rx.bytes;
                 a.session_tx += stats.udp_tx.bytes;
             }
-            a.tasks = self.tasks.iter().map(Task::info).collect();
+            a.tasks = self
+                .tasks
+                .iter()
+                .map(|t| {
+                    let mut info = t.info();
+                    // Never leak an Owner's identity fingerprint to non-Owner Admins.
+                    if u.role != Role::Owner
+                        && let Some(peer) = self.view.users.get(&info.user)
+                        && !pigeon_protocol::can_view_fingerprint(u.role, peer.role)
+                    {
+                        info.user = peer.name.clone();
+                    }
+                    info
+                })
+                .collect();
             a.free = self.vault.free();
             a.used = used;
             a.reserved = reserved;
             a.count = self.vault.records.len();
-            a.cleanup = self.plan(true);
+            if u.role == Role::Owner {
+                a.cleanup = self.plan(true);
+            }
             Some(Box::new(a))
         } else {
-            if u.role != Role::Owner {
-                p.deny.retain(|d| {
-                    d.member.as_deref().is_none_or(|id| id == actor)
-                        && d.channel.is_none_or(|r| u.visible.contains(&r))
-                });
-            }
             None
         };
+        if u.role != Role::Owner {
+            p.deny.retain(|d| {
+                d.member.as_deref().is_none_or(|id| id == actor)
+                    && d.channel.is_none_or(|r| u.visible.contains(&r))
+            });
+        }
         u.send(FileEvent::Status {
             policy: Box::new(p),
             activity,
@@ -1216,9 +1235,6 @@ impl Manager {
         };
         self.valid(&t)?;
         t.tell(&self.view, FileEvent::Queued { ticket, id });
-        if route == Route::Upload {
-            self.staging(&t.card, false);
-        }
         self.tasks.push_back(t);
         Ok(())
     }
@@ -1289,9 +1305,6 @@ impl Manager {
         if let Some(i) = self.tasks.iter().position(|t| t.ticket == ticket) {
             let t = self.tasks.remove(i).unwrap();
             self.cloud.finished(&t, success);
-            if t.route == Route::Upload && !success {
-                self.staging(&t.card, true);
-            }
             let id = t.card.file.id;
             t.tell(
                 &self.view,
@@ -1318,6 +1331,39 @@ impl Manager {
         for id in self.offers.keys().copied().collect::<Vec<_>>() {
             let _ = self.expire(id, "服主已停止分享");
         }
+    }
+    fn refresh_summary(&mut self, elapsed: f64) {
+        let elapsed = elapsed.max(0.25);
+        let mut stored = HashMap::<String, (u64, u32)>::new();
+        for r in self.vault.records.values() {
+            if !self.vault.expired(r, &self.view) {
+                let entry = stored.entry(r.card.sender.clone()).or_default();
+                if !r.cloud_only {
+                    entry.0 = entry.0.saturating_add(r.card.file.size);
+                }
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+        let rates = std::mem::take(&mut self.user_window)
+            .into_iter()
+            .map(|(id, [rx, tx])| {
+                (
+                    id,
+                    [(rx as f64 / elapsed) as u64, (tx as f64 / elapsed) as u64],
+                )
+            })
+            .collect();
+        self.user_total
+            .retain(|id, _| self.view.users.contains_key(id));
+        let mut out = self.summary.lock().expect("file summary");
+        out.enabled = self.policy.enabled;
+        out.user_up_kbps = self.policy.user_up_kbps;
+        out.user_down_kbps = self.policy.user_down_kbps;
+        out.user_mib = self.policy.user_mib;
+        out.user_count = self.policy.user_count;
+        out.stored = stored;
+        out.rates = rates;
+        out.totals = self.user_total.clone();
     }
     fn tick(&mut self) {
         self.unread.retain(|id, state| {
@@ -1581,11 +1627,20 @@ impl Manager {
                 );
             }
         }
-        if let Err(ticket) = self
-            .budget
-            .allocate(&mut self.tasks, &active, &self.vault, p)
-        {
+        if let Err(ticket) = self.budget.allocate(
+            &mut self.tasks,
+            &active,
+            &self.vault,
+            p,
+            &mut self.user_window,
+            &mut self.user_total,
+        ) {
             overflow.push(ticket);
+        }
+        if self.last_summary.elapsed() >= Duration::from_secs(1) {
+            let elapsed = self.last_summary.elapsed().as_secs_f64();
+            self.last_summary = Instant::now();
+            self.refresh_summary(elapsed);
         }
         for ticket in offline {
             self.end(ticket, "R2 暂不可用，此附件没有本地副本，请稍后重试", false);

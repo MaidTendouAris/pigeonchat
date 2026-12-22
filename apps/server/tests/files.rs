@@ -1570,11 +1570,15 @@ async fn media_channel_staging_is_scoped_then_downloadable_with_no_private_permi
     assert!(sender.cmd(FileRequest::Publish(direct)).await.is_err());
     let req = sender.control.publish(f.clone(), src.clone())?;
     sender.result(req).await?;
-    reader
-        .event(|e| matches!(e,FileEvent::Staging{card,cancel:false} if card.file==f))
-        .await?;
     let card = reader.card(f.id).await?;
     assert!(card.expires > 0);
+    // Recipients must not receive premature staging notifications before upload completes.
+    assert!(
+        !reader
+            .backlog
+            .iter()
+            .any(|e| matches!(e, FileEvent::Staging { .. }))
+    );
     let dest = dir.path().join("local.png");
     let req = reader.control.receive(&card, dest.clone())?;
     reader.result(req).await?;
@@ -1594,9 +1598,6 @@ async fn media_channel_staging_is_scoped_then_downloadable_with_no_private_permi
     let another = describe(&src, Target::Room(3), Route::Upload, "cancel".into()).await?;
     let req = sender.control.publish(another.clone(), src)?;
     sender.result(req).await?;
-    reader
-        .event(|e| matches!(e,FileEvent::Staging{card,cancel:false} if card.file==another))
-        .await?;
     let FileEvent::Queued { ticket, .. } = sender
         .event(|e| matches!(e, FileEvent::Queued{id,..} if *id==another.id))
         .await?
@@ -1604,10 +1605,15 @@ async fn media_channel_staging_is_scoped_then_downloadable_with_no_private_permi
         unreachable!()
     };
     sender.cmd(FileRequest::Cancel { ticket }).await?;
-    reader
-        .event(|e| matches!(e,FileEvent::Staging{card,cancel:true} if card.file==another))
-        .await?;
     assert!(sender.finish(another.id).await.is_err());
+    reader.cmd(FileRequest::Inspect).await?;
+    assert!(
+        !reader
+            .backlog
+            .iter()
+            .any(|e| matches!(e, FileEvent::Staging { .. })
+                || matches!(e, FileEvent::Published(c) if c.file.id == another.id))
+    );
     elsewhere.cmd(FileRequest::Inspect).await?;
     assert!(
         !elsewhere

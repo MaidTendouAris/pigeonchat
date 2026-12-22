@@ -184,18 +184,18 @@ impl Transfer {
             && let Some((head, probe)) = &cloud.probes
         {
             let client = r2::http()?;
-            let requests = [
-                (client.head(&head.0), reqwest::StatusCode::OK),
-                (
+            let mut requests = vec![(client.head(&head.0), reqwest::StatusCode::OK)];
+            if size > 0 {
+                requests.push((
                     client
                         .get(&probe.0)
                         .header(reqwest::header::RANGE, "bytes=0-0")
                         .header("x-amz-checksum-mode", "ENABLED"),
                     reqwest::StatusCode::PARTIAL_CONTENT,
-                ),
-            ];
+                ));
+            }
             for (request, status) in requests {
-                let Ok(response) = request.timeout(Duration::from_secs(5)).send().await else {
+                let Ok(response) = request.timeout(Duration::from_secs(10)).send().await else {
                     continue;
                 };
                 ensure!(
@@ -260,7 +260,7 @@ impl Transfer {
                 && let Ok(()) = self
                     .verify_remote(&cloud)
                     .await
-                    .inspect_err(|_| eprintln!("R2 验证失败，回退本地传输"))
+                    .inspect_err(|e| eprintln!("R2 验证失败（{e}），回退本地传输"))
             {
                 let up = self.up.as_mut().unwrap();
                 bounded(async {

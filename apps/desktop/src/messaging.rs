@@ -388,18 +388,14 @@ impl Workspace {
         for member in &tools.offline {
             let id = member.id.clone();
             let name = member.name.clone();
-            let suffix = id.get(..6).unwrap_or(&id);
             let unread = self.direct_unread_for(&id);
             let label = if unread > 0 {
                 localized!(
-                    "私聊 {name}（离线留言，{unread} 条未读）· {suffix}",
-                    "Message {name} (offline, {unread} unread) · {suffix}"
+                    "私聊 {name}（离线留言，{unread} 条未读）",
+                    "Message {name} (offline, {unread} unread)"
                 )
             } else {
-                localized!(
-                    "私聊 {name}（离线留言）· {suffix}",
-                    "Message {name} (offline) · {suffix}"
-                )
+                localized!("私聊 {name}（离线留言）", "Message {name} (offline)")
             };
             list = list.child(
                 gpui_kit::component::button::Button::new(SharedString::from(format!(
@@ -419,8 +415,7 @@ impl Workspace {
                             15.,
                         ))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .children((unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG)))
-                        .child(secondary(suffix.to_owned())),
+                        .children((unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG))),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.open_direct(id.clone(), w, cx);

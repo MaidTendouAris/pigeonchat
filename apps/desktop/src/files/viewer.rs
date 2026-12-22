@@ -90,7 +90,7 @@ struct MediaViewer {
     dragging: Option<(Point<Pixels>, (f32, f32))>,
     /// Clockwise 90-degree rotation count (`0..4`).
     rotation: u8,
-    raw_rgba: Option<Arc<image::RgbaImage>>,
+    raw_frames: Option<Arc<Vec<image::Frame>>>,
     image: Option<Arc<RenderImage>>,
     loading: bool,
     failed: bool,
@@ -112,6 +112,18 @@ fn rotate_rgba(src: &image::RgbaImage, turns: u8) -> image::RgbaImage {
         3 => image::imageops::rotate270(src),
         _ => src.clone(),
     }
+}
+
+fn rotate_frames(frames: &[image::Frame], turns: u8) -> Vec<image::Frame> {
+    if turns.is_multiple_of(4) {
+        return frames.to_vec();
+    }
+    frames
+        .iter()
+        .map(|frame| {
+            image::Frame::from_parts(rotate_rgba(frame.buffer(), turns), 0, 0, frame.delay())
+        })
+        .collect()
 }
 
 impl MediaViewer {
@@ -160,7 +172,7 @@ impl MediaViewer {
             pan: (0., 0.),
             dragging: None,
             rotation: 0,
-            raw_rgba: None,
+            raw_frames: None,
             image: None,
             loading: true,
             failed: false,
@@ -174,7 +186,22 @@ impl MediaViewer {
         view
     }
 
-    fn save_bounds_and_close(&self, w: &mut Window, cx: &mut Context<Self>) {
+    fn drop_owned_image(&mut self, w: &mut Window, cx: &mut App) {
+        if let Some(old) = self.image.take()
+            && self
+                .ws
+                .read(cx)
+                .files
+                .previews
+                .values()
+                .all(|shared| !Arc::ptr_eq(shared, &old))
+        {
+            cx.drop_image(old, Some(w));
+        }
+    }
+
+    fn save_bounds_and_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.drop_owned_image(w, cx);
         self.ws.update(cx, |ws, _| {
             ws.capture_subwindow_bounds(
                 SubWindowKey::Media.size_slot(),
@@ -188,6 +215,7 @@ impl MediaViewer {
     }
 
     fn load(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.drop_owned_image(w, cx);
         let ws = self.ws.read(cx);
         let id = self.id;
         let Some(c) = ws.files.cards.get(&id) else {
@@ -203,7 +231,7 @@ impl MediaViewer {
         self.pan = (0., 0.);
         self.dragging = None;
         self.rotation = 0;
-        self.raw_rgba = None;
+        self.raw_frames = None;
         self.failed = false;
         self.loading = true;
         self.toast = None;
@@ -225,14 +253,17 @@ impl MediaViewer {
                 let src = path.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _guard = slot;
-                    let rgba = decode_rgba(
+                    let frames = decode_frames(
                         std::io::BufReader::new(std::fs::File::open(src).ok()?),
                         false,
                         4096,
                         4096,
+                        1280,
+                        1280,
+                        VIEWER_ANIM_BUDGET,
                     )?;
-                    let render = rgba_to_render(&rgba);
-                    Some((Arc::new(rgba), render))
+                    let render = frames_to_render(&frames);
+                    Some((Arc::new(frames), render))
                 })
                 .await
                 .ok()??;
@@ -252,8 +283,9 @@ impl MediaViewer {
                 if let Some((path, image)) = result
                     && this.ws.read(cx).files.local_media(id) == Some(&path)
                 {
-                    if let Some((rgba, render)) = image {
-                        this.raw_rgba = Some(rgba);
+                    if let Some((frames, render)) = image {
+                        this.drop_owned_image(w, cx);
+                        this.raw_frames = Some(frames);
                         this.image = Some(render);
                         this.rotation = 0;
                         this.failed = false;
@@ -451,12 +483,13 @@ impl MediaViewer {
     }
 
     fn rotate(&mut self, delta: i8, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = self.raw_rgba.as_ref() else {
+        let Some(raw) = self.raw_frames.clone() else {
             return;
         };
         self.rotation = (self.rotation as i8 + delta).rem_euclid(4) as u8;
-        let rotated = rotate_rgba(raw, self.rotation);
-        self.image = Some(rgba_to_render(&rotated));
+        let rotated = rotate_frames(&raw, self.rotation);
+        self.drop_owned_image(w, cx);
+        self.image = Some(frames_to_render(&rotated));
         self.scale = None;
         self.pan = (0., 0.);
         self.dragging = None;
@@ -464,7 +497,12 @@ impl MediaViewer {
     }
 
     fn copy_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw) = self.raw_rgba.clone() else {
+        let Some(raw) = self
+            .raw_frames
+            .as_ref()
+            .and_then(|frames| frames.first())
+            .map(|frame| frame.buffer().clone())
+        else {
             return;
         };
         let turns = self.rotation;
@@ -696,18 +734,7 @@ impl Render for MediaViewer {
                 )
                 .icon(IconName::Download)
                 .small()
-            }))
-            .child(
-                Button::new("media-close")
-                    .ghost()
-                    .small()
-                    .icon(icon(IconName::X, MUTED, 16.))
-                    .accessibility_label(crate::i18n::tr("关闭窗口"))
-                    .tooltip(crate::i18n::tr("关闭窗口"))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.save_bounds_and_close(w, cx);
-                    })),
-            );
+            }));
 
         let mut footer = row()
             .h(px(footer_h))
@@ -750,7 +777,7 @@ impl Render for MediaViewer {
             let caption = c.file.caption.clone();
             let more_viewer = cx.weak_entity();
             let more_ws = self.ws.clone();
-            let has_raw = self.raw_rgba.is_some();
+            let has_raw = self.raw_frames.is_some();
 
             content = content.child(
                 div()
@@ -808,7 +835,15 @@ impl Render for MediaViewer {
                             .border_1()
                             .border_color(rgba(0x17264118))
                             .overflow_hidden()
-                            .child(img(image.clone()).size_full().object_fit(ObjectFit::Fill)),
+                            .child(
+                                img(image.clone())
+                                    .object_fit(ObjectFit::Fill)
+                                    .id(SharedString::from(format!(
+                                        "viewer-img-{}-{}",
+                                        id, self.rotation
+                                    )))
+                                    .size_full(),
+                            ),
                     )
                     .children((!caption.is_empty()).then(|| {
                         row()

@@ -2947,3 +2947,206 @@ async fn text_channel_sender_unread_never_flashes_and_quote_recall_works() -> Re
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn member_connection_info_telemetry_and_strict_fingerprint_isolation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (server, task) = start(dir.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+
+    let owner_id = Identity::generate()?;
+    let admin_id = Identity::generate()?;
+    let member_id = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+
+    let mut owner = Client::open(&addr, "Owner", &owner_id, &pin).await?;
+    let mut admin = Client::open(&addr, "Admin", &admin_id, &pin).await?;
+    let mut member = Client::open(&addr, "Member", &member_id, &pin).await?;
+    let mut guest = Client::open(&addr, "Guest", &guest_id, &pin).await?;
+
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::SetRole {
+            member: admin_id.fingerprint(),
+            role: Role::Admin,
+        })
+        .await?;
+    owner
+        .command(Command::SetRole {
+            member: member_id.fingerprint(),
+            role: Role::Member,
+        })
+        .await?;
+
+    async fn inspect(client: &mut Client, target: String) -> Result<MemberConnectionInfo> {
+        client.frames.clear();
+        client
+            .command(Command::GetMemberConnectionInfo {
+                member: target.clone(),
+            })
+            .await?;
+        let info = client
+            .frames
+            .iter()
+            .find_map(|f| match f {
+                ServerFrame::MemberConnectionInfo { info } if info.member == target => {
+                    Some((**info).clone())
+                }
+                _ => None,
+            })
+            .expect("expected MemberConnectionInfo response");
+        Ok(info)
+    }
+
+    // 1. Owner sees EVERY member's fingerprint and client address (including self and Owner/Admin/Member/Guest).
+    for target in [
+        owner_id.fingerprint(),
+        admin_id.fingerprint(),
+        member_id.fingerprint(),
+        guest_id.fingerprint(),
+    ] {
+        let info = inspect(&mut owner, target.clone()).await?;
+        assert_eq!(info.identity_fingerprint.as_deref(), Some(target.as_str()));
+        assert!(info.client_address.is_some());
+        assert!(info.total.packets_in > 0);
+        assert!(info.control.packets_out > 0);
+        assert!(info.quota.chat_burst_limit > 0);
+        assert!(info.quota.current_mtu > 0);
+    }
+
+    // 2. Admin MUST NEVER see Owner's identity fingerprint (or IP), but CAN see Admin/Member/Guest.
+    let admin_views_owner = inspect(&mut admin, owner_id.fingerprint()).await?;
+    assert_eq!(
+        admin_views_owner.identity_fingerprint, None,
+        "Admin must NEVER receive Owner's identity fingerprint"
+    );
+    assert_eq!(admin_views_owner.client_address, None);
+
+    for target in [
+        admin_id.fingerprint(),
+        member_id.fingerprint(),
+        guest_id.fingerprint(),
+    ] {
+        let info = inspect(&mut admin, target.clone()).await?;
+        assert_eq!(info.identity_fingerprint.as_deref(), Some(target.as_str()));
+        assert!(info.client_address.is_some());
+    }
+
+    // 3. Member and Guest MUST NEVER see ANY identity fingerprint (even their own),
+    // and only see their own client address.
+    let member_self = inspect(&mut member, member_id.fingerprint()).await?;
+    assert_eq!(member_self.identity_fingerprint, None);
+    assert!(member_self.client_address.is_some());
+    let member_other = inspect(&mut member, owner_id.fingerprint()).await?;
+    assert_eq!(member_other.identity_fingerprint, None);
+    assert_eq!(member_other.client_address, None);
+
+    let guest_self = inspect(&mut guest, guest_id.fingerprint()).await?;
+    assert_eq!(guest_self.identity_fingerprint, None);
+    assert!(guest_self.client_address.is_some());
+    let guest_other = inspect(&mut guest, member_id.fingerprint()).await?;
+    assert_eq!(guest_other.identity_fingerprint, None);
+    assert_eq!(guest_other.client_address, None);
+
+    // 4. Voice packets + simulated sequence gap track speech packets, bytes, and loss;
+    // ReportTelemetry updates client-side loss and file bandwidth without resetting idle time.
+    member
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    owner
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    let member_epoch = member.state.epoch;
+    member.voice(member_epoch, 0)?;
+    member.voice(member_epoch, 1)?;
+    member.voice(member_epoch, 4)?; // 2 packets lost (seq 2, 3)
+    for _ in 0..3 {
+        let _ = owner.hear().await?;
+    }
+    member
+        .command(Command::ReportTelemetry {
+            telemetry: ClientTelemetry {
+                sent_packets: 100,
+                lost_packets: 10,
+                voice_rx_packets: 98,
+                voice_rx_lost: 2,
+                file_bps_in: 4096,
+                file_bps_out: 2048,
+                file_bytes_in: 120_000,
+                file_bytes_out: 64_000,
+            },
+        })
+        .await?;
+
+    let member_stats = inspect(&mut owner, member_id.fingerprint()).await?;
+    assert_eq!(member_stats.speech.packets_out, 3);
+    assert!(member_stats.speech.bytes_out >= 60);
+    assert!(
+        member_stats.speech.loss_out_pct > 35.0 && member_stats.speech.loss_out_pct < 45.0,
+        "expected ~40% uplink voice loss for 2 lost out of 5, got {}",
+        member_stats.speech.loss_out_pct
+    );
+    assert!(
+        member_stats.speech.loss_in_pct > 1.5 && member_stats.speech.loss_in_pct < 2.5,
+        "expected ~2% downlink voice loss, got {}",
+        member_stats.speech.loss_in_pct
+    );
+    assert!(
+        member_stats.total.loss_out_pct > 9.5 && member_stats.total.loss_out_pct < 10.5,
+        "expected ~10% outgoing path loss, got {}",
+        member_stats.total.loss_out_pct
+    );
+    assert_eq!(member_stats.file_bps_in, 4096);
+    assert_eq!(member_stats.file_bps_out, 2048);
+    assert_eq!(member_stats.quota.file_bytes_in, 120_000);
+    assert_eq!(member_stats.quota.file_bytes_out, 64_000);
+
+    let owner_stats = inspect(&mut owner, owner_id.fingerprint()).await?;
+    assert_eq!(owner_stats.speech.packets_in, 3);
+    assert!(owner_stats.speech.bytes_in >= 60);
+
+    // 5. Idle timer advances across ReportTelemetry, GetMemberConnectionInfo, and idempotent SetAudio.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    member
+        .command(Command::SetAudio {
+            mic_muted: false,
+            deafened: false,
+        })
+        .await?;
+    member
+        .command(Command::ReportTelemetry {
+            telemetry: ClientTelemetry::default(),
+        })
+        .await?;
+    let idle_before = inspect(&mut owner, member_id.fingerprint())
+        .await?
+        .idle_secs;
+    assert!(
+        idle_before >= 1,
+        "idempotent SetAudio & telemetry must not reset idle_secs (got {idle_before})"
+    );
+    // Real activity resets idle_secs back to 0.
+    member
+        .command(Command::SetAudio {
+            mic_muted: true,
+            deafened: false,
+        })
+        .await?;
+    let idle_after = inspect(&mut owner, member_id.fingerprint())
+        .await?
+        .idle_secs;
+    assert_eq!(idle_after, 0, "real audio mute toggle must reset idle_secs");
+
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
