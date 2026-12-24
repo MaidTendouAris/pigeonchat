@@ -2709,12 +2709,9 @@ async fn offline_roster_allows_first_mail_without_a_dm_and_excludes_guests_as_vi
     owner.command(enable_chat()).await?;
     owner
         .update(|s| {
-            s.tools
-                .as_ref()
-                .unwrap()
-                .offline
-                .iter()
-                .any(|u| u.id == bob.fingerprint() && u.name == "Recipient")
+            s.tools.as_ref().unwrap().offline.iter().any(|u| {
+                u.id == bob.fingerprint() && u.name == "Recipient" && u.last_seen.is_some()
+            })
         })
         .await?;
     assert_eq!(owner.state.members.len(), 1);
@@ -2741,6 +2738,19 @@ async fn offline_roster_allows_first_mail_without_a_dm_and_excludes_guests_as_vi
             .any(|u| u.id == bob.fingerprint())
     );
     b.expect(|e|matches!(e,ServerFrame::Mailbox{letters} if letters.len()==1&&letters[0].text=="first offline note")).await?;
+    let before_leave = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    drop(b);
+    owner
+        .update(|s| {
+            s.tools.as_ref().unwrap().offline.iter().any(|u| {
+                u.id == bob.fingerprint()
+                    && u.last_seen.is_some_and(|seen| seen >= before_leave - 2)
+            })
+        })
+        .await?;
     s.shutdown().await;
     task.abort();
     Ok(())

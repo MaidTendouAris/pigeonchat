@@ -155,6 +155,9 @@ pub const MAX_TOPIC: usize = 160;
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_SESSIONS: usize = 64;
 pub const HISTORY_PAGE: usize = 20;
+/// Maximum retention window for offline member last-seen timestamps (7 days).
+pub const LAST_SEEN_MAX_DAYS: i64 = 7;
+pub const LAST_SEEN_MAX_SECS: i64 = LAST_SEEN_MAX_DAYS * 86_400;
 const MAX_CONTROL: usize = 1024 * 1024;
 const MAX_OPUS: usize = 480;
 /// Reserved speaker bit. A client sends only this bit for directed speech.
@@ -382,6 +385,10 @@ pub struct Snapshot {
 pub struct OfflineMember {
     pub id: MemberId,
     pub name: String,
+    /// Unix timestamp (seconds) when this member was last seen online.
+    /// Omitted when unknown or older than `LAST_SEEN_MAX_DAYS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<i64>,
 }
 
 /// Session-specific additions. Only visible rooms and voice IDs may be included.
@@ -1054,5 +1061,31 @@ mod tests {
         assert!(pre.matches_client(VERSION, "0.2.0-pre.1"));
         assert!(!pre.matches_client(VERSION, "0.2.0-pre.2"));
         assert!(!pre.matches_client(VERSION, "0.2.0"));
+    }
+
+    #[test]
+    fn offline_member_last_seen_wire_compatibility() {
+        let legacy_json = r#"{"id":"abc","name":"Alice"}"#;
+        let parsed: OfflineMember = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed,
+            OfflineMember {
+                id: "abc".into(),
+                name: "Alice".into(),
+                last_seen: None,
+            }
+        );
+        let serialized_none = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_none.contains("last_seen"));
+
+        let with_seen = OfflineMember {
+            id: "abc".into(),
+            name: "Alice".into(),
+            last_seen: Some(1_700_000_000),
+        };
+        let encoded = serde_json::to_string(&with_seen).unwrap();
+        assert!(encoded.contains("last_seen"));
+        let decoded: OfflineMember = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_seen);
     }
 }

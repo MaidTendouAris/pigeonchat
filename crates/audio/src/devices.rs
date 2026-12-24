@@ -1,5 +1,5 @@
 use crate::{
-    Device,
+    Device, EchoReference, Processor,
     sounds::{CueCommand, Sound, SoundPlayer},
 };
 use anyhow::{Context, Result};
@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 /// Lock-free cue delivery bridge from UI/control callers directly to the active
@@ -78,13 +79,13 @@ impl CueBus {
     }
 }
 
-pub struct Resampler {
-    previous: Option<f32>,
+pub struct Resampler<const N: usize = 1> {
+    previous: Option<[f32; N]>,
     step: f64,
     phase: f64,
 }
 
-impl Resampler {
+impl<const N: usize> Resampler<N> {
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
             previous: None,
@@ -98,18 +99,26 @@ impl Resampler {
         self.phase = 0.0;
     }
 
-    pub fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+    fn push_frame(&mut self, sample: [f32; N], mut emit: impl FnMut([f32; N])) {
         if self.step == 1.0 {
             emit(sample);
             return;
         }
         if let Some(previous) = self.previous.replace(sample) {
             while self.phase < 1.0 {
-                emit(previous + (sample - previous) * self.phase as f32);
+                emit(std::array::from_fn(|i| {
+                    previous[i] + (sample[i] - previous[i]) * self.phase as f32
+                }));
                 self.phase += self.step;
             }
             self.phase -= 1.0;
         }
+    }
+}
+
+impl Resampler {
+    pub fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+        self.push_frame([sample], |[value]| emit(value));
     }
 }
 
@@ -141,7 +150,9 @@ pub struct Playback {
     active: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     max_queued: usize,
-    pub reference: Reference,
+    reference: Reference,
+    #[cfg(windows)]
+    system: Option<loopback::SystemMix>,
 }
 
 // Tap the mono samples actually consumed by the device, after volume, queue
@@ -197,6 +208,36 @@ impl Reference {
 }
 
 impl Playback {
+    pub fn select_reference(&mut self, enabled: bool, _now: Instant) -> EchoReference {
+        #[cfg(windows)]
+        if let Some(system) = &mut self.system
+            && system.poll(enabled, _now)
+        {
+            // The endpoint mix already includes our output. Never feed both.
+            self.reference.set_enabled(false);
+            return EchoReference::System;
+        }
+        self.reference.set_enabled(enabled);
+        if enabled {
+            EchoReference::Playback
+        } else {
+            EchoReference::Inactive
+        }
+    }
+
+    pub fn analyze(&mut self, processor: &mut Processor, mic_delay_ms: u32) -> u32 {
+        #[cfg(windows)]
+        if processor.reference() == EchoReference::System
+            && let Some(system) = &mut self.system
+        {
+            // Both callbacks timestamp captured samples in the past. In contrast,
+            // the local render tap dates samples still queued for future playback.
+            let age = system.drain(|sample| processor.render(sample));
+            return mic_delay_ms.saturating_sub(age);
+        }
+        mic_delay_ms + self.reference.drain(|sample| processor.render([sample; 2]))
+    }
+
     pub fn clear(&mut self) {
         self.active.store(false, Ordering::Relaxed);
         self.clear.store(true, Ordering::Release);
@@ -321,6 +362,9 @@ macro_rules! with_format {
 
 pub type StreamFault = Arc<OnceLock<cpal::Error>>;
 
+#[cfg(windows)]
+mod loopback;
+
 fn record_fault(fault: &StreamFault, error: cpal::Error) {
     // WASAPI reports discontinuities separately from device loss. Its capture callback
     // continues to supply samples after an Xrun, so reopening would interrupt good audio.
@@ -360,6 +404,14 @@ pub fn capture(host: &cpal::Host, id: Option<&str>, fault: StreamFault) -> Resul
     })
 }
 
+fn capture_latency_ms(info: &cpal::InputCallbackInfo) -> u32 {
+    let time = info.timestamp();
+    time.callback
+        .saturating_duration_since(time.capture)
+        .as_millis()
+        .min(500) as u32
+}
+
 fn input_stream<T: SizedSample>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -374,14 +426,7 @@ where
     Ok(device.build_input_stream(
         config,
         move |data: &[T], info| {
-            let time = info.timestamp();
-            latency_ms.store(
-                time.callback
-                    .saturating_duration_since(time.capture)
-                    .as_millis()
-                    .min(500) as u32,
-                Ordering::Relaxed,
-            );
+            latency_ms.store(capture_latency_ms(info), Ordering::Relaxed);
             for frame in data.chunks_exact(channels) {
                 let sample = frame
                     .iter()
@@ -608,6 +653,8 @@ pub fn playback(
         underruns,
         max_queued: config.sample_rate as usize * 48 / 1000,
         reference,
+        #[cfg(windows)]
+        system: loopback::SystemMix::new(device, supported),
     })
 }
 
@@ -869,6 +916,8 @@ mod loopback_tests {
                     underruns: Default::default(),
                     max_queued: FRAME_SAMPLES * 10,
                     reference: Reference::new(RATE).0,
+                    #[cfg(windows)]
+                    system: None,
                 }),
                 input_fault: Default::default(),
                 output_fault: Default::default(),

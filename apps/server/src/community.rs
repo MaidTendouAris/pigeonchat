@@ -449,6 +449,11 @@ impl Community {
             chat.text = false;
             chat.mail = false;
         }
+        let directory = if chat.mail {
+            store.recent_members()?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             budget: ChatBudget::new(),
             chat,
@@ -463,7 +468,7 @@ impl Community {
             channels,
             online: HashMap::new(),
             draining: false,
-            directory: Vec::new(),
+            directory,
             file_revision: 0,
             voice_bytes: [0; 2],
             last_voice: None,
@@ -629,8 +634,33 @@ impl Community {
         if self.is_current(id, voice_id)
             && let Some(session) = self.online.remove(id)
         {
+            self.record_last_seen(id);
             self.server_presence(&session.user, Presence::ServerLeft);
             self.broadcast_snapshot();
+        }
+    }
+
+    fn record_last_seen(&mut self, id: &str) {
+        if let Err(error) = self.store.touch_last_seen(id) {
+            eprintln!("could not update last_seen for {id}: {error}");
+        }
+        if self.chat.mail {
+            match self.store.recent_members() {
+                Ok(directory) => self.directory = directory,
+                Err(error) => eprintln!("could not refresh offline directory: {error}"),
+            }
+        }
+    }
+
+    pub(super) fn touch_online_last_seen(&mut self) {
+        if self.online.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .touch_last_seen_many(self.online.keys().map(String::as_str))
+        {
+            eprintln!("could not update online last_seen timestamps: {error}");
         }
     }
 
@@ -704,8 +734,19 @@ impl Community {
     pub(super) fn prune(&mut self) -> Result<()> {
         self.store.prune()?;
         let index = self.store.text_index()?;
+        let mut changed = false;
         if self.index != index {
             self.index = index;
+            changed = true;
+        }
+        if self.chat.mail {
+            let directory = self.store.recent_members()?;
+            if self.directory != directory {
+                self.directory = directory;
+                changed = true;
+            }
+        }
+        if changed {
             self.broadcast_snapshot();
         }
         Ok(())
@@ -2580,6 +2621,7 @@ impl Community {
     fn eject(&mut self, id: &str, reason: &str) {
         if let Some(session) = self.online.remove(id) {
             session.connection.close(3u8.into(), reason.as_bytes());
+            self.record_last_seen(id);
             self.server_presence(&session.user, Presence::ServerLeft);
             self.broadcast_snapshot();
         }

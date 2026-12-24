@@ -13,7 +13,7 @@ use devices::{Capture, CueBus, Playback, StreamFault};
 use pigeon_protocol::{FRAME_SAMPLES, RATE, Voice, WHISPER_BIT};
 use playout::Mixer;
 use processing::Processor;
-pub use processing::{NoiseSuppressionLevel, ProcessingOptions};
+pub use processing::{EchoReference, NoiseSuppressionLevel, ProcessingOptions};
 pub use sounds::Sound;
 use std::{
     collections::HashSet,
@@ -141,6 +141,7 @@ pub struct Status {
     #[cfg(windows)]
     pub scan_error: Option<String>,
     pub unprocessed_db: Option<i8>,
+    pub echo_reference: EchoReference,
     pub transmitting: bool,
     pub whispering: bool,
     pub incoming_whispers: HashSet<u64>,
@@ -647,11 +648,13 @@ impl Worker {
             effects.echo_cancellation &= !check.monitoring()
                 && streams.playback.is_some()
                 && streams.output_fault.get().is_none();
-            let process = effects.enabled()
-                && desktop
-                && streams.capture.is_some()
-                && streams.input_fault.get().is_none()
-                && (capture_enabled || monitor);
+            let process = effects.enabled() && desktop && mic_ok && (capture_enabled || monitor);
+            let reference = streams
+                .playback
+                .as_mut()
+                .map_or(EchoReference::Inactive, |output| {
+                    output.select_reference(process && effects.echo_cancellation, now)
+                });
             if reset_processing
                 || processor.as_ref().map(Processor::options) != process.then_some(effects)
             {
@@ -660,22 +663,23 @@ impl Worker {
                     capture.resampler.reset();
                 }
                 unprocessed_db = None;
-                processor = process.then(|| Processor::new(effects));
-                if let Some(output) = &mut streams.playback {
-                    output
-                        .reference
-                        .set_enabled(process && effects.echo_cancellation);
-                }
+                processor = process.then(|| Processor::new(effects, reference));
+            } else if processor
+                .as_ref()
+                .is_some_and(|p| p.reference() != reference)
+            {
+                // Switching between loopback and the local tap changes the time
+                // base and channel layout. Keep unsent raw mic samples intact.
+                processor = Some(Processor::new(effects, reference));
             }
-            let mut delay_ms = 0;
-            if effects.echo_cancellation
+            let mut delay_ms = streams.capture.as_ref().map_or(0, Capture::latency_ms);
+            if reference != EchoReference::Inactive
                 && let (Some(output), Some(processor)) = (&mut streams.playback, &mut processor)
             {
-                delay_ms = output.reference.drain(|sample| processor.render(sample));
+                delay_ms = output.analyze(processor, delay_ms);
             }
             let gain = f32::from(self.options.input_gain) / 100.0;
             if let Some(capture) = &mut streams.capture {
-                delay_ms += capture.latency_ms();
                 let mut sum = 0.0;
                 let mut count = 0;
                 while let Ok(sample) = capture.samples.pop() {
@@ -798,6 +802,7 @@ impl Worker {
                 status.mic_test.clone_from(&check.status);
                 status.sharing.clone_from(&sharing.status);
                 status.unprocessed_db = unprocessed_db;
+                status.echo_reference = reference;
                 status.transmitting = transmitting;
                 if !transmitting {
                     last_audible = None;
@@ -1052,10 +1057,13 @@ mod tests {
 
     #[test]
     fn processing_precedes_voice_activation_and_respects_zero_gain() {
-        let mut processor = Processor::new(ProcessingOptions {
-            keyboard_suppression: true,
-            ..Default::default()
-        });
+        let mut processor = Processor::new(
+            ProcessingOptions {
+                keyboard_suppression: true,
+                ..Default::default()
+            },
+            EchoReference::Inactive,
+        );
         let mut click = [0.0; FRAME_SAMPLES];
         click[90] = 0.5;
         let (before, after) = process_mic_frame(&mut processor, &mut click, 1.0, 0);

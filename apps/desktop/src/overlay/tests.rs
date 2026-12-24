@@ -254,11 +254,23 @@ fn only_live_incoming_frames_reach_the_overlay(cx: &mut TestAppContext) {
             w.control(ServerFrame::Snapshot { state });
             assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
 
-            // Voice channel server join/leave notices reach the overlay while in a voice channel,
-            // survive voice text chat toggle off, and clear when leaving the voice channel.
+            // Voice channel enter/leave notices reach the overlay while in a voice channel;
+            // server-only join/leave events outside the current voice channel do not.
             w.control(ServerFrame::Presence {
                 event: pigeon_protocol::Presence::ServerJoined,
                 in_channel: false,
+                member: Some("Outsider".into()),
+            });
+            w.control(ServerFrame::Presence {
+                event: pigeon_protocol::Presence::ServerLeft,
+                in_channel: false,
+                member: Some("Outsider".into()),
+            });
+            assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
+
+            w.control(ServerFrame::Presence {
+                event: pigeon_protocol::Presence::ChannelJoined,
+                in_channel: true,
                 member: Some("Alice".into()),
             });
             w.control(ServerFrame::Message {
@@ -279,8 +291,8 @@ fn only_live_incoming_frames_reach_the_overlay(cx: &mut TestAppContext) {
             w.control(ServerFrame::Snapshot { state: left });
             assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());
             w.control(ServerFrame::Presence {
-                event: pigeon_protocol::Presence::ServerLeft,
-                in_channel: false,
+                event: pigeon_protocol::Presence::ChannelLeft,
+                in_channel: true,
                 member: Some("Alice".into()),
             });
             assert!(w.overlay.session.as_ref().unwrap().messages.is_empty());

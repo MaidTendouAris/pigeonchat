@@ -4384,13 +4384,18 @@ impl Workspace {
     }
 
     fn voice_notice_row(&self, notice: &VoiceNotice) -> AnyElement {
-        let joined = matches!(notice.kind, VoiceNoticeKind::JoinedServer);
-        let text = if joined {
-            localized!("{} 加入了服务器", "{} joined the server", notice.member)
+        let joined = matches!(notice.kind, VoiceNoticeKind::JoinedChannel);
+        let action = if joined {
+            crate::i18n::tr("进入了频道")
         } else {
-            localized!("{} 离开了服务器", "{} left the server", notice.member)
+            crate::i18n::tr("离开了频道")
         };
-        let time = local_time(notice.at);
+        let text = if joined {
+            localized!("{} 进入了频道", "{} joined the channel", notice.member)
+        } else {
+            localized!("{} 离开了频道", "{} left the channel", notice.member)
+        };
+        let time = local_time_seconds(notice.at);
         row()
             .w_full()
             .justify_center()
@@ -4400,6 +4405,8 @@ impl Workspace {
                     .id(("voice-notice", notice.id as usize))
                     .test_support()
                     .aria_label(format!("{time} · {text}"))
+                    .max_w_full()
+                    .min_w_0()
                     .gap_1p5()
                     .px_3()
                     .py_0p5()
@@ -4416,8 +4423,29 @@ impl Workspace {
                         if joined { GREEN } else { DIM },
                         12.,
                     ))
-                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(text))
-                    .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(time)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(DIM))
+                            .child(time),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .child(notice.member.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(action),
+                    ),
             )
             .into_any_element()
     }
@@ -5994,6 +6022,20 @@ pub(crate) fn local_time(timestamp: i64) -> String {
                 "%H:%M"
             } else {
                 "%m-%d %H:%M"
+            })
+            .to_string()
+    })
+}
+
+pub(crate) fn local_time_seconds(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0).map_or_else(String::new, |date| {
+        let local = date.with_timezone(&chrono::Local);
+        let today = chrono::Local::now().date_naive();
+        local
+            .format(if local.date_naive() == today {
+                "%H:%M:%S"
+            } else {
+                "%m-%d %H:%M:%S"
             })
             .to_string()
     })

@@ -215,7 +215,7 @@ impl Sharing {
 }
 
 #[cfg(all(test, windows))]
-mod live_tests;
+pub(crate) mod live_tests;
 
 #[cfg(test)]
 mod tests {

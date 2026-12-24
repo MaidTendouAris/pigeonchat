@@ -373,6 +373,10 @@
 极强	Very high
 回声消除	Echo cancellation
 播放设备不可用。设备恢复后会自动启用回声消除。	Will resume when the output device is available.
+实时耳返期间暂停回声消除。	Echo cancellation pauses during live mic monitoring.
+正在使用所选输出设备的系统混音，仅用于本地消回声。	Using the selected output's system mix for local echo cancellation only.
+系统混音暂不可用，当前仅消除 PigeonChat 的回声。	System mix unavailable. Only PigeonChat echo is being reduced.
+减少同一输出设备上通话、游戏和音乐的外放回声。	Reduce echo from calls, games and music on the same output device.
 外放时，减少麦克风回传的通话声和提示音。	Reduce speaker feedback from calls and sounds.
 键盘声抑制	Keyboard suppression
 减弱短促的敲击声，仅分析声音。	Reduce short impacts using audio only.
@@ -1886,5 +1890,6 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 关闭窗口时最小化到系统托盘	Minimize to system tray on close
 开启后点击关闭按钮将最小化到系统托盘并保持后台运行，右键托盘图标选择「退出」才会彻底关闭。	When enabled, closing the window hides PigeonChat to the system tray and keeps calls active. Right-click the tray icon and choose Quit to exit.
 通知	Notice
-加入了服务器	joined the server
-离开了服务器	left the server
+进入了频道	joined the channel
+离开了频道	left the channel
+1分钟内	<1m ago

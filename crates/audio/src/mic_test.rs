@@ -129,7 +129,10 @@ mod tests {
         let mut t = MicTest::default();
         let start = Instant::now();
         t.start(start);
-        let mut processor = crate::Processor::new(crate::ProcessingOptions::default());
+        let mut processor = crate::Processor::new(
+            crate::ProcessingOptions::default(),
+            crate::EchoReference::Inactive,
+        );
 
         let mut frame = [0.2; FRAME_SAMPLES];
         frame[0] = 0.8;

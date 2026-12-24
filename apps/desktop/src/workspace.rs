@@ -185,8 +185,8 @@ pub struct PendingText {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceNoticeKind {
-    JoinedServer,
-    LeftServer,
+    JoinedChannel,
+    LeftChannel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +282,7 @@ pub struct Workspace {
     pub voice_notices: Vec<VoiceNotice>,
     next_voice_notice_id: u64,
     last_text_sound_id: HashMap<ChannelId, i64>,
+    last_seen_minute: i64,
     pub(crate) tray: crate::tray::Tray,
     pub(crate) hidden_to_tray: bool,
     pub(crate) force_quit: bool,
@@ -723,6 +724,7 @@ impl Workspace {
             voice_notices: Vec::new(),
             next_voice_notice_id: 0,
             last_text_sound_id: HashMap::new(),
+            last_seen_minute: chrono::Utc::now().timestamp().div_euclid(60),
             tray,
             hidden_to_tray: false,
             force_quit: false,
@@ -768,6 +770,13 @@ impl Workspace {
             self.panel == Panel::Settings && self.settings_page == SettingsPage::Input,
         );
         let mut changed = self.poll_cache();
+        if self.tools().is_some_and(|t| !t.offline.is_empty()) {
+            let minute = chrono::Utc::now().timestamp().div_euclid(60);
+            if minute != self.last_seen_minute {
+                self.last_seen_minute = minute;
+                changed = true;
+            }
+        }
         if self
             .window_bounds_dirty
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(350))
@@ -1785,14 +1794,22 @@ impl Workspace {
                 in_channel,
                 member,
             } => {
-                if matches!(event, Presence::ServerJoined | Presence::ServerLeft)
+                let notice_kind = if in_channel {
+                    match event {
+                        Presence::ChannelJoined | Presence::ServerJoined => {
+                            Some(VoiceNoticeKind::JoinedChannel)
+                        }
+                        Presence::ChannelLeft | Presence::ServerLeft => {
+                            Some(VoiceNoticeKind::LeftChannel)
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(kind) = notice_kind
                     && let Some(voice_room) = self.current_room()
                     && let Some(name) = member.filter(|n| !n.trim().is_empty())
                 {
-                    let kind = match event {
-                        Presence::ServerJoined => VoiceNoticeKind::JoinedServer,
-                        _ => VoiceNoticeKind::LeftServer,
-                    };
                     self.next_voice_notice_id = self.next_voice_notice_id.wrapping_add(1).max(1);
                     if self.voice_notices.len() >= 200 {
                         self.voice_notices.remove(0);
@@ -1807,8 +1824,8 @@ impl Workspace {
                     #[cfg(windows)]
                     {
                         let action_text = match kind {
-                            VoiceNoticeKind::JoinedServer => crate::i18n::tr("加入了服务器"),
-                            VoiceNoticeKind::LeftServer => crate::i18n::tr("离开了服务器"),
+                            VoiceNoticeKind::JoinedChannel => crate::i18n::tr("进入了频道"),
+                            VoiceNoticeKind::LeftChannel => crate::i18n::tr("离开了频道"),
                         };
                         self.overlay
                             .message(crate::overlay::Kind::Notice, &name, action_text);
@@ -4017,6 +4034,7 @@ mod mail_tests {
                     .push(pigeon_protocol::OfflineMember {
                         id: "bob".into(),
                         name: "Bob".into(),
+                        last_seen: None,
                     });
                 ws.open_direct("bob".into(), w, cx);
                 let id = Uuid::new_v4();

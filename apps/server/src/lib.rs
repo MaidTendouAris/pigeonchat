@@ -185,6 +185,7 @@ impl Server {
         let history = Arc::new(HistoryPacer::default());
         let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
         let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+        let mut maintenance_ticks: u64 = 0;
         loop {
             tokio::select! {
                 Ok((socket, _)) = self.accept_tcp() => {
@@ -215,8 +216,12 @@ impl Server {
                     });
                 }
                 _ = maintenance.tick() => {
+                    maintenance_ticks = maintenance_ticks.wrapping_add(1);
                     let mut c = self.community.lock().expect("community lock");
                     c.sample_telemetry();
+                    if maintenance_ticks.is_multiple_of(60) {
+                        c.touch_online_last_seen();
+                    }
                     if let Ok(enabled) = self.maintenance.try_exists() && c.drain(enabled) {
                         println!("维护模式已清空在线会话，正在停服");
                         break;
@@ -232,6 +237,10 @@ impl Server {
     }
 
     pub async fn shutdown(&self) {
+        self.community
+            .lock()
+            .expect("community lock")
+            .touch_online_last_seen();
         self.files.shutdown().await;
         self.endpoint.close(1u8.into(), "服务器已停止".as_bytes());
         self.endpoint.wait_idle().await;

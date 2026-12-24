@@ -23,7 +23,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use pigeon_audio::{CaptureMode, NoiseSuppressionLevel, ProcessingOptions, Sound, VoiceOptions};
+use pigeon_audio::{
+    CaptureMode, EchoReference, NoiseSuppressionLevel, ProcessingOptions, Sound, VoiceOptions,
+};
 use pigeon_client::{
     Bookmark, NoiseReduction, NotificationPreferences, Preferences, VoiceMode, normalize_address,
 };
@@ -669,6 +671,19 @@ impl Workspace {
                 crate::i18n::tr("回声消除"),
                 if prefs.echo_cancellation && self.status.output_error.is_some() {
                     crate::i18n::tr("播放设备不可用。设备恢复后会自动启用回声消除。")
+                } else if prefs.echo_cancellation && self.status.mic_test.active() {
+                    crate::i18n::tr("实时耳返期间暂停回声消除。")
+                } else if prefs.echo_cancellation
+                    && self.status.echo_reference == EchoReference::System
+                {
+                    crate::i18n::tr("正在使用所选输出设备的系统混音，仅用于本地消回声。")
+                } else if cfg!(windows)
+                    && prefs.echo_cancellation
+                    && self.status.echo_reference == EchoReference::Playback
+                {
+                    crate::i18n::tr("系统混音暂不可用，当前仅消除 PigeonChat 的回声。")
+                } else if cfg!(windows) {
+                    crate::i18n::tr("减少同一输出设备上通话、游戏和音乐的外放回声。")
                 } else {
                     crate::i18n::tr("外放时，减少麦克风回传的通话声和提示音。")
                 },

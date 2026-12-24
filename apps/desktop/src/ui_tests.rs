@@ -850,6 +850,7 @@ fn offline_mail_is_unified_with_direct_messages(cx: &mut TestAppContext) {
                 .push(pigeon_protocol::OfflineMember {
                     id: "offline-peer".into(),
                     name: "OfflinePeer".into(),
+                    last_seen: None,
                 });
             this.control(pigeon_protocol::ServerFrame::Mailbox {
                 letters: vec![pigeon_protocol::Letter {
@@ -3135,6 +3136,7 @@ fn offline_member_opens_direct_and_media_limits_are_editable(cx: &mut TestAppCon
             tools.offline.push(pigeon_protocol::OfflineMember {
                 id: "recipient".into(),
                 name: "Recipient".into(),
+                last_seen: None,
             });
             this.selected = Some(2);
             this.text_ready = Some(2);
@@ -4937,31 +4939,58 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
         );
     });
 
-    // 2. Voice channel server join/leave notices appear with timestamp inside voice channel and disappear when not in voice.
+    // 2. Voice channel enter/leave notices appear with HH:MM:SS timestamp inside voice channel;
+    // server-only join/leave events outside the current voice channel do not appear.
     visual.update(|w, cx| {
         model.update(cx, |this, cx| {
             this.private_active = None;
             this.selected = Some(1);
+            // Server join/leave outside the current voice channel must be ignored.
             this.control(ServerFrame::Presence {
                 event: Presence::ServerJoined,
                 in_channel: false,
-                member: Some("Alice".into()),
+                member: Some("OutsiderJoin".into()),
             });
             this.control(ServerFrame::Presence {
                 event: Presence::ServerLeft,
                 in_channel: false,
+                member: Some("OutsiderLeave".into()),
+            });
+            // Entering or leaving the current voice channel (including disconnecting while inside) is recorded.
+            this.control(ServerFrame::Presence {
+                event: Presence::ChannelJoined,
+                in_channel: true,
+                member: Some("Alice".into()),
+            });
+            this.control(ServerFrame::Presence {
+                event: Presence::ChannelLeft,
+                in_channel: true,
                 member: Some("Bob".into()),
+            });
+            this.control(ServerFrame::Presence {
+                event: Presence::ServerLeft,
+                in_channel: true,
+                member: Some("Carol".into()),
             });
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(model.read(cx).voice_notices.len(), 2);
+        assert_eq!(model.read(cx).voice_notices.len(), 3);
         let n1 = w.find(("voice-notice", 1usize));
         let n2 = w.find(("voice-notice", 2usize));
+        let n3 = w.find(("voice-notice", 3usize));
         assert!(n1.visible());
         assert!(n2.visible());
-        assert!(n1.label().is_some_and(|l| l.contains("Alice")));
-        assert!(n2.label().is_some_and(|l| l.contains("Bob")));
+        assert!(n3.visible());
+        assert!(n1.label().is_some_and(|l| l.contains("Alice")
+            && l.contains("进入了频道")
+            && l.matches(':').count() >= 2));
+        assert!(n2.label().is_some_and(|l| l.contains("Bob")
+            && l.contains("离开了频道")
+            && l.matches(':').count() >= 2));
+        assert!(n3.label().is_some_and(|l| l.contains("Carol")
+            && l.contains("离开了频道")
+            && l.matches(':').count() >= 2));
 
         // Leaving the voice channel clears notices and prevents new notices while outside any voice channel.
         model.update(cx, |this, cx| {
@@ -4969,8 +4998,8 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
             left.room = None;
             this.control(ServerFrame::Snapshot { state: left });
             this.control(ServerFrame::Presence {
-                event: Presence::ServerJoined,
-                in_channel: false,
+                event: Presence::ChannelJoined,
+                in_channel: true,
                 member: Some("Charlie".into()),
             });
             cx.notify();
@@ -4978,7 +5007,51 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
         w.render_frame(cx);
         assert!(model.read(cx).voice_notices.is_empty());
         assert!(w.try_find(("voice-notice", 1usize)).is_none());
-        assert!(w.try_find(("voice-notice", 3usize)).is_none());
+        assert!(w.try_find(("voice-notice", 4usize)).is_none());
+    });
+
+    // 2b. Offline roster displays relative last-seen times (minutes/hours/days up to 7d) and hides >7d/absent.
+    visual.update(|w, cx| {
+        let now = chrono::Utc::now().timestamp();
+        model.update(cx, |this, cx| {
+            let state = this.snapshot.as_mut().unwrap();
+            state.chat.mail = true;
+            state.channels[1].channel.text_only = true;
+            let tools = state.tools.as_mut().unwrap();
+            tools.mail_days = 7;
+            tools.offline = vec![
+                pigeon_protocol::OfflineMember {
+                    id: "seen-min".into(),
+                    name: "MinUser".into(),
+                    last_seen: Some(now - 25 * 60),
+                },
+                pigeon_protocol::OfflineMember {
+                    id: "seen-hr".into(),
+                    name: "HourUser".into(),
+                    last_seen: Some(now - 5 * 3_600),
+                },
+                pigeon_protocol::OfflineMember {
+                    id: "seen-day".into(),
+                    name: "DayUser".into(),
+                    last_seen: Some(now - 3 * 86_400),
+                },
+                pigeon_protocol::OfflineMember {
+                    id: "seen-old".into(),
+                    name: "OldUser".into(),
+                    last_seen: Some(now - 8 * 86_400),
+                },
+            ];
+            this.private_active = None;
+            this.selected = Some(2);
+            this.text_ready = Some(2);
+            this.show_members = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("offline-seen-seen-min").label(), Some("25分钟前"));
+        assert_eq!(w.find("offline-seen-seen-hr").label(), Some("5小时前"));
+        assert_eq!(w.find("offline-seen-seen-day").label(), Some("3天前"));
+        assert!(w.try_find("offline-seen-seen-old").is_none());
     });
 
     // 3. Text channel unread pill stays visible on the right even when a DM is open, and new channel sound setting exists.

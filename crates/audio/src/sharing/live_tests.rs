@@ -32,9 +32,9 @@ fn tone_source() -> Result<()> {
     Ok(())
 }
 
-struct Tone(Child);
+pub(crate) struct Tone(Child);
 impl Tone {
-    fn start(freq: u32) -> Result<Self> {
+    pub(crate) fn start(freq: u32) -> Result<Self> {
         Ok(Self(
             Command::new(std::env::current_exe()?)
                 .args([
@@ -56,7 +56,7 @@ impl Drop for Tone {
     }
 }
 
-fn strength(data: &[f32], freq: f32) -> f32 {
+pub(crate) fn strength(data: &[f32], freq: f32) -> f32 {
     // Short windows keep the comparison insensitive to device clock drift.
     let mut total = 0.;
     for frame in data.as_chunks::<FRAME_SAMPLES>().0 {

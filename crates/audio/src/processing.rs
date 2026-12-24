@@ -3,11 +3,19 @@ use pigeon_protocol::{FRAME_SAMPLES, RATE};
 pub use sonora::config::NoiseSuppressionLevel;
 use sonora::{
     AudioProcessing, Config, StreamConfig,
-    config::{EchoCanceller, NoiseSuppression},
+    config::{EchoCanceller, EchoCanceller3Config, NoiseSuppression},
 };
 
 const BLOCK: usize = RATE as usize / 100;
 const _: () = assert!(FRAME_SAMPLES == BLOCK * 2);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EchoReference {
+    #[default]
+    Inactive,
+    Playback,
+    System,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessingOptions {
@@ -25,7 +33,8 @@ impl ProcessingOptions {
 pub(crate) struct Processor {
     options: ProcessingOptions,
     apm: Option<Box<AudioProcessing>>,
-    render: [f32; BLOCK],
+    reference: EchoReference,
+    render: [[f32; BLOCK]; 2],
     filled: usize,
     clicks: ClickSuppressor,
 }
@@ -35,7 +44,15 @@ impl Processor {
         self.options
     }
 
-    pub fn new(options: ProcessingOptions) -> Self {
+    pub fn reference(&self) -> EchoReference {
+        self.reference
+    }
+
+    pub fn new(options: ProcessingOptions, reference: EchoReference) -> Self {
+        debug_assert_eq!(
+            options.echo_cancellation,
+            reference != EchoReference::Inactive
+        );
         let apm = (options.echo_cancellation || options.noise.is_some()).then(|| {
             let config = Config {
                 echo_canceller: options.echo_cancellation.then(EchoCanceller::default),
@@ -45,33 +62,51 @@ impl Processor {
                 }),
                 ..Default::default()
             };
-            let format = StreamConfig::new(RATE, 1);
-            Box::new(
-                AudioProcessing::builder()
-                    .config(config)
-                    .capture_config(format)
-                    .render_config(format)
-                    .build(),
-            )
+            let mut builder = AudioProcessing::builder()
+                .config(config)
+                .capture_config(StreamConfig::new(RATE, 1));
+            if reference == EchoReference::System {
+                let mut aec = EchoCanceller3Config::create_default_multichannel_config();
+                // WASAPI delivers loopback *after* rendering. Give it one callback
+                // period of headroom inside AEC3 (16 kHz split-band samples).
+                aec.delay.fixed_capture_delay_samples = 160;
+                // Start learning separate speaker paths as soon as stereo appears.
+                aec.multi_channel.stereo_detection_hysteresis_seconds = 0.0;
+                builder = builder
+                    .echo_canceller3_config(aec)
+                    .render_config(StreamConfig::new(RATE, 2));
+            } else {
+                builder = builder.render_config(StreamConfig::new(RATE, 1));
+            }
+            Box::new(builder.build())
         });
         Self {
             options,
             apm,
-            render: [0.0; BLOCK],
+            reference,
+            render: [[0.0; BLOCK]; 2],
             filled: 0,
             clicks: ClickSuppressor::default(),
         }
     }
 
-    // Sample-accurate reference including any silence inserted by the playback callback.
-    pub fn render(&mut self, sample: f32) {
-        self.render[self.filled] = sample;
+    pub fn render(&mut self, [left, right]: [f32; 2]) {
+        self.render[0][self.filled] = left;
+        self.render[1][self.filled] = right;
         self.filled += 1;
         if self.filled == BLOCK {
             self.filled = 0;
             if let Some(apm) = self.apm.as_mut() {
                 // Output has already been sent to the device. Only the analysis is needed.
-                let _ = apm.process_render_f32(&[&self.render], &mut [&mut [0.0; BLOCK]]);
+                let [left, right] = &self.render;
+                if self.reference == EchoReference::System {
+                    let _ = apm.process_render_f32(
+                        &[left, right],
+                        &mut [&mut [0.0; BLOCK], &mut [0.0; BLOCK]],
+                    );
+                } else {
+                    let _ = apm.process_render_f32(&[left], &mut [&mut [0.0; BLOCK]]);
+                }
             }
         }
     }

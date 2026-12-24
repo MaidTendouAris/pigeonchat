@@ -381,6 +381,7 @@ impl Workspace {
         if tools.offline.is_empty() || tools.mail_days == 0 {
             return None;
         }
+        let now = chrono::Utc::now().timestamp();
         let mut list = column().gap_1().pt_3().child(
             secondary(localized!("离线 · {}", "Offline · {}", tools.offline.len()))
                 .font_weight(FontWeight::BOLD),
@@ -389,13 +390,23 @@ impl Workspace {
             let id = member.id.clone();
             let name = member.name.clone();
             let unread = self.direct_unread_for(&id);
-            let label = if unread > 0 {
-                localized!(
+            let last_seen = format_last_seen_ago(member.last_seen, now);
+            let label = match (unread > 0, last_seen.as_deref()) {
+                (true, Some(seen)) => localized!(
+                    "私聊 {name}（离线 · {seen}，{unread} 条未读）",
+                    "Message {name} (offline · {seen}, {unread} unread)"
+                ),
+                (true, None) => localized!(
                     "私聊 {name}（离线留言，{unread} 条未读）",
                     "Message {name} (offline, {unread} unread)"
-                )
-            } else {
-                localized!("私聊 {name}（离线留言）", "Message {name} (offline)")
+                ),
+                (false, Some(seen)) => localized!(
+                    "私聊 {name}（离线 · {seen}）",
+                    "Message {name} (offline · {seen})"
+                ),
+                (false, None) => {
+                    localized!("私聊 {name}（离线留言）", "Message {name} (offline)")
+                }
             };
             list = list.child(
                 gpui_kit::component::button::Button::new(SharedString::from(format!(
@@ -415,6 +426,16 @@ impl Workspace {
                             15.,
                         ))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .children(last_seen.map(|seen| {
+                            div()
+                                .id(SharedString::from(format!("offline-seen-{id}")))
+                                .test_support()
+                                .aria_label(seen.clone())
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(crate::view::DIM))
+                                .child(seen)
+                        }))
                         .children((unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG))),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
@@ -436,5 +457,103 @@ impl Workspace {
             }).small());
         }
         picker
+    }
+}
+
+/// Infer a human-readable relative "last seen ago" label from a server-synced
+/// Unix timestamp (seconds). Finest granularity is minutes; timestamps older
+/// than 7 days (`LAST_SEEN_MAX_SECS`) or absent return `None`.
+pub(crate) fn format_last_seen_ago(last_seen: Option<i64>, now: i64) -> Option<String> {
+    let seen = last_seen.filter(|&ts| ts > 0)?;
+    let elapsed = now.saturating_sub(seen);
+    if elapsed > pigeon_protocol::LAST_SEEN_MAX_SECS {
+        return None;
+    }
+    if elapsed < 60 {
+        return Some(crate::i18n::tr("1分钟内").to_owned());
+    }
+    if elapsed < 3_600 {
+        let minutes = elapsed / 60;
+        return Some(localized!("{minutes}分钟前", "{minutes}m ago"));
+    }
+    if elapsed < 86_400 {
+        let hours = elapsed / 3_600;
+        return Some(localized!("{hours}小时前", "{hours}h ago"));
+    }
+    let days = (elapsed / 86_400).min(pigeon_protocol::LAST_SEEN_MAX_DAYS);
+    Some(localized!("{days}天前", "{days}d ago"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_last_seen_ago;
+
+    #[test]
+    fn last_seen_relative_formatting_respects_boundaries_and_seven_day_cap() {
+        crate::i18n::apply(pigeon_client::Language::SimplifiedChinese);
+        let now = 1_800_000_000i64;
+        assert_eq!(format_last_seen_ago(None, now), None);
+        assert_eq!(format_last_seen_ago(Some(0), now), None);
+        // Minor clock skew (server timestamp slightly ahead) clamps to < 1 minute.
+        assert_eq!(
+            format_last_seen_ago(Some(now + 15), now).as_deref(),
+            Some("1分钟内")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now), now).as_deref(),
+            Some("1分钟内")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 59), now).as_deref(),
+            Some("1分钟内")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 60), now).as_deref(),
+            Some("1分钟前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 59 * 60 - 59), now).as_deref(),
+            Some("59分钟前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 60 * 60), now).as_deref(),
+            Some("1小时前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 23 * 3_600 - 3_599), now).as_deref(),
+            Some("23小时前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 24 * 3_600), now).as_deref(),
+            Some("1天前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 6 * 86_400 - 10), now).as_deref(),
+            Some("6天前")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 7 * 86_400), now).as_deref(),
+            Some("7天前")
+        );
+        assert_eq!(format_last_seen_ago(Some(now - 7 * 86_400 - 1), now), None);
+
+        crate::i18n::apply(pigeon_client::Language::English);
+        assert_eq!(
+            format_last_seen_ago(Some(now - 10), now).as_deref(),
+            Some("<1m ago")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 180), now).as_deref(),
+            Some("3m ago")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 7_200), now).as_deref(),
+            Some("2h ago")
+        );
+        assert_eq!(
+            format_last_seen_ago(Some(now - 4 * 86_400), now).as_deref(),
+            Some("4d ago")
+        );
+        crate::i18n::apply(pigeon_client::Language::SimplifiedChinese);
     }
 }

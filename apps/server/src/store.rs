@@ -533,17 +533,41 @@ impl Store {
     }
 
     pub(crate) fn recent_members(&self) -> Result<Vec<pigeon_protocol::OfflineMember>> {
+        let cutoff = now() - pigeon_protocol::LAST_SEEN_MAX_SECS;
         let mut q = self.db.prepare(
-            "SELECT id,name FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
+            "SELECT id,name,last_seen FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
             ORDER BY last_seen DESC,id LIMIT 192",
         )?;
         Ok(q.query_map([], |row| {
+            let seen: i64 = row.get(2)?;
             Ok(pigeon_protocol::OfflineMember {
                 id: row.get(0)?,
                 name: row.get(1)?,
+                last_seen: (seen > 0 && seen >= cutoff).then_some(seen),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn touch_last_seen(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE users SET last_seen=?1 WHERE id=?2",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_last_seen_many<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let timestamp = now();
+        {
+            let mut stmt = tx.prepare("UPDATE users SET last_seen=?1 WHERE id=?2")?;
+            for id in ids {
+                stmt.execute(params![timestamp, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn enter(&self, id: &str, key: &[u8], name: &str) -> Result<StoredMember> {
@@ -557,9 +581,9 @@ impl Store {
             bail!("此身份已被封禁。{reason}");
         }
         self.db.execute(
-            "INSERT INTO users(id,key,name,role,last_seen) VALUES(?1,?2,?3,0,unixepoch())
+            "INSERT INTO users(id,key,name,role,last_seen) VALUES(?1,?2,?3,0,?4)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,last_seen=excluded.last_seen",
-            params![id, key, name],
+            params![id, key, name, now()],
         )?;
         let (role, muted, description, avatar) = self.db.query_row(
             "SELECT role,muted,COALESCE(description,''),avatar FROM users
@@ -1054,6 +1078,10 @@ impl Store {
             "DELETE FROM mailbox WHERE sent_at<?1 OR ?2=0",
             params![self.mail_cutoff(), self.mail_days()],
         )?;
+        self.db.execute(
+            "UPDATE users SET last_seen=0 WHERE last_seen>0 AND last_seen<?1",
+            [now() - pigeon_protocol::LAST_SEEN_MAX_SECS],
+        )?;
         self.trim(self.chat_policy()?)?;
         self.trim_cursors()
     }
@@ -1235,6 +1263,46 @@ mod tests {
         assert_eq!(channels[1].id, DEFAULT_VOICE);
         assert!(!channels[1].text_only);
         assert!(!channels[1].category);
+        Ok(())
+    }
+
+    #[test]
+    fn last_seen_tracks_activity_and_expires_after_seven_days() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("last-seen.sqlite3");
+        let db = Store::open(&path, 7)?;
+        db.enter("fresh", &[1; 32], "Fresh")?;
+        db.enter("old", &[2; 32], "Old")?;
+        let now_ts = now();
+        let expired_ts = now_ts - pigeon_protocol::LAST_SEEN_MAX_SECS - 120;
+        let recent_ts = now_ts - 300;
+        db.db
+            .execute("UPDATE users SET last_seen=?1 WHERE id='old'", [expired_ts])?;
+        db.db.execute(
+            "UPDATE users SET last_seen=?1 WHERE id='fresh'",
+            [recent_ts],
+        )?;
+
+        let members = db.recent_members()?;
+        let fresh = members.iter().find(|m| m.id == "fresh").unwrap();
+        let old = members.iter().find(|m| m.id == "old").unwrap();
+        assert_eq!(fresh.last_seen, Some(recent_ts));
+        assert_eq!(old.last_seen, None);
+
+        // Pruning clears expired last_seen timestamps without deleting user rows.
+        db.prune()?;
+        let raw_old: i64 =
+            db.db
+                .query_row("SELECT last_seen FROM users WHERE id='old'", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(raw_old, 0);
+
+        // Touching updates last_seen to current timestamp.
+        db.touch_last_seen("old")?;
+        let refreshed = db.recent_members()?;
+        let old_after = refreshed.iter().find(|m| m.id == "old").unwrap();
+        assert!(old_after.last_seen.is_some_and(|ts| ts >= now_ts));
         Ok(())
     }
 }
