@@ -2,7 +2,7 @@ use crate::{
     view::{BLUE, GREEN, LINE, Look, RED, card, column, local_time, row, secondary, ws_action},
     workspace::{FollowUp, PrivateChat, Workspace, set},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{
     component::{Disableable, Sizable, input::Input, menu::ContextMenuExt},
     prelude::FluentBuilder,
@@ -1270,10 +1270,12 @@ impl Workspace {
         };
         let scope = self.file_scope();
         let n = paths.len() + usize::from(image.is_some());
-        if n + self.files.busy + self.files.drafts.len() > 16
-            || image.as_ref().is_some_and(|b| b.len() > 16 * 1024 * 1024)
+        if n + self.files.busy + self.files.drafts.len() > MAX_BATCH_FILES
+            || image
+                .as_ref()
+                .is_some_and(|b| b.len() > MAX_CLIPBOARD_RAW_BYTES)
         {
-            self.file_problem(crate::i18n::tr("每批最多 16 个文件，剪贴板图片最多 16 MiB").into());
+            self.file_problem(crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB").into());
             return;
         }
         let p = self.files.policy.clone().unwrap();
@@ -1329,19 +1331,13 @@ impl Workspace {
                         path
                     } else {
                         let bytes = image.as_ref().unwrap();
-                        let ext = match image::guess_format(bytes)? {
-                            image::ImageFormat::Png => ".png",
-                            image::ImageFormat::Jpeg => ".jpg",
-                            image::ImageFormat::WebP => ".webp",
-                            image::ImageFormat::Gif => ".gif",
-                            _ => anyhow::bail!(crate::i18n::tr("剪贴板图片请先另存为 PNG")),
-                        };
+                        let (ext, payload) = prepare_clipboard_image(bytes)?;
                         let file = tempfile::Builder::new()
                             .prefix("截图-")
                             .suffix(ext)
                             .tempfile()?
                             .into_temp_path();
-                        tokio::fs::write(&file, bytes).await?;
+                        tokio::fs::write(&file, payload).await?;
                         let path = file.to_path_buf();
                         temp = Some(file);
                         path
@@ -2940,6 +2936,128 @@ impl Workspace {
     }
 }
 
+const MAX_BATCH_FILES: usize = 9;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_RAW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Convert clipboard image bytes into a chat-ready attachment payload.
+/// Passes through PNG/JPEG/WebP/GIF directly, and transcodes Windows BMP / raw CF_DIB
+/// screenshots into PNG automatically.
+fn prepare_clipboard_image(bytes: &[u8]) -> Result<(&'static str, Vec<u8>)> {
+    ensure!(
+        bytes.len() <= MAX_CLIPBOARD_RAW_BYTES,
+        crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+    );
+    if let Ok(format) = image::guess_format(bytes) {
+        match format {
+            image::ImageFormat::Png => {
+                ensure!(
+                    bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
+                    crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+                );
+                return Ok((".png", bytes.to_vec()));
+            }
+            image::ImageFormat::Jpeg => {
+                ensure!(
+                    bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
+                    crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+                );
+                return Ok((".jpg", bytes.to_vec()));
+            }
+            image::ImageFormat::WebP => {
+                ensure!(
+                    bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
+                    crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+                );
+                return Ok((".webp", bytes.to_vec()));
+            }
+            image::ImageFormat::Gif => {
+                ensure!(
+                    bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
+                    crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+                );
+                return Ok((".gif", bytes.to_vec()));
+            }
+            _ => {
+                let decoded = match image::load_from_memory(bytes) {
+                    Ok(img) => img,
+                    Err(err) => {
+                        if bytes.starts_with(b"BM")
+                            && bytes.len() > 14
+                            && let Some(repaired) = wrap_raw_dib_as_bmp(&bytes[14..])
+                            && let Ok(img) = image::load_from_memory_with_format(
+                                &repaired,
+                                image::ImageFormat::Bmp,
+                            )
+                        {
+                            img
+                        } else {
+                            return Err(err).context(crate::i18n::tr("无法识别剪贴板中的图片格式"));
+                        }
+                    }
+                };
+                return encode_clipboard_png(&decoded);
+            }
+        }
+    }
+    if let Some(bmp) = wrap_raw_dib_as_bmp(bytes)
+        && let Ok(decoded) = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+    {
+        return encode_clipboard_png(&decoded);
+    }
+    anyhow::bail!(crate::i18n::tr("无法识别剪贴板中的图片格式"))
+}
+
+fn encode_clipboard_png(decoded: &image::DynamicImage) -> Result<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .context(crate::i18n::tr("无法转换剪贴板图片"))?;
+    ensure!(
+        out.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
+        crate::i18n::tr("每批最多 9 个文件，剪贴板图片最多 16 MiB")
+    );
+    Ok((".png", out))
+}
+
+/// Prepend a 14-byte BITMAPFILEHEADER when clipboard bytes are a headerless Windows CF_DIB / CF_DIBV5.
+fn wrap_raw_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) || dib.len() < header_size as usize {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 && bit_count > 0 {
+        1u32 << bit_count
+    } else {
+        0
+    };
+    let mask_bytes = if header_size == 40 && compression == 3 {
+        12u32
+    } else {
+        0
+    };
+    let pixel_offset = 14u32
+        .checked_add(header_size)?
+        .checked_add(palette_entries.checked_mul(4)?)?
+        .checked_add(mask_bytes)?;
+    let file_size = u32::try_from(14usize.checked_add(dib.len())?).ok()?;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
 #[cfg(test)]
 mod progress_tests {
     use super::{Progress, Uuid, auto_candidate, progress_line};
@@ -3106,5 +3224,32 @@ mod progress_tests {
         assert_eq!(render.frame_count(), 3);
         assert_eq!(render.size(0).width.0, 16);
         assert_eq!(render.size(0).height.0, 12);
+    }
+
+    #[test]
+    fn clipboard_bmp_and_raw_dib_transcode_directly_to_png() {
+        let mut bmp = Vec::new();
+        let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([24, 140, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .unwrap();
+        let (ext, encoded) = super::prepare_clipboard_image(&bmp).expect("bmp should convert");
+        assert_eq!(ext, ".png");
+        assert_eq!(
+            image::guess_format(&encoded).unwrap(),
+            image::ImageFormat::Png
+        );
+        let decoded = image::load_from_memory(&encoded).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (8, 6));
+        assert_eq!(decoded.get_pixel(0, 0).0[..3], [24, 140, 220]);
+
+        // Strip 14-byte BITMAPFILEHEADER to simulate raw Windows CF_DIB clipboard payload.
+        let raw_dib = &bmp[14..];
+        let (ext2, encoded2) =
+            super::prepare_clipboard_image(raw_dib).expect("raw DIB should convert");
+        assert_eq!(ext2, ".png");
+        let decoded2 = image::load_from_memory(&encoded2).unwrap().to_rgba8();
+        assert_eq!(decoded2.dimensions(), (8, 6));
+        assert_eq!(decoded2.get_pixel(0, 0).0[..3], [24, 140, 220]);
     }
 }

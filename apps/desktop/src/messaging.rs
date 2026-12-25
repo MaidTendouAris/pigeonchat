@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui_kit::{
     assets::IconName,
-    component::{Sizable, button::ButtonVariants},
+    component::{Sizable, button::ButtonVariants, menu::ContextMenuExt},
     *,
 };
 use pigeon_protocol::{Command, TextState};
@@ -388,6 +388,8 @@ impl Workspace {
         );
         for member in &tools.offline {
             let id = member.id.clone();
+            let menu_id = id.clone();
+            let model = cx.weak_entity();
             let name = member.name.clone();
             let unread = self.direct_unread_for(&id);
             let last_seen = format_last_seen_ago(member.last_seen, now);
@@ -409,39 +411,50 @@ impl Workspace {
                 }
             };
             list = list.child(
-                gpui_kit::component::button::Button::new(SharedString::from(format!(
-                    "offline-{id}"
-                )))
-                .ghost()
-                .w_full()
-                .accessibility_label(label.clone())
-                .tooltip(label)
-                .child(
-                    row()
+                div()
+                    .id(SharedString::from(format!("offline-row-{id}")))
+                    .w_full()
+                    .child(
+                        gpui_kit::component::button::Button::new(SharedString::from(format!(
+                            "offline-{id}"
+                        )))
+                        .ghost()
                         .w_full()
-                        .gap_2()
-                        .child(crate::view::icon(
-                            IconName::MessagesSquare,
-                            crate::view::DIM,
-                            15.,
-                        ))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .children(last_seen.map(|seen| {
-                            div()
-                                .id(SharedString::from(format!("offline-seen-{id}")))
-                                .test_support()
-                                .aria_label(seen.clone())
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(rgb(crate::view::DIM))
-                                .child(seen)
-                        }))
-                        .children((unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG))),
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.open_direct(id.clone(), w, cx);
-                    cx.notify();
-                })),
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap_2()
+                                .child(crate::view::icon(
+                                    IconName::MessagesSquare,
+                                    crate::view::DIM,
+                                    15.,
+                                ))
+                                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                .children(last_seen.map(|seen| {
+                                    div()
+                                        .id(SharedString::from(format!("offline-seen-{id}")))
+                                        .test_support()
+                                        .aria_label(seen.clone())
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(crate::view::DIM))
+                                        .child(seen)
+                                }))
+                                .children(
+                                    (unread > 0).then(|| badge(unread.to_string(), BLUE, BLUE_BG)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.open_direct(id.clone(), w, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .test_support()
+                    .context_menu(move |menu, w, cx| {
+                        crate::menus::offline_member_menu(menu, &model, &menu_id, w, cx)
+                    }),
             );
         }
         Some(list)

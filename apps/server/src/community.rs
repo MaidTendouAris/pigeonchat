@@ -1252,6 +1252,23 @@ impl Community {
         Ok(target.clone())
     }
 
+    /// Authorize moderation against either an online session or a known offline user.
+    /// Returns `(name, current_role, is_online)`.
+    fn moderate_known(&self, actor: &Member, target: &str) -> Result<(String, Role, bool)> {
+        if self.online.contains_key(target) {
+            let other = self.moderator(actor, target)?;
+            return Ok((other.name, other.role, true));
+        }
+        ensure!(actor.role >= Role::Admin, "需要管理员权限");
+        ensure!(actor.id != target, "无权管理此成员");
+        let (name, target_role, _) = self
+            .store
+            .member_summary(target)?
+            .context("找不到该成员或已被封禁")?;
+        ensure!(actor.role > target_role, "无权管理此成员");
+        Ok((name, target_role, false))
+    }
+
     fn send_to(&self, id: &str, frame: ServerFrame) {
         if let Some(session) = self.online.get(id) {
             session.send(frame);
@@ -2222,14 +2239,20 @@ impl Community {
                 }
             }
             Command::Mute { member, muted } => {
-                let other = self.moderator(&who, &member)?;
+                let (_, _, is_online) = self.moderate_known(&who, &member)?;
                 self.store.mute(actor, &member, muted)?;
-                self.online
-                    .get_mut(&member)
-                    .expect("moderated member")
-                    .user
-                    .server_muted = muted;
-                self.relocate(&member, other.room);
+                if is_online {
+                    let room = self.online[&member].user.room;
+                    self.online
+                        .get_mut(&member)
+                        .expect("moderated member")
+                        .user
+                        .server_muted = muted;
+                    self.relocate(&member, room);
+                }
+                if let Some(entry) = self.directory.iter_mut().find(|item| item.id == member) {
+                    entry.server_muted = muted;
+                }
                 self.broadcast_snapshot();
             }
             Command::Kick { member, reason } => {
@@ -2239,11 +2262,15 @@ impl Community {
                 self.eject(&member, &format!("你已被管理员移出服务器。{reason}"));
             }
             Command::Ban { member, reason } => {
-                let other = self.moderator(&who, &member)?;
+                let (name, _, is_online) = self.moderate_known(&who, &member)?;
                 let reason = text_value(&reason, 0, 80)?;
-                self.store.ban(actor, &member, &other.name, reason)?;
+                self.store.ban(actor, &member, &name, reason)?;
                 self.directory.retain(|item| item.id != member);
-                self.eject(&member, &format!("此身份已被封禁。{reason}"));
+                if is_online {
+                    self.eject(&member, &format!("此身份已被封禁。{reason}"));
+                } else {
+                    self.broadcast_snapshot();
+                }
             }
             Command::Unban { member } => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
@@ -2272,26 +2299,26 @@ impl Community {
                 member,
                 role: new_role,
             } => {
-                let other = self.moderator(&who, &member)?;
+                let (_, old_role, is_online) = self.moderate_known(&who, &member)?;
                 ensure!(new_role < role, "只能授予低于自身的角色");
                 self.store.set_role(actor, &member, new_role)?;
-                self.online
-                    .get_mut(&member)
-                    .expect("moderated member")
-                    .user
-                    .role = new_role;
-                let session = self.online.get_mut(&member).expect("moderated member");
-                if new_role < Role::Member {
-                    session.commander = false;
-                    session.targets = WhisperTargets::default();
+                if is_online {
+                    let room = self.online[&member].user.room;
+                    let session = self.online.get_mut(&member).expect("moderated member");
+                    session.user.role = new_role;
+                    if new_role < Role::Member {
+                        session.commander = false;
+                        session.targets = WhisperTargets::default();
+                    }
+                    if new_role < old_role {
+                        session.priority = false;
+                    }
+                    let room = room.filter(|r| self.permitted(new_role, *r, Action::Join));
+                    self.relocate(&member, room);
                 }
-                if new_role < other.role {
-                    session.priority = false;
+                if let Some(entry) = self.directory.iter_mut().find(|item| item.id == member) {
+                    entry.role = new_role;
                 }
-                let room = other
-                    .room
-                    .filter(|r| self.permitted(new_role, *r, Action::Join));
-                self.relocate(&member, room);
                 self.broadcast_snapshot();
             }
             Command::ReportTelemetry { telemetry } => {

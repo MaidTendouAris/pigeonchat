@@ -1,11 +1,11 @@
 //! A disposable, per-profile cache. The server always authorizes the page and
 //! supplies attachment metadata. No cache lookup grants access to a channel.
-use crate::workspace::{FollowUp, Workspace};
+use crate::workspace::{FollowUp, VoiceNotice, VoiceNoticeKind, Workspace};
 use anyhow::{Context as _, Result, ensure};
 use pigeon_protocol::{HISTORY_PAGE, Message, TextState, files::*};
 use rusqlite::{Connection, DatabaseName, OptionalExtension, blob::ZeroBlob, params};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -16,6 +16,17 @@ use std::{
 };
 use tempfile::TempDir;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum VoiceLogEntry {
+    Message(Message),
+    Notice {
+        member: String,
+        joined: bool,
+        at: i64,
+    },
+}
 
 struct Store {
     db: Connection,
@@ -154,7 +165,9 @@ impl Store {
     fn purge(&mut self, scope: &str, states: &[TextState]) -> Result<()> {
         let tx = self.db.transaction()?;
         let rooms = tx
-            .prepare("SELECT DISTINCT room FROM entries WHERE scope=?")?
+            .prepare(
+                "SELECT DISTINCT room FROM entries WHERE scope=? AND media NOT LIKE 'voice:%'",
+            )?
             .query_map([scope], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for room in rooms {
@@ -162,7 +175,7 @@ impl Store {
                 tx.execute("DELETE FROM entries WHERE scope=? AND room=? AND post>0 AND (post<? OR post>?)",params![scope,room,state.oldest,state.latest])?;
             } else {
                 tx.execute(
-                    "DELETE FROM entries WHERE scope=? AND room=?",
+                    "DELETE FROM entries WHERE scope=? AND room=? AND media NOT LIKE 'voice:%'",
                     params![scope, room],
                 )?;
             }
@@ -173,6 +186,57 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+    fn save_voice(
+        &mut self,
+        scope: &str,
+        room: i64,
+        key: &str,
+        entry: &VoiceLogEntry,
+    ) -> Result<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(entry)?;
+        self.make_room(bytes.len() as u64 + 512)?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO entries(scope,room,post,media,expires,accessed,payload) VALUES(?,?,0,?,0,?,?)",
+            params![scope, room, key, tick(), bytes],
+        )?;
+        Ok(())
+    }
+    fn load_voice(&mut self, scope: &str, room: i64) -> Result<Vec<VoiceLogEntry>> {
+        let tx = self.db.transaction()?;
+        let mut entries = Vec::new();
+        let mut keys = Vec::new();
+        {
+            let mut query = tx.prepare(
+                "SELECT media,payload FROM entries
+                 WHERE scope=? AND room=? AND post=0 AND media LIKE 'voice:%' AND length(payload)<=65536
+                 ORDER BY media DESC LIMIT 400",
+            )?;
+            let mut rows = query.query(params![scope, room])?;
+            while let Some(r) = rows.next()? {
+                let key: String = r.get(0)?;
+                if let Ok(entry) = serde_json::from_slice::<VoiceLogEntry>(r.get_ref(1)?.as_blob()?)
+                {
+                    keys.push(key);
+                    entries.push(entry);
+                }
+            }
+        }
+        if !keys.is_empty() {
+            let touched = tick();
+            let mut update = tx.prepare(
+                "UPDATE entries SET accessed=? WHERE scope=? AND room=? AND post=0 AND media=?",
+            )?;
+            for key in keys {
+                update.execute(params![touched, scope, room, key])?;
+            }
+        }
+        tx.commit()?;
+        entries.reverse();
+        Ok(entries)
     }
     fn delete_media(&self, scope: &str, id: Uuid) -> Result<()> {
         let key = id.to_string();
@@ -296,6 +360,8 @@ fn verified_copy(input: &mut impl Read, output: &mut impl Write, f: &Offer) -> R
 enum Job {
     Read(Uuid, String, i64, Option<i64>),
     Write(String, Vec<Message>),
+    SaveVoice(String, i64, String, VoiceLogEntry),
+    LoadVoice(String, i64),
     Restore(Uuid, String, Box<Card>),
     Save(String, Box<Card>, PathBuf, Option<Arc<TempDir>>),
     SaveDims(String, Uuid, u32, u32),
@@ -307,6 +373,7 @@ enum Job {
 }
 enum Reply {
     History(Uuid, Vec<Message>),
+    Voice(String, i64, Vec<VoiceLogEntry>),
     Media(Uuid, Uuid, Option<TempDir>),
     Dims(String, HashMap<Uuid, (u32, u32)>),
     Stats(u64, bool),
@@ -330,6 +397,8 @@ pub(crate) struct Cache {
     pub looking: HashMap<Uuid, Uuid>,
     ranges: Option<Vec<TextState>>,
     dims_scope: Option<String>,
+    voice_loaded: HashSet<(String, i64)>,
+    voice_seq: u32,
 }
 impl Drop for Cache {
     fn drop(&mut self) {
@@ -379,6 +448,13 @@ impl Cache {
                             let file = db.as_mut().and_then(|s| s.media(&scope, &c).ok()).flatten();
                             let _ = replies.send(Reply::Media(token, c.file.id, file));
                         }
+                        Job::LoadVoice(scope, room) => {
+                            let entries = db
+                                .as_mut()
+                                .and_then(|s| s.load_voice(&scope, room).ok())
+                                .unwrap_or_default();
+                            let _ = replies.send(Reply::Voice(scope, room, entries));
+                        }
                         Job::LoadDims(scope) => {
                             let dims = db
                                 .as_ref()
@@ -392,6 +468,9 @@ impl Cache {
                             let cleared = matches!(job, Job::Limit(_, true));
                             let result = match job {
                                 Job::Write(scope, posts) => s.save_posts(&scope, &posts),
+                                Job::SaveVoice(scope, room, key, entry) => {
+                                    s.save_voice(&scope, room, &key, &entry)
+                                }
                                 Job::Save(scope, c, path, _guard) => {
                                     s.save_media(&scope, &c, &path)
                                 }
@@ -430,6 +509,8 @@ impl Cache {
             looking: HashMap::new(),
             ranges: None,
             dims_scope: None,
+            voice_loaded: HashSet::new(),
+            voice_seq: 0,
         }
     }
     fn send(&self, job: Job) -> bool {
@@ -448,6 +529,7 @@ impl Cache {
         self.looking.clear();
         self.ranges = None;
         self.dims_scope = None;
+        self.voice_loaded.clear();
     }
     pub fn close_room(&mut self) {
         self.page = None;
@@ -466,7 +548,36 @@ impl Workspace {
         };
         self.profile.preferences.cache_mib = limit;
         self.persist();
+        if clear {
+            self.cache.voice_loaded.clear();
+            self.voice_notices.clear();
+            if let Some(state) = &self.snapshot {
+                let text_rooms: HashSet<_> = state
+                    .channels
+                    .iter()
+                    .filter(|c| c.channel.text_only)
+                    .map(|c| c.channel.id)
+                    .collect();
+                self.messages.retain(|room, _| text_rooms.contains(room));
+            }
+        }
         self.cache.send(Job::Limit(limit, clear));
+    }
+    pub(crate) fn save_voice_entry(&mut self, room: i64, entry: VoiceLogEntry) {
+        let Some(scope) = self.cache_scope() else {
+            return;
+        };
+        self.cache.voice_seq = self.cache.voice_seq.wrapping_add(1);
+        let key = format!("voice:{:020}:{:08}", tick(), self.cache.voice_seq);
+        self.cache.send(Job::SaveVoice(scope, room, key, entry));
+    }
+    pub(crate) fn load_voice_cache(&mut self, room: i64) {
+        let Some(scope) = self.cache_scope() else {
+            return;
+        };
+        if self.cache.voice_loaded.insert((scope.clone(), room)) {
+            self.cache.send(Job::LoadVoice(scope, room));
+        }
     }
     fn cache_scope(&self) -> Option<String> {
         if self.profile.preferences.cache_mib == 0 || self.cache.failed {
@@ -685,6 +796,72 @@ impl Workspace {
                         }
                     }
                 }
+                Reply::Voice(scope, room, entries) => {
+                    if self.file_scope() == scope {
+                        let mut pending_notices = Vec::new();
+                        {
+                            let log = self.messages.entry(room).or_default();
+                            let existing_client_ids: HashSet<Uuid> =
+                                log.values().map(|m| m.client_id).collect();
+                            let mut next_cached_msg_id = log
+                                .keys()
+                                .copied()
+                                .filter(|&id| id > 0 && id < 1_000_000)
+                                .max()
+                                .unwrap_or(0);
+                            for entry in entries {
+                                match entry {
+                                    VoiceLogEntry::Message(mut msg) => {
+                                        if msg.channel == room
+                                            && !existing_client_ids.contains(&msg.client_id)
+                                        {
+                                            next_cached_msg_id += 1;
+                                            msg.id = next_cached_msg_id;
+                                            log.insert(msg.id, msg);
+                                        }
+                                    }
+                                    VoiceLogEntry::Notice { member, joined, at } => {
+                                        let kind = if joined {
+                                            VoiceNoticeKind::JoinedChannel
+                                        } else {
+                                            VoiceNoticeKind::LeftChannel
+                                        };
+                                        let duplicate = self.voice_notices.iter().any(|n| {
+                                            n.channel == room
+                                                && n.member == member
+                                                && n.kind == kind
+                                                && n.at == at
+                                        });
+                                        if !duplicate {
+                                            pending_notices.push((member, kind, at));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !pending_notices.is_empty() {
+                            let mut cached_notices: Vec<VoiceNotice> = pending_notices
+                                .into_iter()
+                                .map(|(member, kind, at)| VoiceNotice {
+                                    id: self.allocate_voice_notice_id(),
+                                    channel: room,
+                                    member,
+                                    kind,
+                                    at,
+                                })
+                                .collect();
+                            cached_notices.append(&mut self.voice_notices);
+                            self.voice_notices = cached_notices;
+                            if self.voice_notices.len() > 600 {
+                                let drop_count = self.voice_notices.len() - 600;
+                                self.voice_notices.drain(..drop_count);
+                            }
+                        }
+                        if self.private_active.is_none() && self.selected == Some(room) {
+                            self.jump_to_bottom();
+                        }
+                    }
+                }
                 Reply::Media(token, id, dir) => {
                     if self.cache.looking.get(&id) == Some(&token) {
                         self.cache.looking.remove(&id);
@@ -764,6 +941,63 @@ mod tests {
         assert_eq!(store.posts("server:a", 5, None)?.len(), 5);
         store.purge("server:a", &[])?;
         assert!(store.posts("server:a", 5, None)?.is_empty());
+
+        // Voice channel messages & enter/leave notices survive text-channel purge,
+        // reload in chronological order, and share the same cache budget & clear action.
+        let mut voice_msg = post(1);
+        voice_msg.channel = 2;
+        voice_msg.text = "voice hello".into();
+        store.save_voice(
+            "server:a",
+            2,
+            "voice:00000000000000000001:00000001",
+            &VoiceLogEntry::Notice {
+                member: "Alice".into(),
+                joined: true,
+                at: 100,
+            },
+        )?;
+        store.save_voice(
+            "server:a",
+            2,
+            "voice:00000000000000000002:00000002",
+            &VoiceLogEntry::Message(voice_msg.clone()),
+        )?;
+        store.save_voice(
+            "server:a",
+            2,
+            "voice:00000000000000000003:00000003",
+            &VoiceLogEntry::Notice {
+                member: "Alice".into(),
+                joined: false,
+                at: 105,
+            },
+        )?;
+        store.purge("server:a", &[])?;
+        let voice_entries = store.load_voice("server:a", 2)?;
+        assert_eq!(voice_entries.len(), 3);
+        assert!(matches!(
+            &voice_entries[0],
+            VoiceLogEntry::Notice {
+                member,
+                joined: true,
+                at: 100
+            } if member == "Alice"
+        ));
+        assert!(matches!(
+            &voice_entries[1],
+            VoiceLogEntry::Message(m) if m.text == "voice hello"
+        ));
+        assert!(matches!(
+            &voice_entries[2],
+            VoiceLogEntry::Notice {
+                member,
+                joined: false,
+                at: 105
+            } if member == "Alice"
+        ));
+        store.resize(2048, true)?;
+        assert!(store.load_voice("server:a", 2)?.is_empty());
         Ok(())
     }
 

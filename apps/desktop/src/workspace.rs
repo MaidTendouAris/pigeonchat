@@ -223,6 +223,27 @@ pub enum FollowUp {
 
 type BackupResult = Result<Option<Identity>, String>;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppSharingModeRestore {
+    Pending {
+        previous: pigeon_client::VoiceMode,
+        started_at: std::time::Instant,
+    },
+    Active {
+        previous: pigeon_client::VoiceMode,
+    },
+}
+
+#[cfg(windows)]
+impl AppSharingModeRestore {
+    fn previous(self) -> pigeon_client::VoiceMode {
+        match self {
+            Self::Pending { previous, .. } | Self::Active { previous } => previous,
+        }
+    }
+}
+
 pub struct Workspace {
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) updates: crate::updates::Updates,
@@ -235,6 +256,8 @@ pub struct Workspace {
     pub identity: Identity,
     pub audio: Audio,
     pub status: Status,
+    #[cfg(windows)]
+    sharing_mode_restore: Option<AppSharingModeRestore>,
     #[cfg(windows)]
     pub(crate) overlay: crate::overlay::Overlay,
     link: Option<Link>,
@@ -281,6 +304,8 @@ pub struct Workspace {
     pub messages: HashMap<ChannelId, BTreeMap<i64, Message>>,
     pub voice_notices: Vec<VoiceNotice>,
     next_voice_notice_id: u64,
+    next_voice_msg_id: i64,
+    voice_seen_server_ids: HashSet<(ChannelId, i64)>,
     last_text_sound_id: HashMap<ChannelId, i64>,
     last_seen_minute: i64,
     pub(crate) tray: crate::tray::Tray,
@@ -679,6 +704,8 @@ impl Workspace {
             audio,
             status: Status::default(),
             #[cfg(windows)]
+            sharing_mode_restore: None,
+            #[cfg(windows)]
             overlay: Default::default(),
             link: None,
             dial: SessionOptions::default(),
@@ -723,6 +750,8 @@ impl Workspace {
             messages: HashMap::new(),
             voice_notices: Vec::new(),
             next_voice_notice_id: 0,
+            next_voice_msg_id: 1_000_000,
+            voice_seen_server_ids: HashSet::new(),
             last_text_sound_id: HashMap::new(),
             last_seen_minute: chrono::Utc::now().timestamp().div_euclid(60),
             tray,
@@ -854,8 +883,7 @@ impl Workspace {
                     ));
             #[cfg(windows)]
             {
-                changed |=
-                    self.panel == Panel::Settings && self.settings_page == SettingsPage::Sharing;
+                changed |= self.has_subwindow(&crate::subwindows::SubWindowKey::AppSharing);
             }
             if let Some(c) = &self.files.control {
                 c.protect_voice(
@@ -882,6 +910,10 @@ impl Workspace {
                 self.center.push(crate::i18n::tr("收到定向喊话").into());
             }
             self.status = status;
+        }
+        #[cfg(windows)]
+        {
+            changed |= self.sync_sharing_mode_override();
         }
         #[cfg(windows)]
         if let Err(error) = self.present_overlay() {
@@ -1098,6 +1130,12 @@ impl Workspace {
         self.pending_close_subwindows.extend(unlock_keys);
         let was_offline = self.snapshot.is_none();
         let previous_room = self.snapshot.as_ref().and_then(|old| old.room);
+        let my_name = state
+            .members
+            .iter()
+            .find(|m| m.id == state.me)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| self.nickname.clone());
         if !was_offline && previous_room != state.room {
             if previous_room.is_some() {
                 self.play_presence(Presence::ChannelLeft, true);
@@ -1109,7 +1147,6 @@ impl Workspace {
         let room_changed = was_offline || previous_room != state.room;
         let current = state.room;
         if room_changed {
-            self.voice_notices.clear();
             if self.text_room().is_none() {
                 self.search = Default::default();
             }
@@ -1125,10 +1162,9 @@ impl Workspace {
             .map(|channel| channel.channel.id)
             .collect();
         self.prune_cache(&state.unread);
-        self.messages.retain(|room, _| {
-            available.contains(room)
-                && (Some(*room) == current || state.unread.iter().any(|s| s.channel == *room))
-        });
+        self.messages.retain(|room, _| available.contains(room));
+        self.voice_notices
+            .retain(|notice| available.contains(&notice.channel));
         for status in &state.unread {
             self.apply_retention(*status);
         }
@@ -1222,6 +1258,40 @@ impl Workspace {
             .retain(|id, _| state.members.iter().any(|m| m.id == *id));
         self.avatars.update(&state.members);
         self.snapshot = Some(state);
+        if room_changed {
+            if !was_offline
+                && let Some(old_room) = previous_room
+                && !my_name.trim().is_empty()
+            {
+                self.record_voice_notice(
+                    old_room,
+                    my_name.clone(),
+                    VoiceNoticeKind::LeftChannel,
+                    false,
+                );
+            }
+            if let Some(new_room) = current {
+                self.load_voice_cache(new_room);
+                if !my_name.trim().is_empty() {
+                    self.record_voice_notice(
+                        new_room,
+                        my_name,
+                        VoiceNoticeKind::JoinedChannel,
+                        false,
+                    );
+                }
+            }
+            // App sound sharing stays alive across voice-channel switches, but stops
+            // and closes its coupled subwindow whenever the user leaves voice completely.
+            #[cfg(windows)]
+            if current.is_none() {
+                self.stop_app_sharing();
+                if self.has_subwindow(&crate::subwindows::SubWindowKey::AppSharing) {
+                    self.pending_close_subwindows
+                        .push(crate::subwindows::SubWindowKey::AppSharing);
+                }
+            }
+        }
         self.update_owner_check(false);
         self.clear_inaccessible_files();
         self.refresh_audio();
@@ -1377,7 +1447,7 @@ impl Workspace {
                     self.apply_history(channel, messages, more, before);
                 }
             }
-            ServerFrame::Message { message } => {
+            ServerFrame::Message { mut message } => {
                 let Some(state) = self.snapshot.as_ref().filter(|state| {
                     state.room == Some(message.channel) || self.text_room() == Some(message.channel)
                 }) else {
@@ -1386,38 +1456,77 @@ impl Workspace {
                 // Drop any matching optimistic bubble immediately so the confirmed
                 // message never renders alongside the pending bubble for a frame.
                 self.pending.remove(&message.client_id);
-                if state.room != Some(message.channel) && self.text_ready == Some(message.channel) {
-                    self.save_posts(std::slice::from_ref(&message));
-                }
-                let log = self.messages.entry(message.channel).or_default();
-                let newest = log.keys().next_back().is_none_or(|id| *id < message.id);
-                let fresh = newest || !log.contains_key(&message.id);
-                let incoming = state.me != message.sender && fresh;
-                #[cfg(windows)]
-                if incoming && Some(message.channel) == state.room {
-                    self.overlay.message(
-                        crate::overlay::Kind::Channel,
-                        &message.name,
-                        &message.text,
-                    );
-                }
                 let is_text_channel = state
                     .channels
                     .iter()
                     .any(|c| c.channel.id == message.channel && c.channel.text_only);
+                if is_text_channel && self.text_ready == Some(message.channel) {
+                    self.save_posts(std::slice::from_ref(&message));
+                }
+                let room = message.channel;
+                let client_id = message.client_id;
+                let in_voice_room = Some(room) == state.room;
+                let me_id = state.me.clone();
+                let my_name_for_mention = state
+                    .members
+                    .iter()
+                    .find(|m| m.id == state.me)
+                    .map(|m| m.name.clone());
+                let server_message_id = message.id;
+                let sender_is_other = me_id != message.sender;
+                let message_name = message.name.clone();
+                let message_text = message.text.clone();
+                let log = self.messages.entry(room).or_default();
+                let (newest, fresh) = if !is_text_channel {
+                    let already_seen = self
+                        .voice_seen_server_ids
+                        .contains(&(room, server_message_id))
+                        || log.values().any(|m| m.client_id == client_id);
+                    if already_seen {
+                        (false, false)
+                    } else {
+                        self.voice_seen_server_ids.insert((room, server_message_id));
+                        // Server voice messages use per-session sequence IDs (1, 2, ...).
+                        // Assign a local monotonic ID so live messages never collide with cached
+                        // voice history loaded across reconnects.
+                        self.next_voice_msg_id = self.next_voice_msg_id.saturating_add(1);
+                        message.id = self.next_voice_msg_id;
+                        (true, true)
+                    }
+                } else {
+                    let newest = log
+                        .keys()
+                        .next_back()
+                        .is_none_or(|id| *id < server_message_id);
+                    let fresh = newest
+                        || (!log.contains_key(&server_message_id)
+                            && !log.values().any(|m| m.client_id == client_id));
+                    (newest, fresh)
+                };
+                let message_id = message.id;
+                let incoming = sender_is_other && fresh;
+                #[cfg(windows)]
+                if incoming && in_voice_room {
+                    self.overlay.message(
+                        crate::overlay::Kind::Channel,
+                        &message_name,
+                        &message_text,
+                    );
+                }
                 let mention = incoming
                     && self.profile.preferences.notifications.mentions
-                    && state
-                        .members
-                        .iter()
-                        .find(|m| m.id == state.me)
-                        .is_some_and(|me| message.text.contains(&format!("@{}", me.name)));
-                let message_id = message.id;
-                let client_id = message.client_id;
-                let room = message.channel;
-                log.insert(message_id, message);
-                if Some(room) == state.room && log.len() > 200 {
+                    && my_name_for_mention
+                        .as_deref()
+                        .is_some_and(|name| message_text.contains(&format!("@{name}")));
+                let voice_to_cache = (!is_text_channel && fresh).then(|| message.clone());
+                if is_text_channel || fresh {
+                    log.insert(message_id, message);
+                }
+                if !is_text_channel && log.len() > 500 {
                     log.pop_first();
+                }
+                if let Some(msg) = voice_to_cache {
+                    self.save_voice_entry(room, crate::cache::VoiceLogEntry::Message(msg));
                 }
                 if fresh {
                     self.motion
@@ -1810,29 +1919,7 @@ impl Workspace {
                     && let Some(voice_room) = self.current_room()
                     && let Some(name) = member.filter(|n| !n.trim().is_empty())
                 {
-                    self.next_voice_notice_id = self.next_voice_notice_id.wrapping_add(1).max(1);
-                    if self.voice_notices.len() >= 200 {
-                        self.voice_notices.remove(0);
-                    }
-                    self.voice_notices.push(VoiceNotice {
-                        id: self.next_voice_notice_id,
-                        channel: voice_room,
-                        member: name.clone(),
-                        kind,
-                        at: chrono::Utc::now().timestamp(),
-                    });
-                    #[cfg(windows)]
-                    {
-                        let action_text = match kind {
-                            VoiceNoticeKind::JoinedChannel => crate::i18n::tr("进入了频道"),
-                            VoiceNoticeKind::LeftChannel => crate::i18n::tr("离开了频道"),
-                        };
-                        self.overlay
-                            .message(crate::overlay::Kind::Notice, &name, action_text);
-                    }
-                    if self.private_active.is_none() && self.selected == Some(voice_room) {
-                        self.incoming_line();
-                    }
+                    self.record_voice_notice(voice_room, name, kind, true);
                 }
                 let event = if in_channel && !self.profile.preferences.notifications.peer_server {
                     match event {
@@ -1973,7 +2060,156 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn allocate_voice_notice_id(&mut self) -> u64 {
+        self.next_voice_notice_id = self.next_voice_notice_id.wrapping_add(1).max(1);
+        self.next_voice_notice_id
+    }
+
+    pub(crate) fn record_voice_notice(
+        &mut self,
+        channel: ChannelId,
+        member: String,
+        kind: VoiceNoticeKind,
+        push_overlay: bool,
+    ) {
+        let id = self.allocate_voice_notice_id();
+        let at = chrono::Utc::now().timestamp();
+        if self.voice_notices.len() >= 600 {
+            self.voice_notices.remove(0);
+        }
+        self.voice_notices.push(VoiceNotice {
+            id,
+            channel,
+            member: member.clone(),
+            kind,
+            at,
+        });
+        self.save_voice_entry(
+            channel,
+            crate::cache::VoiceLogEntry::Notice {
+                member: member.clone(),
+                joined: matches!(kind, VoiceNoticeKind::JoinedChannel),
+                at,
+            },
+        );
+        #[cfg(windows)]
+        if push_overlay {
+            let action_text = match kind {
+                VoiceNoticeKind::JoinedChannel => crate::i18n::tr("进入了频道"),
+                VoiceNoticeKind::LeftChannel => crate::i18n::tr("离开了频道"),
+            };
+            self.overlay
+                .message(crate::overlay::Kind::Notice, &member, action_text);
+        }
+        #[cfg(not(windows))]
+        let _ = push_overlay;
+        if self.private_active.is_none() && self.selected == Some(channel) {
+            self.incoming_line();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sharing_mode_overridden(&self) -> bool {
+        self.sharing_mode_restore.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn clear_sharing_mode_override(&mut self) {
+        self.sharing_mode_restore = None;
+    }
+
+    #[cfg(windows)]
+    pub fn start_app_sharing(&mut self, source: pigeon_audio::Application) {
+        if self.sharing_block().is_some() {
+            return;
+        }
+        let previous = self
+            .sharing_mode_restore
+            .map(AppSharingModeRestore::previous)
+            .unwrap_or(self.profile.preferences.voice_mode);
+        self.sharing_mode_restore = Some(AppSharingModeRestore::Pending {
+            previous,
+            started_at: std::time::Instant::now(),
+        });
+        if self.profile.preferences.voice_mode != pigeon_client::VoiceMode::Continuous {
+            self.profile.preferences.voice_mode = pigeon_client::VoiceMode::Continuous;
+            self.apply_voice_options();
+        }
+        self.audio.share_application(Some(source));
+    }
+
+    #[cfg(windows)]
+    fn restore_mode_after_sharing(&mut self) -> bool {
+        let Some(restore) = self.sharing_mode_restore.take() else {
+            return false;
+        };
+        let previous = restore.previous();
+        if self.profile.preferences.voice_mode != previous {
+            self.profile.preferences.voice_mode = previous;
+            self.apply_voice_options();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sync_sharing_mode_override(&mut self) -> bool {
+        let Some(state) = self.sharing_mode_restore else {
+            return false;
+        };
+        match state {
+            AppSharingModeRestore::Pending {
+                previous,
+                started_at,
+            } => {
+                if self.status.sharing.source.is_some() {
+                    self.sharing_mode_restore = Some(AppSharingModeRestore::Active { previous });
+                    false
+                } else if self.status.sharing.error.is_some()
+                    || started_at.elapsed() >= Duration::from_secs(5)
+                {
+                    self.restore_mode_after_sharing()
+                } else {
+                    false
+                }
+            }
+            AppSharingModeRestore::Active { .. } => {
+                if self.status.sharing.source.is_none() {
+                    self.restore_mode_after_sharing()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn stop_app_sharing(&mut self) {
+        self.audio.share_application(None);
+        self.status.sharing = Default::default();
+        self.restore_mode_after_sharing();
+    }
+
     fn reset_network_view(&mut self) {
+        #[cfg(windows)]
+        self.stop_app_sharing();
+        if let Some(old_room) = self.current_room() {
+            let my_name = self
+                .me()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| self.nickname.clone());
+            if !my_name.trim().is_empty() {
+                let at = chrono::Utc::now().timestamp();
+                self.save_voice_entry(
+                    old_room,
+                    crate::cache::VoiceLogEntry::Notice {
+                        member: my_name,
+                        joined: false,
+                        at,
+                    },
+                );
+            }
+        }
         self.updates.server_logout();
         #[cfg(windows)]
         self.overlay.stop();
@@ -1989,6 +2225,7 @@ impl Workspace {
         self.read_pending = None;
         self.messages.clear();
         self.voice_notices.clear();
+        self.voice_seen_server_ids.clear();
         self.last_text_sound_id.clear();
         self.history_more.clear();
         self.reply_to.clear();
@@ -2400,9 +2637,22 @@ impl Workspace {
         self.set_compose("", window, cx);
     }
 
+    fn save_profile_to_disk(&mut self) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        let temporary = self.sharing_mode_restore.map(|restore| {
+            std::mem::replace(&mut self.profile.preferences.voice_mode, restore.previous())
+        });
+        let result = self.store.save(&self.profile);
+        #[cfg(windows)]
+        if let Some(active_mode) = temporary {
+            self.profile.preferences.voice_mode = active_mode;
+        }
+        result
+    }
+
     pub fn persist(&mut self) -> bool {
         self.window_bounds_dirty = None;
-        match self.store.save(&self.profile) {
+        match self.save_profile_to_disk() {
             Ok(()) => true,
             Err(error) => {
                 self.inform(localized!(
@@ -2488,7 +2738,7 @@ impl Workspace {
 
     pub(crate) fn flush_window_bounds(&mut self) {
         if self.window_bounds_dirty.take().is_some() {
-            let _ = self.store.save(&self.profile);
+            let _ = self.save_profile_to_disk();
         }
     }
 
@@ -2611,13 +2861,6 @@ impl Workspace {
         self.recording = false;
         self.refresh_audio();
         self.audio.monitor_input(page == SettingsPage::Input);
-        #[cfg(windows)]
-        if page == SettingsPage::Sharing {
-            self.settings
-                .selected_app
-                .clone_from(&self.status.sharing.source);
-            self.audio.refresh_applications();
-        }
         if page != SettingsPage::Connections {
             self.settings.choosing_bookmark_channel = false;
         }
@@ -3101,6 +3344,16 @@ impl Workspace {
     pub fn can_manage(&self, member: &Member) -> bool {
         self.me()
             .is_some_and(|me| me.role >= Role::Admin && me.role > member.role)
+    }
+
+    pub fn offline_member(&self, id: &str) -> Option<&pigeon_protocol::OfflineMember> {
+        self.tools()
+            .and_then(|tools| tools.offline.iter().find(|m| m.id == id))
+    }
+
+    pub fn can_manage_offline(&self, member: &pigeon_protocol::OfflineMember) -> bool {
+        self.me()
+            .is_some_and(|me| me.id != member.id && me.role >= Role::Admin && me.role > member.role)
     }
 
     pub fn open_moderation(
@@ -4035,6 +4288,8 @@ mod mail_tests {
                         id: "bob".into(),
                         name: "Bob".into(),
                         last_seen: None,
+                        role: pigeon_protocol::Role::Guest,
+                        server_muted: false,
                     });
                 ws.open_direct("bob".into(), w, cx);
                 let id = Uuid::new_v4();

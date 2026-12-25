@@ -180,7 +180,7 @@ enum Command {
     Devices(Option<String>, Option<String>),
     Options(VoiceOptions),
     TestMicrophone(bool),
-    Share(Option<(Application, u64)>),
+    Share(Option<Application>),
 }
 
 pub struct Audio {
@@ -238,8 +238,9 @@ impl Audio {
         let _ = self.control.send(Command::TestMicrophone(start));
     }
 
-    /// Bind approval to this call. Neither the process nor its PID is persisted.
-    pub fn share_application(&self, selection: Option<(Application, u64)>) {
+    /// Start or stop sharing a specific application's audio. Continues across voice
+    /// channel switches and stops when leaving voice, locking desktop, or closing the sharing window.
+    pub fn share_application(&self, selection: Option<Application>) {
         let _ = self.control.send(Command::Share(selection));
     }
 
@@ -395,6 +396,7 @@ impl Worker {
             return;
         };
         let mut encoder_kbps = configure_encoder(&mut encoder, None).ok();
+        let mut encoder_music = false;
         let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
         let mut sequence = 0u32;
         let mut last_route = Arc::new(Route::default());
@@ -410,6 +412,7 @@ impl Worker {
         let mut desktop = true;
         let mut ptt_key = 0;
         let mut gate = TransmitGate::default();
+        let mut app_gate_until: Option<Instant> = None;
         let mut capture_enabled = false;
         let mut encoding = false;
         let mut microphone_db = None;
@@ -441,6 +444,7 @@ impl Worker {
                     sharing.select(selection);
                     encoding = false;
                     gate.voice_until = None;
+                    app_gate_until = None;
                 }
                 Ok(Command::Devices(input, output)) => {
                     stop_test = true;
@@ -478,6 +482,7 @@ impl Worker {
                     if self.options.application_volume != 0 && options.application_volume == 0 {
                         encoding = false;
                         gate.voice_until = None;
+                        app_gate_until = None;
                     }
                     self.cues.set_output_volume(options.output_volume);
                     mixer.set_auto_gain(options.receive_agc);
@@ -567,10 +572,11 @@ impl Worker {
                 }
             }
             let was_ready = sharing.status.ready;
-            sharing.poll(route.epoch, desktop);
+            sharing.poll(route.epoch != 0, desktop);
             if was_ready && !sharing.status.ready {
                 encoding = false;
                 gate.voice_until = None;
+                app_gate_until = None;
             }
             let mic_ok = streams.capture.is_some() && streams.input_fault.get().is_none();
             let monitor = self.monitor_input.load(Ordering::Relaxed);
@@ -603,6 +609,7 @@ impl Worker {
             if route_changed {
                 gate = TransmitGate::default();
                 whisper.key = TransmitGate::default();
+                app_gate_until = None;
             }
             last_route = route.clone();
             ptt_key = key;
@@ -711,6 +718,20 @@ impl Worker {
             if pcm.len() > FRAME_SAMPLES * 3 {
                 pcm.drain(..pcm.len() - FRAME_SAMPLES);
             }
+            let want_music = regular && app_ready;
+            if want_music != encoder_music {
+                let app_mode = if want_music {
+                    opus::Application::Audio
+                } else {
+                    opus::Application::Voip
+                };
+                if let Ok(next_encoder) = opus::Encoder::new(RATE, opus::Channels::Mono, app_mode) {
+                    encoder = next_encoder;
+                    encoder_kbps = configure_encoder(&mut encoder, route.voice_kbps).ok();
+                    encoder_music = want_music;
+                    encoding = false;
+                }
+            }
             while pcm.len() >= FRAME_SAMPLES {
                 let frame = &mut pcm[..FRAME_SAMPLES];
                 if let Some(processor) = processor.as_mut() {
@@ -725,11 +746,31 @@ impl Worker {
                     pcm.drain(..FRAME_SAMPLES);
                     continue;
                 }
-                sharing.mix(frame, self.options.application_volume);
+                // Gate the microphone bus strictly BEFORE mixing shared application audio so
+                // AEC3, noise suppression, click suppression, and mic VAD never suppress or
+                // chop shared application audio (even at low share volumes).
+                let mic_open = if !mic_ok {
+                    false
+                } else if mode != CaptureMode::VoiceActivation {
+                    true
+                } else {
+                    let mic_db = frame_db(frame);
+                    gate.voice_frame(mic_db, self.options.activation_db, now)
+                };
+                if !mic_open {
+                    frame.fill(0.0);
+                }
+                let app_active = sharing.mix(frame, self.options.application_volume);
+                let app_open = if app_active {
+                    app_gate_until = Some(now + Duration::from_millis(350));
+                    true
+                } else {
+                    app_gate_until.is_some_and(|until| now < until)
+                };
+                let transmit = (mic_ok && mic_open)
+                    || (regular && app_ready && (mode != CaptureMode::VoiceActivation || app_open));
                 let db = frame_db(frame);
-                let transmit = mode != CaptureMode::VoiceActivation
-                    || gate.voice_frame(db, self.options.activation_db, now);
-                if transmit && db >= self.options.activation_db.min(-46) {
+                if transmit && (db >= self.options.activation_db.min(-46) || app_active) {
                     last_audible = Some(now);
                 }
                 if transmit && !encoding {
@@ -751,8 +792,10 @@ impl Worker {
                 }
                 pcm.drain(..FRAME_SAMPLES);
             }
-            let transmitting =
-                capture_enabled && (mode != CaptureMode::VoiceActivation || gate.voice_open(now));
+            let transmitting = capture_enabled
+                && (mode != CaptureMode::VoiceActivation
+                    || (mic_ok && gate.voice_open(now))
+                    || (regular && app_ready && app_gate_until.is_some_and(|until| now < until)));
 
             while let Some(mut packet) = self.incoming.as_mut().and_then(|rx| rx.try_recv().ok()) {
                 if route.accepts(&packet) {
@@ -1092,5 +1135,53 @@ mod tests {
         assert!(!gate.voice_frame(-60, -42, time + Duration::from_millis(281)));
         assert!(!gate.capture(false, mode, false));
         assert!(!gate.voice_open(time));
+    }
+
+    #[test]
+    fn app_sharing_bypasses_mic_dsp_and_voice_activation_under_system_aec() {
+        // Simulate acoustic echo of the shared signal entering the mic while SystemMix AEC
+        // + VeryHigh NS + Keyboard suppression + VoiceActivation (-42 dBFS) are all enabled.
+        // Shared app audio at 20% volume (-48 dBFS post-scale, below -42 dBFS mic threshold)
+        // must remain completely uncancelled and ungated.
+        let mut processor = Processor::new(
+            ProcessingOptions {
+                echo_cancellation: true,
+                noise: Some(NoiseSuppressionLevel::VeryHigh),
+                keyboard_suppression: true,
+            },
+            EchoReference::System,
+        );
+        let mut gate = TransmitGate::default();
+        let now = Instant::now();
+        let app_sample = 0.02f32; // -34 dBFS raw; at 20% share volume = 0.004 (-48 dBFS < -42 dBFS)
+        let mut mic_frame = [0.0; FRAME_SAMPLES];
+        for (i, sample) in mic_frame.iter_mut().enumerate() {
+            let tone = (std::f32::consts::TAU * 650.0 * i as f32 / RATE as f32).sin();
+            processor.render([tone * 0.4, tone * 0.4]);
+            *sample = tone * 0.001; // quiet acoustic bleed
+        }
+        let (_, mic_after) = process_mic_frame(&mut processor, &mut mic_frame, 1.0, 10);
+        let mic_open = gate.voice_frame(mic_after, -42, now);
+        assert!(!mic_open, "mic gate should stay closed without speech");
+        mic_frame.fill(0.0);
+
+        let (mut sharing, mut pipe) = {
+            let mut s = sharing::Sharing::default();
+            let (source, pipe) = sharing::Source::pair_for_test();
+            s.install_for_test(source);
+            pipe.ready_for_test();
+            s.poll(true, true);
+            s.enable(true);
+            (s, pipe)
+        };
+        pipe.write_for_test(std::iter::repeat_n(app_sample, FRAME_SAMPLES * 2));
+        let app_active = sharing.mix(&mut mic_frame, 20);
+        assert!(
+            app_active,
+            "shared app audio must remain active even below mic VAD threshold after share scaling"
+        );
+        for &v in &mic_frame {
+            assert!((v - app_sample * 0.2).abs() < 1e-5);
+        }
     }
 }

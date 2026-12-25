@@ -35,8 +35,6 @@ use pigeon_protocol::{ChannelId, Command, MAX_NAME, MAX_SERVER_PASSWORD, Role};
 pub enum SettingsPage {
     Input,
     Output,
-    #[cfg(windows)]
-    Sharing,
     Notifications,
     Hotkeys,
     #[cfg(windows)]
@@ -53,13 +51,7 @@ impl SettingsPage {
     const SECTIONS: &[(&'static str, &[Self])] = &[
         (
             "音频与通知",
-            &[
-                Self::Input,
-                Self::Output,
-                #[cfg(windows)]
-                Self::Sharing,
-                Self::Notifications,
-            ],
+            &[Self::Input, Self::Output, Self::Notifications],
         ),
         (
             "交互与外观",
@@ -81,8 +73,6 @@ impl SettingsPage {
         match self {
             Self::Input => crate::i18n::tr("语音输入"),
             Self::Output => crate::i18n::tr("语音输出"),
-            #[cfg(windows)]
-            Self::Sharing => crate::i18n::tr("应用声音"),
             Self::Notifications => crate::i18n::tr("事件提示音"),
             Self::Hotkeys => crate::i18n::tr("快捷键"),
             #[cfg(windows)]
@@ -100,8 +90,6 @@ impl SettingsPage {
         match self {
             Self::Input => crate::i18n::tr("配置发言模式、麦克风测试、降噪处理与输入设备。"),
             Self::Output => crate::i18n::tr("选择播放设备、调整输出音量并播放测试音。"),
-            #[cfg(windows)]
-            Self::Sharing => crate::i18n::tr("将指定应用的声音与麦克风混合发送到当前语音频道。"),
             Self::Notifications => crate::i18n::tr("控制各类通话和消息事件的提示音开关与音量。"),
             Self::Hotkeys => crate::i18n::tr("自定义按键说话快捷键，并查看常用窗口操作。"),
             #[cfg(windows)]
@@ -123,8 +111,6 @@ impl SettingsPage {
         match self {
             Self::Input => IconName::Mic,
             Self::Output => IconName::Headphones,
-            #[cfg(windows)]
-            Self::Sharing => IconName::AudioLines,
             Self::Notifications => IconName::Bell,
             Self::Hotkeys => IconName::Keyboard,
             #[cfg(windows)]
@@ -180,6 +166,11 @@ impl SettingsControls {
 
     pub(crate) fn output_slider(&self, label: &'static str) -> Slider {
         Slider::new(&self.volume).accessibility_label(label)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn application_volume_slider(&self) -> &Entity<SliderState> {
+        &self.application_volume
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>, prefs: &Preferences) -> Self {
@@ -462,8 +453,6 @@ impl Workspace {
         let contents = match page {
             SettingsPage::Input => self.input_settings(cx),
             SettingsPage::Output => self.output_settings(cx),
-            #[cfg(windows)]
-            SettingsPage::Sharing => self.sharing_settings(cx),
             SettingsPage::Notifications => self.notification_settings(cx),
             SettingsPage::Hotkeys => self.hotkey_settings(cx),
             #[cfg(windows)]
@@ -555,6 +544,8 @@ impl Workspace {
                                     },
                                     cx,
                                     move |this, _, _| {
+                                        #[cfg(windows)]
+                                        this.clear_sharing_mode_override();
                                         this.profile.preferences.voice_mode = choice;
                                         this.apply_voice_options();
                                         this.persist();
@@ -564,6 +555,18 @@ impl Workspace {
                         ),
                     )
                     .child(secondary(mode_hint))
+                    .children({
+                        #[cfg(windows)]
+                        let note = self.sharing_mode_overridden().then(|| {
+                            secondary(crate::i18n::tr(
+                                "应用声音共享已临时切换为持续传输，停止共享后将自动恢复原发言模式。",
+                            ))
+                            .text_color(rgb(BLUE))
+                        });
+                        #[cfg(not(windows))]
+                        let note: Option<Div> = None;
+                        note
+                    })
                     .children((mode == VoiceMode::PushToTalk).then(|| {
                         row().gap_3().child(keycap(key_name(self.key()))).child(
                             action(

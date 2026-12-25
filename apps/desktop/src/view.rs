@@ -241,6 +241,7 @@ pub fn configure_theme(cx: &mut App) {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_subwindow_closes(cx);
         let width = f32::from(window.viewport_size().width);
         let sidebar_max = (width - RAIL_WIDTH - CONTENT_MIN_WIDTH - 1.).clamp(218., 420.);
         let sidebar_width = f32::from(self.profile.preferences.sidebar_width).min(sidebar_max);
@@ -971,6 +972,50 @@ impl Workspace {
                 )
             })
             .into_any_element()
+    }
+
+    #[cfg(windows)]
+    fn app_sharing_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        self.current_room()?;
+        let active = self.status.sharing.source.is_some();
+        let open = self.has_subwindow(&crate::subwindows::SubWindowKey::AppSharing);
+        let tip = if active {
+            crate::i18n::tr("应用声音共享中 · 点击打开控制窗口")
+        } else if open {
+            crate::i18n::tr("应用声音 · 窗口已打开")
+        } else {
+            crate::i18n::tr("应用声音共享")
+        };
+        Some(
+            Button::new("dock-app-sharing")
+                .ghost()
+                .small()
+                .when(active, |button| button.bg(rgb(GREEN_BG)))
+                .when(!active && open, |button| button.bg(rgb(BLUE_BG)))
+                .icon(icon(
+                    IconName::AudioLines,
+                    if active {
+                        GREEN
+                    } else if open {
+                        BLUE
+                    } else {
+                        MUTED
+                    },
+                    16.,
+                ))
+                .accessibility_label(tip)
+                .tooltip(tip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_app_sharing_window(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn app_sharing_control(&self, _: &Context<Self>) -> Option<AnyElement> {
+        None
     }
 
     fn mic_audio_control(&self, cx: &Context<Self>) -> AnyElement {
@@ -3194,6 +3239,7 @@ impl Workspace {
                 row()
                     .flex_shrink_0()
                     .gap_0p5()
+                    .children(self.app_sharing_control(cx))
                     .child(self.mic_audio_control(cx))
                     .child(self.output_audio_control(cx)),
             )
@@ -3618,10 +3664,15 @@ impl Workspace {
                                 && (!room.channel.text_only || self.text_ready == Some(id));
                             let bubble = if message.recalled {
                                 self.recalled_message_row(id, message, mine, cx)
-                            } else if room.channel.text_only {
-                                self.text_channel_message_row(id, message, mine, can_chat, cx)
                             } else {
-                                self.channel_message_row(id, message, mine, can_chat, cx)
+                                self.text_channel_message_row(
+                                    id,
+                                    message,
+                                    mine,
+                                    can_chat,
+                                    room.channel.text_only,
+                                    cx,
+                                )
                             };
                             let animate = !message.recalled
                                 && self.motion.is_live_message(
@@ -3637,7 +3688,7 @@ impl Workspace {
                                         message.client_id.as_u128() as usize,
                                     )),
                                     mine,
-                                    room.channel.text_only,
+                                    true,
                                 ),
                             )
                         })
@@ -3656,16 +3707,12 @@ impl Workspace {
                         let animate = self
                             .motion
                             .is_live_message(*pending_id, self.profile.preferences.page_animations);
-                        let row = if room.channel.text_only {
-                            self.pending_text_post_row(*pending_id, pending)
-                        } else {
-                            self.pending_bubble_row(*pending_id, pending)
-                        };
+                        let row = self.pending_text_post_row(*pending_id, pending);
                         animate_message_bubble(
                             row,
                             animate.then_some(("msg-anim", pending_id.as_u128() as usize)),
                             true,
-                            room.channel.text_only,
+                            true,
                         )
                     }),
             );
@@ -4124,6 +4171,7 @@ impl Workspace {
         message: &Message,
         mine: bool,
         can_chat: bool,
+        can_reply: bool,
         cx: &Context<Self>,
     ) -> Div {
         let compact = self.profile.preferences.compact;
@@ -4155,7 +4203,7 @@ impl Workspace {
             .border_color(rgb(LINE))
             .opacity(0.)
             .group_hover(group_name.clone(), |s| s.opacity(1.))
-            .children(can_chat.then(|| {
+            .children((can_chat && can_reply).then(|| {
                 Button::new(("msg-quick-reply", msg_id as usize))
                     .ghost()
                     .xsmall()
@@ -4498,142 +4546,6 @@ impl Workspace {
         )
     }
 
-    fn channel_message_row(
-        &self,
-        channel: ChannelId,
-        message: &Message,
-        mine: bool,
-        can_chat: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let msg_id = message.id;
-        let group_name = SharedString::from(format!("msg-row-{msg_id}"));
-        let detail = local_time(message.sent_at);
-        let user_avatar = self.message_avatar(&message.sender, &message.name, mine, 32.);
-        let can_recall = self.can_recall_message(channel, message);
-        let highlighted = self
-            .highlight_message
-            .is_some_and(|(ch, id, _)| ch == channel && id == msg_id);
-        let reply_el = message
-            .reply
-            .as_ref()
-            .map(|reply| self.reply_quote_card(channel, msg_id, reply, mine, cx));
-        let model = cx.weak_entity();
-        let bubble = chat_bubble(
-            ("channel-text", msg_id as usize),
-            ("channel-text-sel", msg_id as usize),
-            &message.name,
-            &message.text,
-            detail,
-            mine,
-            false,
-            false,
-            reply_el,
-        );
-        let copy_text = message.text.clone();
-        let reply_msg = message.clone();
-        let quick_actions = row()
-            .gap_0p5()
-            .px_1()
-            .py(px(2.))
-            .rounded_md()
-            .bg(rgb(PAPER))
-            .border_1()
-            .border_color(rgb(LINE))
-            .opacity(0.)
-            .group_hover(group_name.clone(), |s| s.opacity(1.))
-            .children(can_chat.then(|| {
-                Button::new(("msg-quick-reply", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Quote, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("引用回复"))
-                    .tooltip(crate::i18n::tr("引用回复"))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.start_reply(channel, &reply_msg, w, cx);
-                        cx.notify();
-                    }))
-            }))
-            .child(
-                Button::new(("msg-quick-copy", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Copy, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("复制消息"))
-                    .tooltip(crate::i18n::tr("复制消息"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        this.notice = Some(crate::i18n::tr("已复制消息").into());
-                        cx.notify();
-                    })),
-            )
-            .children(can_recall.then(|| {
-                Button::new(("msg-quick-recall", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Undo2, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("撤回消息"))
-                    .tooltip(crate::i18n::tr("撤回消息"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recall_message(channel, msg_id);
-                        cx.notify();
-                    }))
-            }));
-        let bubble_with_actions = if mine {
-            row()
-                .items_end()
-                .gap_1p5()
-                .child(quick_actions)
-                .child(bubble)
-        } else {
-            row()
-                .items_end()
-                .gap_1p5()
-                .child(bubble)
-                .child(quick_actions)
-        };
-        let meta = bubble_meta(&message.name, local_time(message.sent_at), mine, false);
-        let stack = column()
-            .min_w_0()
-            .gap_1()
-            .when(mine, |col| col.items_end())
-            .child(meta)
-            .child(bubble_with_actions);
-        let row_body = if mine {
-            row()
-                .w_full()
-                .justify_end()
-                .items_start()
-                .gap_2p5()
-                .px_2()
-                .py_0p5()
-                .rounded_lg()
-                .when(highlighted, |el| el.bg(rgb(0xe8f1ff)))
-                .child(stack)
-                .child(user_avatar)
-        } else {
-            row()
-                .w_full()
-                .items_start()
-                .gap_2p5()
-                .px_2()
-                .py_0p5()
-                .rounded_lg()
-                .when(highlighted, |el| el.bg(rgb(0xe8f1ff)))
-                .child(user_avatar)
-                .child(stack)
-        };
-        div().w_full().min_w_0().child(
-            row_body
-                .id(("message-row", msg_id as usize))
-                .group(group_name)
-                .test_support()
-                .context_menu(move |menu, w, cx| {
-                    menus::message_menu(menu, &model, channel, msg_id, w, cx)
-                }),
-        )
-    }
-
     fn direct_message_row(
         &self,
         peer: &MemberId,
@@ -4782,89 +4694,6 @@ impl Workspace {
             .py_0p5()
             .child(stack)
             .child(user_avatar)
-    }
-
-    fn reply_quote_card(
-        &self,
-        channel: ChannelId,
-        msg_id: i64,
-        reply: &MessageReply,
-        on_blue: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let target_id = reply.id;
-        let recalled = reply.recalled
-            || self
-                .messages
-                .get(&channel)
-                .and_then(|log| log.get(&target_id))
-                .is_some_and(|m| m.recalled);
-        let excerpt = if recalled {
-            crate::i18n::tr("原消息已撤回").to_owned()
-        } else {
-            reply.excerpt.clone()
-        };
-        let (bg_color, bar_color, name_color, body_color) = if on_blue {
-            (
-                rgba(0xffffff24),
-                rgba(0xffffffb8),
-                rgba(0xffffffef),
-                rgba(0xffffffcc),
-            )
-        } else {
-            (
-                rgba(0x235fce14),
-                rgba(0x235fceaa),
-                rgba(0x172641ee),
-                rgba(0x53657fee),
-            )
-        };
-        row()
-            .id(("reply-quote", msg_id as usize))
-            .test_support()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .mb_1()
-            .rounded_md()
-            .bg(bg_color)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.jump_to_message(channel, target_id);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(2.5))
-                    .self_stretch()
-                    .rounded_full()
-                    .bg(bar_color)
-                    .flex_shrink_0(),
-            )
-            .child(
-                column()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(name_color)
-                            .truncate()
-                            .child(reply.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(body_color)
-                            .truncate()
-                            .child(excerpt),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn message_list(&self, cx: &Context<Self>) -> Stateful<Div> {

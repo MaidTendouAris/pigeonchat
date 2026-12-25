@@ -15,7 +15,7 @@ use pigeon_protocol::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-fn with_subwindow<R>(
+pub(crate) fn with_subwindow<R>(
     visual: &mut VisualTestContext,
     model: &Entity<Workspace>,
     key: &SubWindowKey,
@@ -851,6 +851,8 @@ fn offline_mail_is_unified_with_direct_messages(cx: &mut TestAppContext) {
                     id: "offline-peer".into(),
                     name: "OfflinePeer".into(),
                     last_seen: None,
+                    role: Role::Guest,
+                    server_muted: false,
                 });
             this.control(pigeon_protocol::ServerFrame::Mailbox {
                 letters: vec![pigeon_protocol::Letter {
@@ -3137,6 +3139,8 @@ fn offline_member_opens_direct_and_media_limits_are_editable(cx: &mut TestAppCon
                 id: "recipient".into(),
                 name: "Recipient".into(),
                 last_seen: None,
+                role: Role::Guest,
+                server_muted: false,
             });
             this.selected = Some(2);
             this.text_ready = Some(2);
@@ -4939,7 +4943,8 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
         );
     });
 
-    // 2. Voice channel enter/leave notices appear with HH:MM:SS timestamp inside voice channel;
+    // 2. Voice channel enter/leave notices appear with HH:MM:SS timestamp inside voice channel,
+    // including self enter/leave and client-retained history across leaving/rejoining;
     // server-only join/leave events outside the current voice channel do not appear.
     visual.update(|w, cx| {
         model.update(cx, |this, cx| {
@@ -4975,10 +4980,11 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(model.read(cx).voice_notices.len(), 3);
-        let n1 = w.find(("voice-notice", 1usize));
-        let n2 = w.find(("voice-notice", 2usize));
-        let n3 = w.find(("voice-notice", 3usize));
+        let initial_notices = model.read(cx).voice_notices.clone();
+        assert_eq!(initial_notices.len(), 3);
+        let n1 = w.find(("voice-notice", initial_notices[0].id as usize));
+        let n2 = w.find(("voice-notice", initial_notices[1].id as usize));
+        let n3 = w.find(("voice-notice", initial_notices[2].id as usize));
         assert!(n1.visible());
         assert!(n2.visible());
         assert!(n3.visible());
@@ -4992,7 +4998,8 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
             && l.contains("离开了频道")
             && l.matches(':').count() >= 2));
 
-        // Leaving the voice channel clears notices and prevents new notices while outside any voice channel.
+        // Leaving the voice channel records self leaving and preserves local history on disk/memory,
+        // while not recording remote notices while outside any voice channel.
         model.update(cx, |this, cx| {
             let mut left = this.snapshot.clone().unwrap();
             left.room = None;
@@ -5005,16 +5012,44 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
             cx.notify();
         });
         w.render_frame(cx);
-        assert!(model.read(cx).voice_notices.is_empty());
-        assert!(w.try_find(("voice-notice", 1usize)).is_none());
-        assert!(w.try_find(("voice-notice", 4usize)).is_none());
+        let after_leave = model.read(cx).voice_notices.clone();
+        assert_eq!(after_leave.len(), 4);
+        assert_eq!(after_leave[3].member, "Local");
+        assert_eq!(
+            after_leave[3].kind,
+            crate::workspace::VoiceNoticeKind::LeftChannel
+        );
+        assert!(!after_leave.iter().any(|n| n.member == "Charlie"));
+
+        // Rejoining voice channel 1 records self joining and still shows retained notices.
+        model.update(cx, |this, cx| {
+            let mut rejoined = this.snapshot.clone().unwrap();
+            rejoined.room = Some(1);
+            this.control(ServerFrame::Snapshot { state: rejoined });
+            this.selected = Some(1);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let after_rejoin = model.read(cx).voice_notices.clone();
+        assert_eq!(after_rejoin.len(), 5);
+        assert_eq!(after_rejoin[4].member, "Local");
+        assert_eq!(
+            after_rejoin[4].kind,
+            crate::workspace::VoiceNoticeKind::JoinedChannel
+        );
+        assert!(
+            w.find(("voice-notice", after_rejoin[4].id as usize))
+                .visible()
+        );
     });
 
-    // 2b. Offline roster displays relative last-seen times (minutes/hours/days up to 7d) and hides >7d/absent.
+    // 2b. Offline roster displays relative last-seen times (minutes/hours/days up to 7d), hides >7d,
+    // and allows Owner/Admin to moderate (SetRole/Mute/Ban) lower-role offline members.
     visual.update(|w, cx| {
         let now = chrono::Utc::now().timestamp();
         model.update(cx, |this, cx| {
             let state = this.snapshot.as_mut().unwrap();
+            state.members[0].role = Role::Admin;
             state.chat.mail = true;
             state.channels[1].channel.text_only = true;
             let tools = state.tools.as_mut().unwrap();
@@ -5024,21 +5059,29 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
                     id: "seen-min".into(),
                     name: "MinUser".into(),
                     last_seen: Some(now - 25 * 60),
+                    role: Role::Member,
+                    server_muted: false,
                 },
                 pigeon_protocol::OfflineMember {
                     id: "seen-hr".into(),
                     name: "HourUser".into(),
                     last_seen: Some(now - 5 * 3_600),
+                    role: Role::Owner,
+                    server_muted: false,
                 },
                 pigeon_protocol::OfflineMember {
                     id: "seen-day".into(),
                     name: "DayUser".into(),
                     last_seen: Some(now - 3 * 86_400),
+                    role: Role::Guest,
+                    server_muted: false,
                 },
                 pigeon_protocol::OfflineMember {
                     id: "seen-old".into(),
                     name: "OldUser".into(),
                     last_seen: Some(now - 8 * 86_400),
+                    role: Role::Guest,
+                    server_muted: false,
                 },
             ];
             this.private_active = None;
@@ -5052,6 +5095,52 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
         assert_eq!(w.find("offline-seen-seen-hr").label(), Some("5小时前"));
         assert_eq!(w.find("offline-seen-seen-day").label(), Some("3天前"));
         assert!(w.try_find("offline-seen-seen-old").is_none());
+
+        // Right-clicking offline members in the right roster opens their context menu.
+        w.right_click("offline-row-seen-min", cx);
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("escape", cx);
+        w.render_frame(cx);
+
+        // Admin can open Ban moderation subwindow for offline Member, but NOT for offline Owner.
+        model.update(cx, |this, cx| {
+            assert!(this.can_manage_offline(&this.offline_member("seen-min").unwrap().clone()));
+            assert!(!this.can_manage_offline(&this.offline_member("seen-hr").unwrap().clone()));
+            this.open_moderation_window("seen-hr".into(), true, cx);
+            assert!(!this.has_subwindow(&SubWindowKey::Moderate {
+                member: "seen-hr".into(),
+                ban: true,
+            }));
+            this.open_moderation_window("seen-min".into(), true, cx);
+        });
+    });
+    visual.run_until_parked();
+    with_subwindow(
+        visual,
+        &model,
+        &SubWindowKey::Moderate {
+            member: "seen-min".into(),
+            ban: true,
+        },
+        |w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("confirm-member-moderation").visible());
+        },
+    );
+    visual.update(|_, cx| {
+        model.update(cx, |this, cx| {
+            this.close_subwindow(
+                &SubWindowKey::Moderate {
+                    member: "seen-min".into(),
+                    ban: true,
+                },
+                cx,
+            );
+        });
     });
 
     // 3. Text channel unread pill stays visible on the right even when a DM is open, and new channel sound setting exists.
@@ -5115,4 +5204,103 @@ fn voice_notices_member_click_dm_tray_setting_and_text_channel_unread_cues(
         .unwrap();
     assert!(!saved.preferences.close_to_tray);
     assert!(!saved.preferences.notifications.channel_messages);
+}
+
+#[gpui_kit::test]
+fn clipboard_bmp_paste_stages_directly_and_batch_limit_is_nine(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Image, ImageFormat};
+    use pigeon_protocol::files::{ChannelMedia, Policy};
+
+    let (model, visual, temp, _runtime) = client(cx);
+    visual.executor().allow_parking();
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            let state = this.snapshot.as_mut().unwrap();
+            state.files = Some(vec!["local".into(), "remote".into()]);
+            state.members[0].role = Role::Member;
+            state.channels[1].channel.text_only = true;
+            state.channels[1].can_chat = true;
+            this.selected = Some(2);
+            this.text_ready = Some(2);
+            this.private_active = None;
+            this.files.policy = Some(Policy {
+                enabled: true,
+                channel: true,
+                store: true,
+                channel_media: Some(ChannelMedia {
+                    images: true,
+                    videos: true,
+                    files: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+
+        // 1. Pasting a Windows BMP screenshot from the clipboard stages directly as a PNG draft.
+        let mut bmp = Vec::new();
+        let img = image::RgbaImage::from_pixel(12, 10, image::Rgba([45, 130, 240, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .unwrap();
+        let clip = Image::from_bytes(ImageFormat::Bmp, bmp);
+        cx.write_to_clipboard(ClipboardItem::new_image(&clip));
+        let handled = model.update(cx, |this, cx| this.paste_files(w, cx));
+        assert!(handled);
+    });
+    for _ in 0..40 {
+        visual.run_until_parked();
+        let done = visual.update(|_, cx| {
+            let ws = model.read(cx);
+            ws.files.busy == 0 && !ws.files.drafts.is_empty()
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    visual.update(|w, cx| {
+        let ws = model.read(cx);
+        assert_eq!(
+            ws.files.drafts.len(),
+            1,
+            "busy={}, problem={:?}, notice={:?}",
+            ws.files.busy,
+            ws.files.problem,
+            ws.notice
+        );
+        assert!(ws.files.drafts[0].file.name.ends_with(".png"));
+        assert!(ws.notice.is_none());
+
+        // 2. Adding 8 more files reaches the 9-file cap cleanly; a 10th file is rejected.
+        let mut eight = Vec::new();
+        for idx in 0..8 {
+            let path = temp.path().join(format!("clip-{idx}.txt"));
+            std::fs::write(&path, format!("hello-{idx}")).unwrap();
+            eight.push(path);
+        }
+        model.update(cx, |this, cx| this.stage_files(eight, None, w, cx));
+    });
+    for _ in 0..40 {
+        visual.run_until_parked();
+        let done = visual.update(|_, cx| {
+            let ws = model.read(cx);
+            ws.files.busy == 0 && ws.files.drafts.len() == 9
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    visual.update(|w, cx| {
+        assert_eq!(model.read(cx).files.drafts.len(), 9);
+        let tenth = temp.path().join("clip-10.txt");
+        std::fs::write(&tenth, "overflow").unwrap();
+        model.update(cx, |this, cx| this.stage_files(vec![tenth], None, w, cx));
+        let ws = model.read(cx);
+        assert_eq!(ws.files.drafts.len(), 9);
+        assert!(ws.notice.as_deref().is_some_and(|n| n.contains('9')));
+    });
 }

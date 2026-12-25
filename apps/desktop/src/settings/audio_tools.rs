@@ -94,7 +94,7 @@ impl Workspace {
     }
 
     #[cfg(windows)]
-    fn sharing_block(&self) -> Option<&'static str> {
+    pub(crate) fn sharing_block(&self) -> Option<&'static str> {
         let Some(room) = self.current_room().and_then(|id| self.channel(id)) else {
             return Some(crate::i18n::tr("加入语音频道后可开始共享。"));
         };
@@ -108,7 +108,7 @@ impl Workspace {
     }
 
     #[cfg(windows)]
-    fn sharing_label(&self) -> &'static str {
+    pub(crate) fn sharing_label(&self) -> &'static str {
         if !self.status.sharing.ready {
             return crate::i18n::tr("正在连接");
         }
@@ -124,174 +124,6 @@ impl Workspace {
         } else {
             crate::i18n::tr("等待发言")
         }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn sharing_settings(&self, cx: &Context<Self>) -> Div {
-        let s = &self.status;
-        let current = s.sharing.source.as_ref();
-        let prefs = &self.profile.preferences;
-        let selected = self.settings.selected_app.as_ref().and_then(|chosen| {
-            s.applications
-                .iter()
-                .find(|app| app.pid == chosen.pid && app.created == chosen.created)
-        });
-        let same = selected.is_some_and(|app| {
-            current.is_some_and(|c| c.pid == app.pid && c.created == app.created)
-        });
-        let changed = current.is_some() && !same;
-        let block = self.sharing_block();
-        let hint = match prefs.voice_mode {
-            VoiceMode::PushToTalk => localized!(
-                "按住 {} 同时发送应用声音和麦克风，松开暂停。",
-                "Hold {} to send app and mic audio together. Release to pause.",
-                key_name(self.key())
-            ),
-            VoiceMode::VoiceActivation => {
-                crate::i18n::tr("应用或麦克风达到激活阈值时，两路声音会一起发送。").into()
-            }
-            VoiceMode::Continuous => {
-                crate::i18n::tr("持续传输已开启。开始共享后，两路声音会一起发送。").into()
-            }
-        };
-        let choice = selected.cloned();
-        let channel = self
-            .current_room()
-            .and_then(|id| self.channel(id))
-            .map(|room| localized!("发送到「{}」", "Sharing to {}", room.channel.name))
-            .unwrap_or_else(|| crate::i18n::tr("尚未加入通话").into());
-        let mut sharing = group(crate::i18n::tr("共享到语音频道"))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(badge(channel, BLUE, BLUE_BG))
-                    .children(current.map(|app| {
-                        badge(
-                            format!("{} · {}", self.sharing_label(), app.name),
-                            GREEN,
-                            GREEN_BG,
-                        )
-                    })),
-            )
-            .child(secondary(hint))
-            .child(level_control(
-                crate::i18n::tr("共享音量"),
-                format!("{}%", prefs.application_volume),
-                &self.settings.application_volume,
-            ))
-            .children(s.sharing.level_db.map(|db| {
-                column()
-                    .gap_1()
-                    .child(secondary(localized!(
-                        "应用输入电平  {db} dBFS",
-                        "App level  {db} dBFS"
-                    )))
-                    .child(meter((db as f32 + 60.) / 60., GREEN))
-            }))
-            .child(secondary(crate::i18n::tr(
-                "只改变对方听到的应用音量。喊话只发送麦克风，闭麦或耳机静音会暂停两路声音。",
-            )))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        action(
-                            "share-start",
-                            if changed {
-                                crate::i18n::tr("切换共享应用")
-                            } else {
-                                crate::i18n::tr("开始共享")
-                            },
-                            Look::Primary,
-                            cx,
-                            move |this, _, _| {
-                                if let (Some(source), Some(snapshot)) =
-                                    (choice.as_ref(), this.snapshot.as_ref())
-                                    && this.sharing_block().is_none()
-                                {
-                                    this.audio
-                                        .share_application(Some((source.clone(), snapshot.epoch)));
-                                }
-                            },
-                        )
-                        .disabled(s.scanning || same || selected.is_none() || block.is_some()),
-                    )
-                    .children(current.map(|_| {
-                        action(
-                            "share-stop",
-                            crate::i18n::tr("停止共享"),
-                            Look::Danger,
-                            cx,
-                            |this, _, _| this.audio.share_application(None),
-                        )
-                    }))
-                    .child(
-                        action(
-                            "share-mode",
-                            crate::i18n::tr("发言设置"),
-                            Look::Ghost,
-                            cx,
-                            |this, _, _| this.open_settings(SettingsPage::Input),
-                        )
-                        .small(),
-                    ),
-            )
-            .children(block.map(secondary))
-            .children(
-                s.sharing
-                    .error
-                    .as_ref()
-                    .map(|message| secondary(crate::i18n::system(message)).text_color(rgb(RED))),
-            );
-        if let Some(source) = selected
-            && !same
-        {
-            sharing = sharing.child(secondary(localized!(
-                "已选 {} · PID {}，确认后开始共享。",
-                "Selected {} · PID {}. Confirm to share.",
-                source.name,
-                source.pid
-            )));
-        }
-        let mut list = group(crate::i18n::tr("选择应用"))
-            .child(secondary(crate::i18n::tr("一次选择一个应用，包含它的子进程。浏览器可能共享多个标签页。切换频道、断线、锁屏或应用退出会停止共享。")))
-            .child(row().gap_2().flex_wrap()
-                .child(action("share-refresh",if s.scanning { crate::i18n::tr("查找中…") } else { crate::i18n::tr("刷新列表") },Look::Outline,cx,
-                    |this,_,_|this.audio.refresh_applications()).small().disabled(s.scanning))
-                .child(secondary(crate::i18n::tr("先在目标应用中播放声音，再刷新。"))));
-        if let Some(error) = &s.scan_error {
-            list = list.child(secondary(crate::i18n::system(error)).text_color(rgb(RED)));
-        } else if s.applications.is_empty() && !s.scanning {
-            list = list.child(secondary(crate::i18n::tr(
-                "未找到可用的播放应用。请检查 Windows 音频服务和设备。",
-            )));
-        }
-        for app in &s.applications {
-            let chosen = selected == Some(app);
-            let app = app.clone();
-            let label = format!(
-                "{}　·　{}　·　PID {}",
-                app.name,
-                if app.active {
-                    crate::i18n::tr("活动中")
-                } else {
-                    crate::i18n::tr("空闲")
-                },
-                app.pid
-            );
-            list = list.child(device_choice(
-                ("share-source", app.pid as usize),
-                label,
-                chosen,
-                cx,
-                move |this, _, _| {
-                    this.settings.selected_app = Some(app.clone());
-                },
-            ));
-        }
-        column().gap_4().child(sharing).child(list)
     }
 
     #[cfg(windows)]
@@ -312,7 +144,7 @@ impl Workspace {
                             IconName::AudioLines,
                             false,
                             cx,
-                            |this, _, _| this.open_settings(SettingsPage::Sharing),
+                            |this, _, cx| this.open_app_sharing_window(cx),
                         )
                         .small(),
                     ),
@@ -323,7 +155,7 @@ impl Workspace {
                         crate::i18n::tr("停止"),
                         Look::Outline,
                         cx,
-                        |this, _, _| this.audio.share_application(None),
+                        |this, _, _| this.stop_app_sharing(),
                     )
                     .small(),
                 ),
@@ -335,20 +167,11 @@ impl Workspace {
     }
 }
 
-#[cfg(windows)]
-fn meter(fraction: f32, color: u32) -> Div {
-    div().w_full().rounded_full().h(px(5.)).bg(rgb(LINE)).child(
-        div()
-            .rounded_full()
-            .h_full()
-            .w(relative(fraction.clamp(0., 1.)))
-            .bg(rgb(color)),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{SettingsPage, TestPhase};
+    #[cfg(windows)]
+    use crate::subwindows::SubWindowKey;
     #[cfg(windows)]
     use gpui_kit::component::slider::SliderEvent;
     use gpui_kit::{TestAppContext, px, size, test::TestWindowExt};
@@ -384,7 +207,7 @@ mod tests {
 
     #[cfg(windows)]
     #[gpui_kit::test]
-    fn app_selection_requires_confirmation_and_only_volume_persists(cx: &mut TestAppContext) {
+    fn app_sharing_subwindow_couples_with_voice_and_persists_only_volume(cx: &mut TestAppContext) {
         let (model, visual, temp, _runtime) = crate::ui_tests::client(cx);
         let app = pigeon_audio::Application {
             pid: 87231,
@@ -392,50 +215,181 @@ mod tests {
             name: "synthetic-player.exe".into(),
             active: true,
         };
+        let app_two = pigeon_audio::Application {
+            pid: 87232,
+            created: 2,
+            name: "synthetic-game.exe".into(),
+            active: true,
+        };
         visual.simulate_resize(size(px(1120.), px(760.)));
+        // Start from VoiceActivation mode so we can verify auto-Continuous + automatic restoration.
+        visual.update(|_, cx| {
+            model.update(cx, |this, _| {
+                this.profile.preferences.voice_mode = pigeon_client::VoiceMode::VoiceActivation;
+                this.apply_voice_options();
+                this.persist();
+            });
+        });
+
+        // 1. Inside a voice channel, bottom-left dock shows the app-sharing icon button.
         visual.update(|window, cx| {
             window.render_frame(cx);
-            window.click("dock-settings", cx);
-            window.click(("settings-page", SettingsPage::Sharing as usize), cx);
+            assert!(window.find("dock-app-sharing").visible());
+            window.click("dock-app-sharing", cx);
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(model.read(cx).has_subwindow(&SubWindowKey::AppSharing));
             model.update(cx, |this, cx| {
-                this.status.applications = vec![app.clone()];
+                this.status.applications = vec![app.clone(), app_two.clone()];
                 this.status.scanning = false;
                 this.status.scan_error = None;
                 cx.notify();
             });
-            window.render_frame(cx);
-            window.click(("share-source", app.pid as usize), cx);
+        });
+
+        // 2. Interact inside the independent AppSharing subwindow (select app, start sharing -> Continuous).
+        crate::ui_tests::with_subwindow(visual, &model, &SubWindowKey::AppSharing, |w, cx| {
+            w.render_frame(cx);
+            w.click(("share-source", app.pid as usize), cx);
             assert_eq!(model.read(cx).settings.selected_app.as_ref(), Some(&app));
             assert!(model.read(cx).audio.status().sharing.source.is_none());
-            assert!(window.find("share-start").visible());
-            let volume = model.read(cx).settings.application_volume.clone();
+            assert!(w.find("app-share-toggle").visible());
+            assert!(w.find("share-start").visible());
+            w.click("share-start", cx);
+        });
+
+        // Starting sharing auto-switches to Continuous; switching apps keeps original VoiceActivation saved.
+        let volume = visual.update(|_, cx| model.read(cx).settings.application_volume.clone());
+        visual.update(|_, cx| {
+            assert_eq!(
+                model.read(cx).profile.preferences.voice_mode,
+                pigeon_client::VoiceMode::Continuous
+            );
+            assert!(model.read(cx).sharing_mode_overridden());
+            model.update(cx, |this, _| {
+                this.start_app_sharing(app_two.clone());
+            });
+            // Adjusting sharing volume persists 76% WITHOUT overwriting disk voice_mode with Continuous.
             volume.update(cx, |_, cx| cx.emit(SliderEvent::Release(76f32.into())));
             model.update(cx, |this, cx| {
-                this.status.sharing.source = Some(app.clone());
+                this.status.sharing.source = Some(app_two.clone());
                 this.status.sharing.ready = true;
                 this.status.sharing.level_db = Some(-21);
                 this.status.transmitting = true;
+                assert!(!this.sync_sharing_mode_override());
                 assert_eq!(this.sharing_label(), "共享中");
                 this.status.whispering = true;
                 assert_eq!(this.sharing_label(), "共享暂停");
                 this.status.whispering = false;
-                this.mic_muted = true;
-                assert!(this.sharing_block().is_some());
                 cx.notify();
             });
-            window.render_frame(cx);
-            assert!(window.find("share-stop").visible());
-            window.click("settings-back", cx);
-            assert!(window.find("app-share-stop").visible());
         });
-        visual.simulate_resize(size(px(790.), px(510.)));
-        visual.update(|window, cx| {
-            window.render_frame(cx);
-            window.click("app-share-open", cx);
-            assert!(model.read(cx).settings_page == SettingsPage::Sharing);
-            assert!(window.find("app-share-stop").bounds().right() < window.viewport_size().width);
-            window.click("app-share-stop", cx);
+        let saved_mid_share = pigeon_client::ProfileStore::open(temp.path().to_owned())
+            .unwrap()
+            .profile()
+            .unwrap();
+        assert_eq!(
+            saved_mid_share.preferences.voice_mode,
+            pigeon_client::VoiceMode::VoiceActivation
+        );
+
+        // 3. Switching between voice channels keeps subwindow, sharing, AND Continuous mode active!
+        visual.update(|w, cx| {
+            model.update(cx, |this, cx| {
+                let mut switched = this.snapshot.clone().unwrap();
+                switched.room = Some(2);
+                switched.epoch = 44;
+                this.control(pigeon_protocol::ServerFrame::Snapshot { state: switched });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(model.read(cx).has_subwindow(&SubWindowKey::AppSharing));
+            assert!(model.read(cx).status.sharing.source.is_some());
+            assert_eq!(
+                model.read(cx).profile.preferences.voice_mode,
+                pigeon_client::VoiceMode::Continuous
+            );
+            assert!(w.find("app-share-stop").visible());
         });
+
+        // 4. Leaving voice completely auto-closes subwindow, hides dock icon, stops sharing, and restores VoiceActivation!
+        visual.update(|w, cx| {
+            model.update(cx, |this, cx| {
+                let mut left = this.snapshot.clone().unwrap();
+                left.room = None;
+                this.control(pigeon_protocol::ServerFrame::Snapshot { state: left });
+                cx.notify();
+            });
+            w.render_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(!model.read(cx).has_subwindow(&SubWindowKey::AppSharing));
+            assert!(model.read(cx).status.sharing.source.is_none());
+            assert_eq!(
+                model.read(cx).profile.preferences.voice_mode,
+                pigeon_client::VoiceMode::VoiceActivation
+            );
+            assert!(!model.read(cx).sharing_mode_overridden());
+            assert!(w.try_find("dock-app-sharing").is_none());
+        });
+
+        // 5. Rejoining voice, starting sharing from PushToTalk, then closing subwindow restores PushToTalk!
+        visual.update(|w, cx| {
+            model.update(cx, |this, cx| {
+                this.profile.preferences.voice_mode = pigeon_client::VoiceMode::PushToTalk;
+                this.apply_voice_options();
+                let mut rejoined = this.snapshot.clone().unwrap();
+                rejoined.room = Some(1);
+                this.control(pigeon_protocol::ServerFrame::Snapshot { state: rejoined });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("dock-app-sharing", cx);
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            model.update(cx, |this, cx| {
+                this.start_app_sharing(app.clone());
+                assert_eq!(
+                    this.profile.preferences.voice_mode,
+                    pigeon_client::VoiceMode::Continuous
+                );
+                this.status.sharing.source = Some(app.clone());
+                this.status.sharing.ready = true;
+                this.close_subwindow(&SubWindowKey::AppSharing, cx);
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(!model.read(cx).has_subwindow(&SubWindowKey::AppSharing));
+            assert!(model.read(cx).status.sharing.source.is_none());
+            assert_eq!(
+                model.read(cx).profile.preferences.voice_mode,
+                pigeon_client::VoiceMode::PushToTalk
+            );
+        });
+
+        // 6. Async audio-thread stop (e.g., screen lock / target app exit) also restores previous voice mode!
+        visual.update(|_, cx| {
+            model.update(cx, |this, _| {
+                this.start_app_sharing(app.clone());
+                this.status.sharing.source = Some(app.clone());
+                assert!(!this.sync_sharing_mode_override());
+                // Target app exits -> audio thread drops sharing.source to None.
+                this.status.sharing.source = None;
+                assert!(this.sync_sharing_mode_override());
+                assert_eq!(
+                    this.profile.preferences.voice_mode,
+                    pigeon_client::VoiceMode::PushToTalk
+                );
+                assert!(!this.sharing_mode_overridden());
+            });
+        });
+
         let saved = pigeon_client::ProfileStore::open(temp.path().to_owned())
             .unwrap()
             .profile()
@@ -443,6 +397,10 @@ mod tests {
         assert_eq!(saved.preferences.application_volume, 76);
         assert_eq!(saved.preferences.input_gain, 100);
         assert_eq!(saved.preferences.output_volume, 100);
+        assert_eq!(
+            saved.preferences.voice_mode,
+            pigeon_client::VoiceMode::VoiceActivation
+        );
         assert!(
             !std::fs::read_to_string(temp.path().join("profile.json"))
                 .unwrap()

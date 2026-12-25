@@ -27,6 +27,15 @@ pub(crate) fn applications() -> Result<Vec<Application>> {
     native::applications()
 }
 
+#[cfg(test)]
+pub(super) struct ProducerState {
+    samples: Producer<f32>,
+    level: Arc<AtomicI8>,
+    stop: Arc<AtomicBool>,
+    events: mpsc::Sender<Result<()>>,
+}
+
+#[cfg(not(test))]
 struct ProducerState {
     samples: Producer<f32>,
     level: Arc<AtomicI8>,
@@ -41,6 +50,14 @@ impl ProducerState {
     }
     fn ready(&self) {
         let _ = self.events.send(Ok(()));
+    }
+    #[cfg(test)]
+    pub(super) fn ready_for_test(&self) {
+        self.ready();
+    }
+    #[cfg(test)]
+    pub(super) fn write_for_test(&mut self, packet: impl Iterator<Item = f32>) {
+        self.write(packet);
     }
     fn write(&mut self, packet: impl Iterator<Item = f32>) {
         let mut energy = 0.;
@@ -57,8 +74,7 @@ impl ProducerState {
     }
 }
 
-struct Source {
-    epoch: u64,
+pub(super) struct Source {
     samples: Consumer<f32>,
     level: Arc<AtomicI8>,
     stop: Arc<AtomicBool>,
@@ -74,7 +90,12 @@ impl Drop for Source {
 }
 
 impl Source {
-    fn pair(epoch: u64) -> (Self, ProducerState) {
+    #[cfg(test)]
+    pub(super) fn pair_for_test() -> (Self, ProducerState) {
+        Self::pair()
+    }
+
+    fn pair() -> (Self, ProducerState) {
         let (tx, rx) = mpsc::channel();
         let (producer, samples) = RingBuffer::new(6 * FRAME_SAMPLES);
         let stop = Arc::new(AtomicBool::new(false));
@@ -87,7 +108,6 @@ impl Source {
         };
         (
             Self {
-                epoch,
                 samples,
                 level,
                 stop,
@@ -109,15 +129,18 @@ impl Source {
         self.enabled = enabled;
     }
 
-    fn mix(&mut self, frame: &mut [f32], volume: u8) {
+    /// Mix captured application audio into `frame` AFTER microphone DSP and gating.
+    /// Returns `true` when non-silent application audio was mixed (based on pre-volume
+    /// level so low share volumes are never chopped by the microphone VAD threshold).
+    fn mix(&mut self, frame: &mut [f32], volume: u8) -> bool {
         if !self.enabled || volume == 0 {
-            return;
+            return false;
         }
         // Independent WASAPI clocks. Allow one half-frame of jitter and
         // bound the latency if the microphone clock falls behind.
         let queued = self.samples.slots();
         if !self.primed && queued < FRAME_SAMPLES * 3 / 2 {
-            return;
+            return false;
         }
         if queued > FRAME_SAMPLES * 3 {
             for _ in 0..queued - FRAME_SAMPLES * 2 {
@@ -126,13 +149,18 @@ impl Source {
         }
         self.primed = true;
         let gain = f32::from(volume.min(200)) / 100.;
+        let mut raw_energy = 0.0f32;
+        let mut mixed = 0usize;
         for sample in frame {
             let Ok(app) = self.samples.pop() else {
                 self.primed = false;
                 break;
             };
+            raw_energy += app * app;
+            mixed += 1;
             *sample = (*sample + app * gain).clamp(-1., 1.);
         }
+        mixed > 0 && (raw_energy / mixed as f32) >= 2.5e-7
     }
 }
 
@@ -142,12 +170,17 @@ pub(super) struct Sharing {
     source: Option<Source>,
 }
 impl Sharing {
-    pub fn select(&mut self, selection: Option<(Application, u64)>) {
+    #[cfg(test)]
+    pub(super) fn install_for_test(&mut self, source: Source) {
+        self.source = Some(source);
+    }
+
+    pub fn select(&mut self, selection: Option<Application>) {
         *self = Self::default();
-        let Some((app, epoch)) = selection else {
+        let Some(app) = selection else {
             return;
         };
-        let (source, sink) = Source::pair(epoch);
+        let (source, sink) = Source::pair();
         self.status.source = Some(app.clone());
         self.source = Some(source);
         let events = sink.events.clone();
@@ -178,10 +211,14 @@ impl Sharing {
         };
     }
 
-    pub fn poll(&mut self, epoch: u64, desktop: bool) {
+    pub fn poll(&mut self, in_voice: bool, desktop: bool) {
         let Some(source) = &self.source else { return };
-        if !desktop || epoch == 0 || epoch != source.epoch {
-            self.fail("通话已变更或桌面已锁定，请重新选择应用".into());
+        if !in_voice {
+            *self = Self::default();
+            return;
+        }
+        if !desktop {
+            self.fail("桌面已锁定，应用声音共享已停止".into());
             return;
         }
         match source.events.try_recv() {
@@ -207,10 +244,8 @@ impl Sharing {
         }
     }
 
-    pub fn mix(&mut self, frame: &mut [f32], volume: u8) {
-        if let Some(s) = &mut self.source {
-            s.mix(frame, volume);
-        }
+    pub fn mix(&mut self, frame: &mut [f32], volume: u8) -> bool {
+        self.source.as_mut().is_some_and(|s| s.mix(frame, volume))
     }
 }
 
@@ -222,13 +257,13 @@ mod tests {
     use super::*;
 
     fn start() -> (Sharing, ProducerState) {
-        let (source, pipe) = Source::pair(12);
+        let (source, pipe) = Source::pair();
         let mut mix = Sharing {
             source: Some(source),
             ..Default::default()
         };
         pipe.ready();
-        mix.poll(12, true);
+        mix.poll(true, true);
         mix.enable(true);
         (mix, pipe)
     }
@@ -246,7 +281,8 @@ mod tests {
             mix.enable(true);
             pipe.write(std::iter::repeat_n(app, FRAME_SAMPLES * 2));
             let mut frame = [mic; FRAME_SAMPLES];
-            mix.mix(&mut frame, gain);
+            let active = mix.mix(&mut frame, gain);
+            assert_eq!(active, gain > 0);
             assert_eq!(frame, [expected; FRAME_SAMPLES]);
         }
     }
@@ -258,14 +294,14 @@ mod tests {
         mix.enable(false);
         pipe.write(std::iter::repeat_n(0.5, FRAME_SAMPLES * 2));
         let mut mic = [0.1; FRAME_SAMPLES];
-        mix.mix(&mut mic, 100);
+        assert!(!mix.mix(&mut mic, 100));
         assert_eq!(mic, [0.1; FRAME_SAMPLES]);
         mix.enable(true);
-        mix.mix(&mut mic, 100);
+        assert!(!mix.mix(&mut mic, 100));
         assert_eq!(mic, [0.1; FRAME_SAMPLES]);
         pipe.write(std::iter::repeat_n(0.25, FRAME_SAMPLES * 2));
         let mut frame = [0.; FRAME_SAMPLES];
-        mix.mix(&mut frame, 100);
+        assert!(mix.mix(&mut frame, 100));
         assert!(crate::TransmitGate::default().voice_frame(
             crate::frame_db(&frame),
             -42,
@@ -274,10 +310,16 @@ mod tests {
     }
 
     #[test]
-    fn lock_leave_change_channel_and_stop_revoke_capture() {
-        for (epoch, desktop) in [(12, false), (0, true), (13, true)] {
+    fn lock_leave_and_stop_revoke_capture_but_channel_switch_continues() {
+        // Switching voice channels keeps in_voice=true, so sharing continues uninterrupted.
+        let (mut mix, pipe) = start();
+        mix.poll(true, true);
+        assert!(!pipe.stopped() && mix.status.ready);
+
+        // Locking desktop or leaving voice stops capture.
+        for (in_voice, desktop) in [(true, false), (false, true)] {
             let (mut mix, pipe) = start();
-            mix.poll(epoch, desktop);
+            mix.poll(in_voice, desktop);
             assert!(pipe.stopped() && !mix.status.ready);
         }
         let (mut mix, pipe) = start();

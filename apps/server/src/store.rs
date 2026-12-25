@@ -535,18 +535,41 @@ impl Store {
     pub(crate) fn recent_members(&self) -> Result<Vec<pigeon_protocol::OfflineMember>> {
         let cutoff = now() - pigeon_protocol::LAST_SEEN_MAX_SECS;
         let mut q = self.db.prepare(
-            "SELECT id,name,last_seen FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
+            "SELECT id,name,last_seen,role,muted FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
             ORDER BY last_seen DESC,id LIMIT 192",
         )?;
         Ok(q.query_map([], |row| {
             let seen: i64 = row.get(2)?;
+            let role_level: i64 = row.get(3)?;
             Ok(pigeon_protocol::OfflineMember {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 last_seen: (seen > 0 && seen >= cutoff).then_some(seen),
+                role: Role::from_level(role_level).unwrap_or(Role::Guest),
+                server_muted: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn member_summary(&self, id: &str) -> Result<Option<(String, Role, bool)>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT name,role,muted FROM users
+                 WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(name, level, muted)| Ok((name, Role::from_level(level)?, muted)))
+            .transpose()
     }
 
     pub fn touch_last_seen(&self, id: &str) -> Result<()> {

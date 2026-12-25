@@ -772,6 +772,110 @@ pub fn member_menu(
     menu.separator().item(info)
 }
 
+pub fn offline_member_menu(
+    menu: PopupMenu,
+    model: &WeakEntity<Workspace>,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = model.upgrade() else {
+        return menu;
+    };
+    let workspace = entity.read(cx);
+    let (Some(member), Some(me)) = (workspace.offline_member(id), workspace.me()) else {
+        return menu;
+    };
+    let member = member.clone();
+    let my_role = me.role;
+    let moderator = workspace.can_manage_offline(&member);
+    let locally_muted = workspace.locally_muted(id);
+    let private_id = member.id.clone();
+    let contact_id = member.id.clone();
+    let mute_id = member.id.clone();
+    let mut menu = menu
+        .label(format!("{} · {}", member.name, role_name(member.role)))
+        .item(item(
+            model,
+            crate::i18n::tr("发送私聊"),
+            IconName::MessagesSquare,
+            move |this, w, cx| this.open_direct(private_id.clone(), w, cx),
+        ))
+        .item(item(
+            model,
+            if workspace.contact(id).is_some_and(|c| c.favorite) {
+                crate::i18n::tr("取消收藏联系人")
+            } else {
+                crate::i18n::tr("收藏联系人")
+            },
+            IconName::Star,
+            move |this, _, _| this.toggle_favorite(&contact_id),
+        ))
+        .item(item(
+            model,
+            if locally_muted {
+                crate::i18n::tr("解除本机静音")
+            } else {
+                crate::i18n::tr("仅在本机静音")
+            },
+            IconName::VolumeX,
+            move |this, _, _| this.toggle_member_mute(&mute_id),
+        ));
+    if moderator {
+        menu = menu.separator();
+        let role_model = model.clone();
+        let role_member = member.id.clone();
+        let current_role = member.role;
+        menu = menu.submenu_with_icon(
+            Some(icon(IconName::Shield, DIM, 15.)),
+            crate::i18n::tr("设置服务器角色"),
+            window,
+            cx,
+            move |menu, _, _| {
+                [Role::Guest, Role::Member, Role::Admin]
+                    .into_iter()
+                    .filter(|role| *role < my_role)
+                    .fold(menu, |menu, role| {
+                        menu.item(
+                            command(
+                                &role_model,
+                                role_name(role),
+                                IconName::UserRound,
+                                Command::SetRole {
+                                    member: role_member.clone(),
+                                    role,
+                                },
+                            )
+                            .checked(role == current_role)
+                            .disabled(role == current_role),
+                        )
+                    })
+            },
+        );
+        menu = menu.item(command(
+            model,
+            if member.server_muted {
+                crate::i18n::tr("解除服务端禁麦")
+            } else {
+                crate::i18n::tr("服务端禁麦")
+            },
+            IconName::MicOff,
+            Command::Mute {
+                member: member.id.clone(),
+                muted: !member.server_muted,
+            },
+        ));
+        let ban_member = member.id.clone();
+        menu = menu.item(item(
+            model,
+            crate::i18n::tr("封禁身份…"),
+            IconName::Ban,
+            move |this, w, cx| this.open_moderation(ban_member.clone(), true, w, cx),
+        ));
+    }
+    menu
+}
+
 pub fn channel_button(id: ChannelId, cx: &Context<Workspace>) -> impl IntoElement {
     let model = cx.weak_entity();
     menu_button("channel-actions", crate::i18n::tr("频道操作"))
@@ -843,11 +947,11 @@ pub fn message_menu(
     }
     let mine = workspace.me().is_some_and(|me| me.id == message.sender);
     let sender_online = workspace.member(&message.sender).is_some();
+    let is_text_channel = workspace
+        .channel(channel)
+        .is_some_and(|v| v.channel.text_only);
     let can_chat = workspace.channel(channel).is_some_and(|v| v.can_chat)
-        && (!workspace
-            .channel(channel)
-            .is_some_and(|v| v.channel.text_only)
-            || workspace.text_ready == Some(channel));
+        && (!is_text_channel || workspace.text_ready == Some(channel));
     let can_recall = workspace.can_recall_message(channel, &message);
 
     let mut menu = menu;
@@ -874,13 +978,15 @@ pub fn message_menu(
         },
     ));
     if can_chat {
-        let reply_msg = message.clone();
-        menu = menu.item(item(
-            model,
-            crate::i18n::tr("引用回复"),
-            IconName::Quote,
-            move |this, w, cx| this.start_reply(channel, &reply_msg, w, cx),
-        ));
+        if is_text_channel {
+            let reply_msg = message.clone();
+            menu = menu.item(item(
+                model,
+                crate::i18n::tr("引用回复"),
+                IconName::Quote,
+                move |this, w, cx| this.start_reply(channel, &reply_msg, w, cx),
+            ));
+        }
         if !mine {
             let mention_name = message.name.clone();
             menu = menu.item(item(

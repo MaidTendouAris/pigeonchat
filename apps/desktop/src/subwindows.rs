@@ -18,7 +18,10 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
+        slider::Slider,
+        switch::Switch,
     },
+    prelude::FluentBuilder,
     *,
 };
 use pigeon_protocol::{
@@ -45,7 +48,10 @@ pub enum SubWindowKey {
     Bans,
     ChannelInfo(ChannelId),
     ChannelEditor,
-    Moderate { member: MemberId, ban: bool },
+    Moderate {
+        member: MemberId,
+        ban: bool,
+    },
     Profile(ProfileField),
     Poke(MemberId),
     Unlock(ChannelId),
@@ -54,6 +60,8 @@ pub enum SubWindowKey {
     Contacts,
     Search,
     Transfers,
+    #[cfg(windows)]
+    AppSharing,
 }
 
 impl SubWindowKey {
@@ -78,6 +86,8 @@ impl SubWindowKey {
             Self::Contacts => "contacts",
             Self::Search => "search",
             Self::Transfers => "transfers",
+            #[cfg(windows)]
+            Self::AppSharing => "app_sharing",
         }
     }
 }
@@ -89,7 +99,10 @@ pub enum SubWindowKind {
     Bans,
     ChannelInfo(ChannelId),
     ChannelEditor,
-    Moderate { member: MemberId, ban: bool },
+    Moderate {
+        member: MemberId,
+        ban: bool,
+    },
     Profile(ProfileField),
     Poke(MemberId),
     Unlock(ChannelId),
@@ -98,6 +111,8 @@ pub enum SubWindowKind {
     Contacts,
     Search,
     Transfers,
+    #[cfg(windows)]
+    AppSharing,
 }
 
 impl SubWindowKind {
@@ -120,6 +135,8 @@ impl SubWindowKind {
             Self::Contacts => SubWindowKey::Contacts,
             Self::Search => SubWindowKey::Search,
             Self::Transfers => SubWindowKey::Transfers,
+            #[cfg(windows)]
+            Self::AppSharing => SubWindowKey::AppSharing,
         }
     }
 
@@ -132,6 +149,8 @@ impl SubWindowKind {
             Self::Contacts => (size(px(600.), px(520.)), size(px(440.), px(380.))),
             Self::Bulletin => (size(px(580.), px(480.)), size(px(440.), px(360.))),
             Self::Member(_) => (size(px(580.), px(720.)), size(px(460.), px(520.))),
+            #[cfg(windows)]
+            Self::AppSharing => (size(px(560.), px(620.)), size(px(440.), px(460.))),
             Self::ChannelInfo(_) | Self::VoiceList => {
                 (size(px(560.), px(540.)), size(px(420.), px(400.)))
             }
@@ -175,7 +194,11 @@ impl SubWindowKind {
                 }
             }
             Self::Moderate { member, ban } => {
-                let name = ws.member(member).map_or("", |m| m.name.as_str());
+                let name = ws
+                    .member(member)
+                    .map(|m| m.name.as_str())
+                    .or_else(|| ws.offline_member(member).map(|m| m.name.as_str()))
+                    .unwrap_or("");
                 if *ban {
                     localized!("封禁成员 · {name}", "Ban Member · {name}")
                 } else {
@@ -200,6 +223,8 @@ impl SubWindowKind {
             Self::Contacts => crate::i18n::tr("本机联系人").into(),
             Self::Search => crate::i18n::tr("搜索频道记录").into(),
             Self::Transfers => crate::i18n::tr("文件与传输").into(),
+            #[cfg(windows)]
+            Self::AppSharing => crate::i18n::tr("应用声音").into(),
         }
     }
 }
@@ -314,17 +339,31 @@ impl SubWindow {
         })
         .detach();
         let ws_close = workspace.downgrade();
+        #[cfg(windows)]
+        let is_app_sharing = matches!(kind, SubWindowKind::AppSharing);
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = ws_close.update(cx, |ws, _| {
+            let _ = ws_close.update(cx, |ws, cx| {
                 ws.capture_subwindow_bounds(slot, default_size, min_size, window);
                 ws.flush_window_bounds();
+                #[cfg(windows)]
+                if is_app_sharing {
+                    ws.subwindows.remove(&SubWindowKey::AppSharing);
+                    ws.stop_app_sharing();
+                    cx.notify();
+                }
             });
             true
         });
         let ws_release = workspace.downgrade();
         cx.on_release(move |_, cx| {
-            let _ = ws_release.update(cx, |ws, _| {
+            let _ = ws_release.update(cx, |ws, cx| {
                 ws.flush_window_bounds();
+                #[cfg(windows)]
+                if is_app_sharing {
+                    ws.subwindows.remove(&SubWindowKey::AppSharing);
+                    ws.stop_app_sharing();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1872,7 +1911,22 @@ impl SubWindow {
 
     fn render_moderate(&self, id: &str, ban: bool, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
-        let Some(member) = ws.member(id).filter(|m| ws.can_manage(m)) else {
+        let online = ws.member(id).filter(|m| ws.can_manage(m));
+        let offline = (online.is_none() && ban)
+            .then(|| ws.offline_member(id).filter(|m| ws.can_manage_offline(m)))
+            .flatten();
+        let Some((name, avatar_el, is_offline)) = online
+            .map(|m| (m.name.clone(), ws.avatars.member(m, 34.), false))
+            .or_else(|| {
+                offline.map(|m| {
+                    (
+                        m.name.clone(),
+                        crate::view::avatar(&m.name, CLOUD, MUTED, 34.).into_any_element(),
+                        true,
+                    )
+                })
+            })
+        else {
             return self
                 .sub_scroll("moderation-unavailable", cx)
                 .child(empty_state(
@@ -1886,11 +1940,13 @@ impl SubWindow {
             card()
                 .gap_3()
                 .child(
-                    row().gap_2().child(ws.avatars.member(member, 34.)).child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(member.name.clone()),
-                    ),
+                    row()
+                        .gap_2()
+                        .child(avatar_el)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .children(
+                            is_offline.then(|| badge(crate::i18n::tr("离线成员"), MUTED, CLOUD)),
+                        ),
                 )
                 .child(secondary(if ban {
                     crate::i18n::tr("封禁后，该身份需要由管理员解除封禁才能再次连接。")
@@ -1919,7 +1975,12 @@ impl SubWindow {
                             .map(|i| i.read(cx).value().to_string())
                             .unwrap_or_default();
                         this.update_ws(cx, |ws, _| {
-                            if !ws.member(&target).is_some_and(|m| ws.can_manage(m)) {
+                            let allowed = ws.member(&target).is_some_and(|m| ws.can_manage(m))
+                                || (ban
+                                    && ws
+                                        .offline_member(&target)
+                                        .is_some_and(|m| ws.can_manage_offline(m)));
+                            if !allowed {
                                 return;
                             }
                             let command = if ban {
@@ -2748,6 +2809,261 @@ impl SubWindow {
         }
         panel
     }
+
+    #[cfg(windows)]
+    fn render_app_sharing(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let ws = self.workspace.read(cx);
+        let Some(room) = ws.current_room().and_then(|id| ws.channel(id)) else {
+            return self
+                .sub_scroll("app-sharing-unavailable", cx)
+                .child(empty_state(
+                    IconName::AudioLines,
+                    crate::i18n::tr("尚未加入通话"),
+                    crate::i18n::tr("加入语音频道后可开始共享。"),
+                ));
+        };
+        let s = &ws.status;
+        let current = s.sharing.source.as_ref();
+        let prefs = &ws.profile.preferences;
+        let selected = ws.settings.selected_app.as_ref().and_then(|chosen| {
+            s.applications
+                .iter()
+                .find(|app| app.pid == chosen.pid && app.created == chosen.created)
+        });
+        let same = selected.is_some_and(|app| {
+            current.is_some_and(|c| c.pid == app.pid && c.created == app.created)
+        });
+        let changed = current.is_some() && !same;
+        let block = ws.sharing_block();
+        let sharing_active = current.is_some();
+        let choice_for_toggle = selected.cloned();
+        let choice_for_start = selected.cloned();
+        let channel = localized!("发送到「{}」", "Sharing to {}", room.channel.name);
+        let volume_slider = ws.settings.application_volume_slider().clone();
+
+        let status_card = card()
+            .gap_3()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(crate::i18n::tr("开启应用声音共享")),
+                            )
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(badge(channel, BLUE, BLUE_BG))
+                                    .child(if let Some(app) = current {
+                                        badge(
+                                            format!("{} · {}", ws.sharing_label(), app.name),
+                                            GREEN,
+                                            GREEN_BG,
+                                        )
+                                    } else {
+                                        badge(crate::i18n::tr("已关闭"), MUTED, CLOUD)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Switch::new("app-share-toggle")
+                            .checked(sharing_active)
+                            .disabled(
+                                !sharing_active
+                                    && (s.scanning || selected.is_none() || block.is_some()),
+                            )
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                let target = choice_for_toggle.clone();
+                                this.update_ws(cx, |ws, _| {
+                                    if *checked {
+                                        if let Some(source) = target {
+                                            ws.start_app_sharing(source);
+                                        }
+                                    } else {
+                                        ws.stop_app_sharing();
+                                    }
+                                });
+                            })),
+                    ),
+            )
+            .child(
+                column()
+                    .gap_1()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(div().text_sm().child(crate::i18n::tr("共享音量")))
+                            .child(secondary(format!("{}%", prefs.application_volume))),
+                    )
+                    .child(
+                        Slider::new(&volume_slider)
+                            .accessibility_label(crate::i18n::tr("共享音量")),
+                    ),
+            )
+            .children(s.sharing.level_db.map(|db| {
+                let fraction = ((db as f32 + 60.) / 60.).clamp(0., 1.);
+                column()
+                    .gap_1()
+                    .child(secondary(localized!(
+                        "应用输入电平  {db} dBFS",
+                        "App level  {db} dBFS"
+                    )))
+                    .child(
+                        div().w_full().rounded_full().h(px(5.)).bg(rgb(LINE)).child(
+                            div()
+                                .rounded_full()
+                                .h_full()
+                                .w(relative(fraction))
+                                .bg(rgb(GREEN)),
+                        ),
+                    )
+            }))
+            .child(secondary(crate::i18n::tr(
+                "共享的应用声音独立混音发送，开启时自动切换为持续传输模式以避免阈值限制，关闭后自动恢复原发言模式。",
+            )))
+            .child(secondary(crate::i18n::tr(
+                "在语音频道间切换不会停止共享；关闭此窗口、退出语音频道、断线、锁屏或应用退出时自动停止。",
+            )))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        win_action(
+                            "share-start",
+                            if changed {
+                                crate::i18n::tr("切换共享应用")
+                            } else {
+                                crate::i18n::tr("开始共享")
+                            },
+                            Look::Primary,
+                            cx,
+                            move |this, _, cx| {
+                                let target = choice_for_start.clone();
+                                this.update_ws(cx, |ws, _| {
+                                    if let Some(source) = target {
+                                        ws.start_app_sharing(source);
+                                    }
+                                });
+                            },
+                        )
+                        .disabled(s.scanning || same || selected.is_none() || block.is_some()),
+                    )
+                    .children(current.map(|_| {
+                        win_action(
+                            "share-stop",
+                            crate::i18n::tr("停止共享"),
+                            Look::Danger,
+                            cx,
+                            |this, _, cx| this.update_ws(cx, |ws, _| ws.stop_app_sharing()),
+                        )
+                    })),
+            )
+            .children((!sharing_active && selected.is_none() && block.is_none()).then(|| {
+                secondary(crate::i18n::tr("请先在下方选择一个播放应用。"))
+            }))
+            .children(block.map(secondary))
+            .children(
+                s.sharing
+                    .error
+                    .as_ref()
+                    .map(|message| secondary(crate::i18n::system(message)).text_color(rgb(RED))),
+            );
+
+        let mut list_card = card()
+            .gap_2()
+            .child(section_title(
+                IconName::AudioLines,
+                crate::i18n::tr("选择应用"),
+            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        win_action(
+                            "share-refresh",
+                            if s.scanning {
+                                crate::i18n::tr("查找中…")
+                            } else {
+                                crate::i18n::tr("刷新列表")
+                            },
+                            Look::Outline,
+                            cx,
+                            |this, _, cx| {
+                                this.update_ws(cx, |ws, _| ws.audio.refresh_applications());
+                            },
+                        )
+                        .small()
+                        .disabled(s.scanning),
+                    )
+                    .child(secondary(crate::i18n::tr(
+                        "先在目标应用中播放声音，再刷新。",
+                    ))),
+            );
+        if let Some(error) = &s.scan_error {
+            list_card = list_card.child(secondary(crate::i18n::system(error)).text_color(rgb(RED)));
+        } else if s.applications.is_empty() && !s.scanning {
+            list_card = list_card.child(secondary(crate::i18n::tr(
+                "未找到可用的播放应用。请检查 Windows 音频服务和设备。",
+            )));
+        }
+        for app in &s.applications {
+            let chosen = selected == Some(app);
+            let app_item = app.clone();
+            let label = format!(
+                "{}　·　{}　·　PID {}",
+                app.name,
+                if app.active {
+                    crate::i18n::tr("活动中")
+                } else {
+                    crate::i18n::tr("空闲")
+                },
+                app.pid
+            );
+            list_card = list_card.child(
+                Button::new(("share-source", app.pid as usize))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .when(chosen, |b| b.bg(rgb(BLUE_BG)))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .child(icon(
+                                if chosen {
+                                    IconName::CircleCheck
+                                } else {
+                                    IconName::Circle
+                                },
+                                if chosen { BLUE } else { MUTED },
+                                15.,
+                            ))
+                            .child(div().flex_1().min_w_0().truncate().child(label)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let chosen_app = app_item.clone();
+                        this.update_ws(cx, |ws, _| {
+                            ws.settings.selected_app = Some(chosen_app);
+                        });
+                    })),
+            );
+        }
+
+        self.sub_scroll("app-sharing-window", cx)
+            .child(status_card)
+            .child(list_card)
+    }
 }
 
 impl Render for SubWindow {
@@ -2776,6 +3092,8 @@ impl Render for SubWindow {
             SubWindowKind::Contacts => self.render_contacts(cx).into_any_element(),
             SubWindowKind::Search => self.render_search(cx).into_any_element(),
             SubWindowKind::Transfers => self.render_transfers(cx).into_any_element(),
+            #[cfg(windows)]
+            SubWindowKind::AppSharing => self.render_app_sharing(cx).into_any_element(),
         };
 
         column()
@@ -2791,9 +3109,17 @@ impl Render for SubWindow {
                 {
                     let slot = this.kind.key().size_slot();
                     let (default_size, min_size) = this.kind.bounds();
-                    this.workspace.update(cx, |ws, _| {
+                    #[cfg(windows)]
+                    let is_app_sharing = matches!(this.kind, SubWindowKind::AppSharing);
+                    this.workspace.update(cx, |ws, cx| {
                         ws.capture_subwindow_bounds(slot, default_size, min_size, window);
                         ws.flush_window_bounds();
+                        #[cfg(windows)]
+                        if is_app_sharing {
+                            ws.subwindows.remove(&SubWindowKey::AppSharing);
+                            ws.stop_app_sharing();
+                            cx.notify();
+                        }
                     });
                     window.remove_window();
                     cx.stop_propagation();
@@ -3267,6 +3593,10 @@ impl Workspace {
     }
 
     pub fn close_subwindow(&mut self, key: &SubWindowKey, cx: &mut App) {
+        #[cfg(windows)]
+        if matches!(key, SubWindowKey::AppSharing) {
+            self.stop_app_sharing();
+        }
         if let Some(handle) = self.subwindows.remove(key) {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| {
@@ -3346,7 +3676,12 @@ impl Workspace {
     }
 
     pub fn open_moderation_window(&mut self, member: MemberId, ban: bool, cx: &mut Context<Self>) {
-        if !self.member(&member).is_some_and(|m| self.can_manage(m)) {
+        let allowed = self.member(&member).is_some_and(|m| self.can_manage(m))
+            || (ban
+                && self
+                    .offline_member(&member)
+                    .is_some_and(|m| self.can_manage_offline(m)));
+        if !allowed {
             return;
         }
         self.notice = None;
@@ -3408,5 +3743,18 @@ impl Workspace {
     pub fn open_transfers_window(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         self.open_subwindow(SubWindowKind::Transfers, cx);
+    }
+
+    #[cfg(windows)]
+    pub fn open_app_sharing_window(&mut self, cx: &mut Context<Self>) {
+        if self.current_room().is_none() {
+            return;
+        }
+        self.settings
+            .selected_app
+            .clone_from(&self.status.sharing.source);
+        self.audio.refresh_applications();
+        self.notice = None;
+        self.open_subwindow(SubWindowKind::AppSharing, cx);
     }
 }

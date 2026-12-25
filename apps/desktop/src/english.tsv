@@ -169,9 +169,10 @@
 排队中	Queued
 已校验保存	Verified and saved
 添加文件	Add files
-每批最多 16 个文件，剪贴板图片最多 16 MiB	Up to 16 files per batch and 16 MiB per pasted image
+每批最多 9 个文件，剪贴板图片最多 16 MiB	Up to 9 files per batch and 16 MiB per pasted image
 请先在传输管理器处理其他会话的附件草稿	Finish attachments for the other conversation in Transfers first
-剪贴板图片请先另存为 PNG	Save the clipboard image as PNG first
+无法识别剪贴板中的图片格式	Unrecognized clipboard image format
+无法转换剪贴板图片	Cannot convert clipboard image
 截图-	Screenshot-
 文字频道附件上限 {} MiB，请改用一对一发送	Channel limit is {} MiB. Send this file in a direct chat.
 超过服务器允许的最大文件，请缩小或更换文件	File exceeds the server limit. Choose a smaller file.
@@ -1893,3 +1894,13 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 进入了频道	joined the channel
 离开了频道	left the channel
 1分钟内	<1m ago
+应用声音共享中 · 点击打开控制窗口	App audio sharing active · Open controls
+应用声音 · 窗口已打开	App audio · Window open
+应用声音共享	App audio sharing
+开启应用声音共享	Enable app audio sharing
+共享的应用声音独立混音发送，开启时自动切换为持续传输模式以避免阈值限制，关闭后自动恢复原发言模式。	Shared app audio is mixed independently and switches to Continuous transmission while active to avoid threshold gating, restoring your previous voice mode when stopped.
+应用声音共享已临时切换为持续传输，停止共享后将自动恢复原发言模式。	App audio sharing temporarily switched to Continuous mode and will restore your previous voice mode when stopped.
+在语音频道间切换不会停止共享；关闭此窗口、退出语音频道、断线、锁屏或应用退出时自动停止。	Switching voice channels keeps sharing active. Closing this window, leaving voice, disconnecting, locking the screen, or closing the app stops sharing.
+请先在下方选择一个播放应用。	Choose a playing application below first.
+找不到该成员或已被封禁	Member not found or already banned
+桌面已锁定，应用声音共享已停止	Screen locked. App audio sharing stopped.

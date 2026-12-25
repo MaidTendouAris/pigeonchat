@@ -2751,6 +2751,99 @@ async fn offline_roster_allows_first_mail_without_a_dm_and_excludes_guests_as_vi
             })
         })
         .await?;
+
+    // Owner and Admin can manage offline members (SetRole, Mute, Ban) respecting role hierarchy.
+    let admin_id = Identity::generate()?;
+    let mut admin = Client::open(&addr, "Admin", &admin_id, &s.fingerprint).await?;
+    owner
+        .command(Command::SetRole {
+            member: admin_id.fingerprint(),
+            role: Role::Admin,
+        })
+        .await?;
+    admin
+        .update(|s| {
+            s.members
+                .iter()
+                .any(|m| m.id == admin_id.fingerprint() && m.role == Role::Admin)
+        })
+        .await?;
+    // Admin can promote and mute offline guest Bob.
+    admin
+        .command(Command::SetRole {
+            member: bob.fingerprint(),
+            role: Role::Member,
+        })
+        .await?;
+    admin
+        .command(Command::Mute {
+            member: bob.fingerprint(),
+            muted: true,
+        })
+        .await?;
+    owner
+        .update(|s| {
+            s.tools
+                .as_ref()
+                .unwrap()
+                .offline
+                .iter()
+                .any(|u| u.id == bob.fingerprint() && u.role == Role::Member && u.server_muted)
+        })
+        .await?;
+    // Owner disconnects; Admin must NOT be able to demote or ban offline Owner.
+    let owner_fp = owner.state.me.clone();
+    drop(owner);
+    admin
+        .update(|s| {
+            s.tools
+                .as_ref()
+                .unwrap()
+                .offline
+                .iter()
+                .any(|u| u.id == owner_fp && u.role == Role::Owner)
+        })
+        .await?;
+    assert!(
+        admin
+            .command(Command::SetRole {
+                member: owner_fp.clone(),
+                role: Role::Guest,
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        admin
+            .command(Command::Ban {
+                member: owner_fp.clone(),
+                reason: "nope".into(),
+            })
+            .await
+            .is_err()
+    );
+    // Admin can ban offline Member Bob, immediately removing Bob from offline directory.
+    admin
+        .command(Command::Ban {
+            member: bob.fingerprint(),
+            reason: "offline rule".into(),
+        })
+        .await?;
+    admin
+        .update(|s| {
+            !s.tools
+                .as_ref()
+                .unwrap()
+                .offline
+                .iter()
+                .any(|u| u.id == bob.fingerprint())
+        })
+        .await?;
+    assert!(
+        Client::open(&addr, "BannedBob", &bob, &s.fingerprint)
+            .await
+            .is_err()
+    );
     s.shutdown().await;
     task.abort();
     Ok(())

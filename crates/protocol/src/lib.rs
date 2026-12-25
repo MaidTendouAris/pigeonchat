@@ -389,6 +389,10 @@ pub struct OfflineMember {
     /// Omitted when unknown or older than `LAST_SEEN_MAX_DAYS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub server_muted: bool,
 }
 
 /// Session-specific additions. Only visible rooms and voice IDs may be included.
@@ -1073,18 +1077,24 @@ mod tests {
                 id: "abc".into(),
                 name: "Alice".into(),
                 last_seen: None,
+                role: Role::Guest,
+                server_muted: false,
             }
         );
         let serialized_none = serde_json::to_string(&parsed).unwrap();
         assert!(!serialized_none.contains("last_seen"));
+        assert!(!serialized_none.contains("server_muted"));
 
         let with_seen = OfflineMember {
             id: "abc".into(),
             name: "Alice".into(),
             last_seen: Some(1_700_000_000),
+            role: Role::Admin,
+            server_muted: true,
         };
         let encoded = serde_json::to_string(&with_seen).unwrap();
         assert!(encoded.contains("last_seen"));
+        assert!(encoded.contains("server_muted"));
         let decoded: OfflineMember = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with_seen);
     }

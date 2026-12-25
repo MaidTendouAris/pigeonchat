@@ -131,6 +131,17 @@ pub struct Capture {
 }
 
 impl Capture {
+    #[cfg(test)]
+    pub(crate) fn synthetic(samples: Consumer<f32>) -> Self {
+        Self {
+            _stream: None,
+            device_id: None,
+            samples,
+            resampler: Resampler::new(RATE, RATE),
+            latency_ms: Default::default(),
+        }
+    }
+
     pub fn latency_ms(&self) -> u32 {
         self.latency_ms.load(Ordering::Relaxed)
     }

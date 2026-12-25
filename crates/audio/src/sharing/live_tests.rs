@@ -152,7 +152,7 @@ fn process_loopback() -> Result<()> {
         println!("decoded 650 / 1450 Hz {levels:?}");
         Ok(levels)
     };
-    audio.share_application(Some((one.clone(), 9)));
+    audio.share_application(Some(one.clone()));
     let full = measure(one.pid)?;
     ensure!(
         full.0 > 0.00001 && full.0 > full.1 * 8.,
@@ -167,7 +167,7 @@ fn process_loopback() -> Result<()> {
     );
     options.application_volume = 100;
     audio.configure(options);
-    audio.share_application(Some((two.clone(), 9)));
+    audio.share_application(Some(two.clone()));
     let other = measure(two.pid)?;
     ensure!(
         other.1 > 0.00001 && other.1 > other.0 * 8.,
@@ -184,5 +184,126 @@ fn process_loopback() -> Result<()> {
     let end = audio.status().sharing;
     assert!(end.source.is_none());
     println!("source exit: {}", end.error.context("no exit status")?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Windows WASAPI, checks process loopback together with system-mix AEC"]
+fn sharing_unaffected_by_system_echo_cancellation() -> Result<()> {
+    use crate::{
+        Command, EchoReference, NoiseSuppressionLevel, ProcessingOptions, Status, Streams, Worker,
+        devices::{Capture, CueBus, playback},
+    };
+    use rtrb::RingBuffer;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
+
+    let mut tone = Tone::start(650)?;
+    let start = Instant::now();
+    let app = loop {
+        thread::sleep(Duration::from_millis(150));
+        ensure!(tone.0.try_wait()?.is_none(), "tone playback failed");
+        let apps = super::applications()?;
+        if let Some(found) = apps.into_iter().find(|a| a.pid == tone.0.id() && a.active) {
+            break found;
+        }
+        ensure!(start.elapsed().as_secs() < 5, "no live session for tone");
+    };
+
+    let measure_case = |aec: bool| -> Result<(f32, bool)> {
+        let host = cpal::default_host();
+        let cues = Arc::new(CueBus::new(100));
+        let speaker = playback(&host, None, Default::default(), &cues)?;
+        let (mut mic_tx, mic_rx) = RingBuffer::new(FRAME_SAMPLES * 8);
+        let (cmd_tx, commands) = mpsc::channel();
+        let (outgoing, mut rx) = tokio::sync::mpsc::channel(128);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let options = VoiceOptions {
+            mode: CaptureMode::Continuous,
+            input_gain: 100,
+            output_volume: 100,
+            activation_db: -42,
+            receive_agc: true,
+            application_volume: 100,
+            processing: ProcessingOptions {
+                noise: aec.then_some(NoiseSuppressionLevel::Moderate),
+                echo_cancellation: aec,
+                keyboard_suppression: aec,
+            },
+        };
+        let worker = Worker {
+            commands,
+            incoming: None,
+            shared_status: status.clone(),
+            shared_route: Arc::new(Mutex::new(Arc::new(Route {
+                epoch: 9,
+                can_talk: true,
+                outgoing: Some(outgoing),
+                ..Default::default()
+            }))),
+            ptt: Arc::new(Mutex::new((0, false, false))),
+            monitor_input: Arc::new(AtomicBool::new(false)),
+            cues: cues.clone(),
+            input: Some("synthetic-mic".into()),
+            output: None,
+            options,
+        };
+        let task = thread::spawn(move || {
+            let streams = Streams {
+                capture: Some(Capture::synthetic(mic_rx)),
+                playback: Some(speaker),
+                input_fault: Default::default(),
+                output_fault: Default::default(),
+                input_error: None,
+                output_error: None,
+                inputs: vec![],
+                outputs: vec![],
+            };
+            worker.run_with_streams(cpal::default_host(), streams, || true);
+        });
+        cmd_tx.send(Command::Share(Some(app.clone()))).unwrap();
+        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono)?;
+        let mut samples = vec![];
+        let mut frame = [0.; FRAME_SAMPLES];
+        let mut saw_system = false;
+        let t0 = Instant::now();
+        let mut next_mic = t0;
+        let deadline = t0 + Duration::from_secs(6);
+        while samples.len() < 35 * FRAME_SAMPLES {
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for shared audio"
+            );
+            let now = Instant::now();
+            if now >= next_mic {
+                next_mic += Duration::from_millis(20);
+                for _ in 0..FRAME_SAMPLES {
+                    let _ = mic_tx.push(0.0);
+                }
+            }
+            let st = status.lock().unwrap().clone();
+            saw_system |= st.echo_reference == EchoReference::System;
+            if st.sharing.ready && (!aec || saw_system) {
+                while let Ok(voice) = rx.try_recv() {
+                    let len = decoder.decode_float(&voice.opus, &mut frame, false)?;
+                    samples.extend_from_slice(&frame[..len]);
+                }
+            } else {
+                while rx.try_recv().is_ok() {}
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        drop(cmd_tx);
+        task.join().unwrap();
+        Ok((strength(&samples, 650.), saw_system))
+    };
+
+    let (sig_off, _) = measure_case(false)?;
+    let (sig_on, saw_system) = measure_case(true)?;
+    println!("650Hz AEC OFF={sig_off:.6}, AEC ON (System={saw_system})={sig_on:.6}");
+    ensure!(saw_system, "SystemMix AEC did not activate");
+    ensure!(
+        sig_off > 0.002 && sig_on > sig_off * 0.75,
+        "AEC degraded shared audio: off={sig_off}, on={sig_on}"
+    );
     Ok(())
 }
