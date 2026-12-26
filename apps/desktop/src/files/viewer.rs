@@ -835,7 +835,7 @@ impl Render for MediaViewer {
                             .border_1()
                             .border_color(rgba(0x17264118))
                             .overflow_hidden()
-                            .child(
+                            .child(crate::motion::fade_in(
                                 img(image.clone())
                                     .object_fit(ObjectFit::Fill)
                                     .id(SharedString::from(format!(
@@ -843,7 +843,8 @@ impl Render for MediaViewer {
                                         id, self.rotation
                                     )))
                                     .size_full(),
-                            ),
+                                id,
+                            )),
                     )
                     .children((!caption.is_empty()).then(|| {
                         row()
@@ -876,7 +877,7 @@ impl Render for MediaViewer {
                             .left_0()
                             .right_0()
                             .justify_center()
-                            .child(
+                            .child(crate::motion::fade_in(
                                 div()
                                     .px_3()
                                     .py_1()
@@ -889,7 +890,8 @@ impl Render for MediaViewer {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(INK))
                                     .child(msg.clone()),
-                            )
+                                "viewer-toast-enter",
+                            ))
                     })),
             );
 

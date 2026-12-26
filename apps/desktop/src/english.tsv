@@ -328,6 +328,48 @@
 事件提示音	Event sounds
 快捷键	Shortcuts
 游戏内覆盖	Game overlay
+检测本机传感器	Check local sensors
+正在读取…	Reading…
+设置窗口化与全屏游戏中的性能监视、语音和消息。	Configure performance, voice and messages in windowed and full-screen games.
+游戏识别与外观	Game detection and appearance
+跟随前台游戏，鼠标可穿透。语音和消息需要连接服务器。	Follows the active game and lets clicks pass through. Connect for voice and messages.
+覆盖大小	Overlay size
+自动识别	Automatic
+仅全屏	Full screen only
+仅指定程序	Selected apps only
+识别全屏应用和常见窗口化游戏。漏识别时可添加游戏主程序。	Detect full-screen apps and common windowed games. Add a game's executable if it isn't detected.
+仅跟随铺满显示器的前台应用，包括视频和浏览器。	Follow apps covering the entire monitor, including videos and browsers.
+只在下方程序位于前台时显示，包括窗口和全屏模式。	Show only over the apps below when active, in a window or full screen.
+添加游戏程序	Add executable
+选择游戏主程序 (.exe)	Choose a game executable (.exe)
+已跳过非 .exe 文件。	Skipped files without an .exe extension.
+预览使用示例数据。小窗口会自动缩小覆盖层。	Preview uses sample data. The overlay scales down to fit small windows.
+当前以管理员身份运行。	Running as administrator.
+当前使用普通权限。若帧率提示无权限或无法读取部分传感器，可按需申请管理员权限。	Running with standard access. If frame tracing is denied or a sensor is unavailable, you can request administrator access.
+以管理员身份重启	Restart as administrator
+以管理员身份重启 PigeonChat？	Restart PigeonChat as administrator?
+Windows 将请求授权。允许后会断开当前通话，整个桌面客户端将以管理员权限运行至退出。管理员权限可用于帧率跟踪和部分传感器，不能保证所有硬件都有读数。取消将继续普通运行。	Windows will ask for permission. Approving disconnects the call and runs the entire desktop app as administrator until you exit. This can enable frame tracing and some sensors. Hardware support varies. Cancel to keep the current session.
+请求授权并重启	Request access and restart
+请在传输、备份或更新完成后重试。	Try again when transfers, backups or updates finish.
+未获授权或无法重启，已继续普通运行。	Authorization canceled or restart failed. Continuing with standard access.
+前台游戏进程	Active game process
+温度、频率与功耗	Temperatures, clocks and power
+CPU 温度与功耗支持 HWiNFO 共享内存、LibreHardwareMonitor 和 OpenHardwareMonitor。部分华硕电脑还支持直接读取 CPU 温度。缺少读数时显示 —。	CPU temperature and power support HWiNFO shared memory, LibreHardwareMonitor and OpenHardwareMonitor. Some ASUS PCs provide CPU temperature directly. A dash indicates a missing reading.
+风扇	Fan
+游戏 RAM	App RAM
+游戏 VRAM	App VRAM
+CPU 温度	CPU temp
+GPU 温度	GPU temp
+CPU 频率	CPU clock
+GPU 频率	GPU clock
+CPU 功耗	CPU power
+GPU 功耗	GPU power
+显存频率	VRAM clock
+GPU 风扇	GPU fan
+游戏 CPU	App CPU
+游戏 GPU	App GPU
+游戏内存	App RAM
+游戏显存	App VRAM
 界面	Appearance
 书签与连接	Connections
 当前服务器	Current server
@@ -487,7 +529,7 @@ DirectX 帧率需要 Windows 性能日志权限。取消所有帧率与帧时间
 紧凑显示	Compact mode
 缩小频道树行距、个人区和消息间距。	Reduce channel, profile and message spacing.
 界面过渡与交互动效	Animations
-切换页面、加入频道、调节音量及开关麦克风等常用操作时展示柔和动效。	Animate navigation, channel changes, volume and microphone controls.
+平滑滚动消息和列表，切换页面、收发消息和操作语音控件时显示动效。关闭后立即切换。	Smoothly scroll messages and lists, and animate navigation, new messages and voice controls. Turn off for instant changes.
 频道栏宽度 · {} px	Channel width · {} px
 默认 {default_width} px，可在主窗口拖动频道栏右侧分隔线调整。	Default {default_width} px. Drag the sidebar divider to resize.
 恢复默认宽度	Reset width

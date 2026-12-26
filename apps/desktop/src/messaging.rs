@@ -199,8 +199,14 @@ impl Workspace {
                     ),
             )
             .children(self.voice_request_bar(cx))
-            .children(self.whisper_banner())
-            .children(self.poke_banner(cx))
+            .children(
+                self.whisper_banner()
+                    .map(|bar| crate::view::appear(bar, "whisper-enter", 0., -4.)),
+            )
+            .children(
+                self.poke_banner(cx)
+                    .map(|bar| crate::view::appear(bar, "poke-enter", 0., -4.)),
+            )
             .children(
                 self.tools()
                     .filter(|t| !t.announcement.is_empty())

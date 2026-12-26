@@ -1236,7 +1236,10 @@ impl SubWindow {
                     )
             }))
             .child(div().pt_1p5().child(tab_bar))
-            .child(stats_body);
+            .child(crate::motion::fade_in(
+                stats_body,
+                ("member-stats", self.member_stats_tab as usize),
+            ));
 
         self.sub_scroll("member-details", cx)
             .child(summary)
@@ -2668,7 +2671,14 @@ impl SubWindow {
         if !ws.files.drafts.is_empty()
             && let Some(caption) = &self.inputs.file_caption
         {
-            panel = panel.child(ws.draft_box_for(p, true, caption, &self.workspace));
+            panel = panel.child(ws.draft_box_for(
+                p,
+                true,
+                caption,
+                &self.workspace,
+                &self.scrolling,
+                cx.entity_id(),
+            ));
         }
         let name = self
             .inputs
@@ -3125,16 +3135,15 @@ impl Render for SubWindow {
                     cx.stop_propagation();
                 }
             }))
-            .children(self.notice_bar(cx))
-            .child(body)
             .children(
-                self.workspace
-                    .read(cx)
-                    .profile
-                    .preferences
-                    .page_animations
-                    .then(|| self.scrolling.capture(cx.entity_id())),
+                self.notice_bar(cx)
+                    .map(|bar| crate::view::appear(bar, "notice-enter", 0., -4.)),
             )
+            .child(crate::motion::fade_in(
+                column().flex_1().min_w_0().min_h_0().child(body),
+                "window-content",
+            ))
+            .child(self.scrolling.capture(cx.entity_id()))
     }
 }
 

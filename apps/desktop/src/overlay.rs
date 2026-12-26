@@ -1,5 +1,8 @@
 //! GPUI drives this from the existing workspace update. Never draw on the audio thread.
 mod native;
+pub(crate) mod options;
+pub(crate) mod permissions;
+use options::{Extra, Options};
 mod performance;
 #[cfg(test)]
 mod tests;
@@ -64,6 +67,40 @@ fn line(s: &str) -> String {
 }
 
 impl Workspace {
+    pub(crate) fn check_overlay_sensors(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.overlay.checking_sensors {
+            return;
+        }
+        self.overlay.checking_sensors = true;
+        self.overlay.readings = None;
+        let job = self.runtime.spawn_blocking(performance::check_sensors);
+        cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.overlay.checking_sensors = false;
+                this.overlay.readings = Some(match result {
+                    Ok(load) => {
+                        let number =
+                            |v: Option<u32>| v.map_or_else(|| "—".to_owned(), |n| n.to_string());
+                        format!(
+                            "CPU  {} °C  ·  {} MHz  ·  {} W     GPU  {} °C  ·  {} MHz  ·  {} W",
+                            number(load.cpu_temp.map(u32::from)),
+                            number(load.cpu_mhz),
+                            number(load.cpu_w),
+                            number(load.gpu_temp.map(u32::from)),
+                            number(load.gpu_mhz),
+                            number(load.gpu_w)
+                        )
+                    }
+                    Err(_) => crate::i18n::tr("采集不可用").into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn overlay_voice(&self) -> Option<Voice> {
         let state = self.snapshot.as_ref()?;
         let hide_idle = self.profile.preferences.overlay.auto_hide_voice;
@@ -180,6 +217,10 @@ impl Workspace {
 
 #[derive(Default)]
 pub(crate) struct Overlay {
+    pub(crate) options: Options,
+    pub(crate) checking_sensors: bool,
+    pub(crate) readings: Option<String>,
+    probe: native::Probe,
     session: Option<Session>,
     sampler: Option<performance::Sampler>,
     next_probe: Option<Instant>,
@@ -210,12 +251,24 @@ impl Overlay {
 
     pub(crate) fn settings_changed(&mut self, prefs: OverlayPreferences) {
         if self.preview_until.is_some()
-            && prefs.enabled
-            && (prefs.voice || prefs.messages || prefs.show_performance())
+            && (prefs.voice || prefs.messages || self.options.extra.enabled(prefs))
         {
             self.preview();
         } else {
             self.stop();
+        }
+    }
+
+    pub(crate) fn resize_preview(&mut self) {
+        if self.preview_until.is_some() {
+            let now = Instant::now();
+            self.preview_until = Some(now + Duration::from_secs(5));
+            self.next_probe = None;
+            if let Some(session) = &mut self.session {
+                for m in &mut session.messages {
+                    m.expires = now + MESSAGE_LIFETIME;
+                }
+            }
         }
     }
 
@@ -246,7 +299,7 @@ impl Overlay {
         if self.preview_until.is_none()
             && (!prefs.enabled
                 || !active
-                || !(prefs.voice || prefs.messages || prefs.show_performance()))
+                || !(prefs.voice || prefs.messages || self.options.extra.enabled(prefs)))
         {
             if self.session.is_some() || self.next_probe.is_some() {
                 self.stop();
@@ -274,7 +327,7 @@ impl Overlay {
             return;
         }
         self.retry_at = None;
-        let target = Target::foreground(preview);
+        let target = Target::foreground(preview, &mut self.probe, &self.options, prefs);
         if preview && target.is_none() {
             self.stop();
             return;
@@ -282,9 +335,16 @@ impl Overlay {
         self.next_probe =
             Some(now + Duration::from_millis(if target.is_some() { 100 } else { 300 }));
         if self.session.as_ref().map(|s| s.target) != target {
-            self.session = target.map(|target| Session::new(target, prefs, preview, now));
+            if let (Some(session), Some(target)) = (&mut self.session, target)
+                && session.target.same_window(target)
+            {
+                session.reposition(target);
+                return;
+            }
+            self.session = target
+                .map(|target| Session::with_extra(target, prefs, self.options.extra, preview, now));
             if let Some(session) = &mut self.session
-                && prefs.show_performance()
+                && self.options.extra.enabled(prefs)
                 && !preview
             {
                 session
@@ -386,6 +446,7 @@ impl VoiceFade {
 struct Session {
     target: Target,
     prefs: OverlayPreferences,
+    extra: Extra,
     preview: bool,
     display: Option<Display>,
     last_voice: Option<Voice>,
@@ -397,9 +458,35 @@ struct Session {
 }
 
 impl Session {
+    fn reposition(&mut self, target: Target) {
+        self.target = target;
+        if let Some(display) = &mut self.display
+            && display.reposition(target)
+        {
+            return;
+        }
+        self.display = None;
+        self.voice_dirty = true;
+        self.last_voice = None;
+        self.messages_dirty = !self.messages.is_empty();
+        self.performance.dirty = self.extra.enabled(self.prefs);
+    }
+
+    #[cfg(test)]
     fn new(target: Target, prefs: OverlayPreferences, preview: bool, now: Instant) -> Self {
+        Self::with_extra(target, prefs, Extra::default(), preview, now)
+    }
+
+    fn with_extra(
+        target: Target,
+        prefs: OverlayPreferences,
+        extra: Extra,
+        preview: bool,
+        now: Instant,
+    ) -> Self {
         let mut session = Self {
             target,
+            extra,
             prefs,
             preview,
             display: None,
@@ -408,7 +495,7 @@ impl Session {
             voice_dirty: true,
             messages: Vec::new(),
             messages_dirty: false,
-            performance: performance::Panel::new(prefs, preview),
+            performance: performance::Panel::with_extra(prefs, extra, preview),
         };
         if preview && prefs.messages {
             session.push(
@@ -472,7 +559,7 @@ impl Session {
         if self.display.is_none()
             && (self.last_voice.is_some() || !self.messages.is_empty() || self.performance.dirty)
         {
-            self.display = Some(Display::new(self.target, self.prefs)?);
+            self.display = Some(Display::new(self.target, self.prefs, self.extra)?);
         }
         if let Some(display) = &mut self.display {
             display.set_transparency(self.prefs.background_transparency);
@@ -492,7 +579,7 @@ impl Session {
                 display.scroll(self.performance.offset(), self.performance.sample.preview)?;
             }
         }
-        if self.messages.is_empty() && !self.prefs.voice && !self.prefs.show_performance() {
+        if self.messages.is_empty() && !self.prefs.voice && !self.extra.enabled(self.prefs) {
             self.display = None;
         }
         self.messages_dirty = false;

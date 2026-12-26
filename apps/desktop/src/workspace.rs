@@ -175,6 +175,7 @@ pub struct PrivateChat {
 }
 
 pub struct PendingText {
+    pub queued_at: std::time::Instant,
     pub channel: Option<ChannelId>,
     pub direct: Option<MemberId>,
     pub offline: bool,
@@ -248,7 +249,7 @@ pub struct Workspace {
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) updates: crate::updates::Updates,
     pub(crate) files: crate::files::Files,
-    store: ProfileStore,
+    pub(crate) store: ProfileStore,
     pub profile: Profile,
     pub server_passwords: BTreeMap<String, String>,
     nickname: String,
@@ -273,7 +274,7 @@ pub struct Workspace {
     settings_return: Panel,
     pub settings_page: SettingsPage,
     pub settings: SettingsControls,
-    pub(crate) page_transition: crate::view::PageTransition,
+    pub(crate) page_transition: crate::motion::PageTransition,
     pub(crate) motion: crate::view::UiMotion,
     pub(crate) audio_hover: crate::view::AudioHover,
     pub(crate) channel_drop: Option<crate::community::ChannelDropZone>,
@@ -357,6 +358,7 @@ impl Workspace {
         identity: Identity,
         audio: Audio,
     ) -> Self {
+        cx.set_reduce_motion(!profile.preferences.page_animations);
         let default_addr = format!("127.0.0.1:{}", pigeon_protocol::DEFAULT_PORT);
         let addr = if profile.address.is_empty() {
             &default_addr
@@ -463,7 +465,15 @@ impl Workspace {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
         }
-        let settings = SettingsControls::new(window, cx, &profile.preferences);
+        #[cfg(windows)]
+        let overlay = crate::overlay::Overlay::load(&store, profile.preferences.overlay);
+        let settings = SettingsControls::new(
+            window,
+            cx,
+            &profile.preferences,
+            #[cfg(windows)]
+            overlay.options.scale,
+        );
         let sidebar = cx.new(|_| ResizableState::default());
         cx.subscribe(&sidebar, |this, sidebar, _: &ResizablePanelEvent, cx| {
             if let Some(width) = sidebar.read(cx).sizes().first() {
@@ -564,6 +574,19 @@ impl Workspace {
         let executor = cx.background_executor().clone();
         let root_focus = cx.focus_handle();
         root_focus.focus(window, cx);
+        // Page changes can unmount the focused composer or settings field.
+        // Keep shortcuts on the nearest surviving workspace ancestor. Dialogs
+        // and popups outside this tree manage their own focus transitions.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if let Some(target) = window.focus_lost_restore_target(cx)
+                && (target == this.root_focus || this.root_focus.contains(&target, window))
+                && !window.has_active_dialog(cx)
+            {
+                target.focus(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let main_window = window.window_handle();
         let weak_close = cx.weak_entity();
         cx.on_window_closed(move |cx, closed_id| {
@@ -642,7 +665,11 @@ impl Workspace {
                         this.overlay.prepare(
                             this.profile.preferences.overlay,
                             (this.snapshot.is_some()
-                                || this.profile.preferences.overlay.show_performance())
+                                || this
+                                    .overlay
+                                    .options
+                                    .extra
+                                    .enabled(this.profile.preferences.overlay))
                                 && !window_active,
                             control_waiting,
                         );
@@ -706,7 +733,7 @@ impl Workspace {
             #[cfg(windows)]
             sharing_mode_restore: None,
             #[cfg(windows)]
-            overlay: Default::default(),
+            overlay,
             link: None,
             dial: SessionOptions::default(),
             dial_used_saved_password: false,
@@ -812,10 +839,7 @@ impl Workspace {
         {
             self.flush_window_bounds();
         }
-        if self.new_below > 0
-            && self.panel == Panel::Chat
-            && (self.scrolling.is_following_bottom("messages")
-                || self.scroll.max_offset().y + self.scroll.offset().y <= px(2.))
+        if self.new_below > 0 && self.panel == Panel::Chat && self.scrolling.at_bottom(&self.scroll)
         {
             self.new_below = 0;
             changed = true;
@@ -1337,9 +1361,17 @@ impl Workspace {
         if first_page {
             log.clear();
         }
-        self.history_more.insert(channel, more);
+        let previous_len = log.len();
+        let had_older = self.history_more.insert(channel, more).unwrap_or(false);
         for message in messages {
             log.entry(message.id).or_insert(message);
+        }
+        if !first_page && log.len() > previous_len && self.panel == Panel::Chat {
+            // Keep the previous reading boundary in view when a page is
+            // prepended. Account for the disappearing "load earlier" row.
+            let delta = log.len() - previous_len + usize::from(more);
+            self.scrolling
+                .prepend(&self.scroll, delta.saturating_sub(usize::from(had_older)));
         }
         if self.messages.len() > 16 {
             let voice_room = self.current_room();
@@ -1455,7 +1487,7 @@ impl Workspace {
                 };
                 // Drop any matching optimistic bubble immediately so the confirmed
                 // message never renders alongside the pending bubble for a frame.
-                self.pending.remove(&message.client_id);
+                let confirmed = self.pending.remove(&message.client_id).is_some();
                 let is_text_channel = state
                     .channels
                     .iter()
@@ -1528,10 +1560,6 @@ impl Workspace {
                 if let Some(msg) = voice_to_cache {
                     self.save_voice_entry(room, crate::cache::VoiceLogEntry::Message(msg));
                 }
-                if fresh {
-                    self.motion
-                        .note_live_message(client_id, self.profile.preferences.page_animations);
-                }
                 if mention {
                     if is_text_channel {
                         self.last_text_sound_id.insert(room, message_id);
@@ -1544,7 +1572,7 @@ impl Workspace {
                     }
                 }
                 if newest && self.private_active.is_none() && self.selected == Some(room) {
-                    self.incoming_line();
+                    self.receive_post(client_id, confirmed);
                 }
             }
             ServerFrame::MessageRecalled {
@@ -1586,7 +1614,7 @@ impl Workspace {
                 }
             }
             ServerFrame::Direct { message } => {
-                self.pending.remove(&message.id);
+                let confirmed = self.pending.remove(&message.id).is_some();
                 let local = self
                     .snapshot
                     .as_ref()
@@ -1610,8 +1638,6 @@ impl Workspace {
                 if !chat.messages.iter().any(|entry| entry.id == message.id) {
                     let message_id = message.id;
                     chat.messages.push(message);
-                    self.motion
-                        .note_live_message(message_id, self.profile.preferences.page_animations);
                     if chat.messages.len() > 500 {
                         let old = chat.messages.remove(0);
                         self.private_delivered.remove(&old.id);
@@ -1623,7 +1649,7 @@ impl Workspace {
                         }
                     }
                     if visible {
-                        self.incoming_line();
+                        self.receive_post(message_id, confirmed);
                     }
                 }
             }
@@ -2881,24 +2907,37 @@ impl Workspace {
 
     pub fn jump_to_bottom(&mut self) {
         self.new_below = 0;
-        self.scrolling.cancel("messages");
-        self.scroll.scroll_to_bottom();
+        self.scrolling.scroll_to_bottom(&self.scroll, false);
     }
 
     pub fn smooth_jump_to_bottom(&mut self) {
         self.new_below = 0;
-        if self.profile.preferences.page_animations {
-            self.scrolling.scroll_to_bottom("messages", &self.scroll);
-        } else {
-            self.scrolling.cancel("messages");
-            self.scroll.scroll_to_bottom();
+        self.scrolling
+            .scroll_to_bottom(&self.scroll, self.profile.preferences.page_animations);
+    }
+
+    pub(crate) fn receive_post(&mut self, id: Uuid, confirmed: bool) {
+        // An optimistic row already entered on send. Its receipt may change
+        // height, but must never count as new or pull a reader back down.
+        if confirmed {
+            self.follow_reflow();
+            return;
+        }
+        if self.panel == Panel::Chat && self.scrolling.at_bottom(&self.scroll) {
+            self.motion
+                .note_live_message(id, self.profile.preferences.page_animations);
+        }
+        self.incoming_line();
+    }
+
+    pub(crate) fn follow_reflow(&mut self) {
+        if self.scrolling.at_bottom(&self.scroll) {
+            self.smooth_jump_to_bottom();
         }
     }
 
     pub(crate) fn incoming_line(&mut self) {
-        if self.scrolling.is_following_bottom("messages")
-            || self.scroll.max_offset().y + self.scroll.offset().y <= px(36.)
-        {
+        if self.scrolling.at_bottom(&self.scroll) {
             self.smooth_jump_to_bottom();
         } else {
             self.new_below += 1;
@@ -3234,6 +3273,8 @@ impl Workspace {
     }
 
     pub fn select_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut App) {
+        let same_chat =
+            self.panel == Panel::Chat && self.private_active.is_none() && self.selected == Some(id);
         let previous = self.chat_key();
         let old = self.text_room();
         self.join_error = None;
@@ -3244,7 +3285,11 @@ impl Workspace {
         }
         self.panel = Panel::Chat;
         self.switch_draft(previous, window, cx);
-        self.jump_to_bottom();
+        if same_chat {
+            self.smooth_jump_to_bottom();
+        } else {
+            self.jump_to_bottom();
+        }
     }
 
     pub fn show_member(&mut self, member: String, cx: &mut Context<Self>) {
@@ -3706,7 +3751,7 @@ impl Workspace {
         }
     }
 
-    pub fn jump_to_message(&mut self, channel: ChannelId, message_id: i64) {
+    pub fn jump_to_message(&mut self, channel: ChannelId, message_id: i64, cx: &mut Context<Self>) {
         let Some(log) = self.messages.get(&channel) else {
             return;
         };
@@ -3716,6 +3761,18 @@ impl Workspace {
         };
         self.highlight_rev += 1;
         self.highlight_message = Some((channel, message_id, self.highlight_rev));
+        let revision = self.highlight_rev;
+        let timer = cx.background_executor().timer(Duration::from_millis(1100));
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.highlight_rev == revision {
+                    this.highlight_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         // Compute item index in message_list so ScrollHandle scrolls it into view.
         let mut prefix = 0usize;
         let is_text = self.text_room() == Some(channel);
@@ -3739,9 +3796,12 @@ impl Workspace {
             }
         }
         let file_before = self.chat_file_count_before(target_at);
-        self.scrolling.cancel("messages");
-        self.scroll
-            .scroll_to_item(prefix + before_count + file_before);
+        let index = prefix + before_count + file_before;
+        self.scrolling.reveal(
+            &self.scroll,
+            index,
+            self.profile.preferences.page_animations,
+        );
     }
 
     pub fn send_text(&mut self, window: &mut Window, cx: &mut App) {
@@ -3825,6 +3885,7 @@ impl Workspace {
             self.pending.insert(
                 id,
                 PendingText {
+                    queued_at: std::time::Instant::now(),
                     channel,
                     direct,
                     offline,
@@ -4296,6 +4357,7 @@ mod mail_tests {
                 ws.pending.insert(
                     id,
                     PendingText {
+                        queued_at: std::time::Instant::now(),
                         channel: None,
                         direct: Some("bob".into()),
                         offline: true,

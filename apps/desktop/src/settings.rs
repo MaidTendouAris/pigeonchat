@@ -93,7 +93,7 @@ impl SettingsPage {
             Self::Notifications => crate::i18n::tr("控制各类通话和消息事件的提示音开关与音量。"),
             Self::Hotkeys => crate::i18n::tr("自定义按键说话快捷键，并查看常用窗口操作。"),
             #[cfg(windows)]
-            Self::Overlay => crate::i18n::tr("配置全屏应用中的性能监视、语音状态与消息提醒。"),
+            Self::Overlay => crate::i18n::tr("设置窗口化与全屏游戏中的性能监视、语音和消息。"),
             Self::Appearance => crate::i18n::tr("调整界面密度、动效和侧边栏宽度。"),
             Self::Connections => {
                 crate::i18n::tr("管理服务器书签、自动重连与密码保存偏好，以及已信任证书。")
@@ -136,6 +136,8 @@ pub struct SettingsControls {
     threshold: Entity<SliderState>,
     #[cfg(windows)]
     transparency: Entity<SliderState>,
+    #[cfg(windows)]
+    overlay_size: Entity<SliderState>,
     bookmark_name: Entity<InputState>,
     bookmark_address: Entity<InputState>,
     bookmark_nickname: Entity<InputState>,
@@ -173,7 +175,12 @@ impl SettingsControls {
         &self.application_volume
     }
 
-    pub fn new(window: &mut Window, cx: &mut Context<Workspace>, prefs: &Preferences) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+        prefs: &Preferences,
+        #[cfg(windows)] overlay_scale: u8,
+    ) -> Self {
         let bookmark_name = field(window, cx, crate::i18n::tr("例如 周末小队"), "", false);
         let bookmark_address = field(window, cx, crate::i18n::tr("域名或 IP:端口"), "", false);
         let bookmark_nickname = field(window, cx, crate::i18n::tr("留空时使用默认昵称"), "", false);
@@ -235,7 +242,9 @@ impl SettingsControls {
         .detach();
         Self {
             #[cfg(windows)]
-            transparency: overlay_slider(cx, prefs.overlay.background_transparency),
+            transparency: overlay_slider(cx, prefs.overlay.background_transparency, false),
+            #[cfg(windows)]
+            overlay_size: overlay_slider(cx, overlay_scale, true),
             gain: audio_slider(
                 cx,
                 AudioSlider::Gain,
@@ -295,24 +304,32 @@ impl SettingsControls {
 }
 
 #[cfg(windows)]
-fn overlay_slider(cx: &mut Context<Workspace>, value: u8) -> Entity<SliderState> {
+fn overlay_slider(cx: &mut Context<Workspace>, value: u8, size: bool) -> Entity<SliderState> {
     let state = cx.new(|_| {
         SliderState::new()
-            .min(0.)
-            .max(100.)
+            .min(if size { 60. } else { 0. })
+            .max(if size { 200. } else { 100. })
             .step(5.)
             .default_value(f32::from(value))
     });
-    cx.subscribe(&state, |this, _, event, cx| {
+    cx.subscribe(&state, move |this, _, event, cx| {
         let (value, release) = match event {
             SliderEvent::Change(value) => (value.start(), false),
             SliderEvent::Release(value) => (value.start(), true),
         };
-        let transparency = value.round() as u8;
-        this.profile.preferences.overlay.background_transparency = transparency;
-        this.overlay.adjust_preview(transparency);
-        if release {
-            this.persist();
+        let percent = value.round() as u8;
+        if size {
+            this.overlay.options.scale = percent.clamp(60, 200);
+            this.overlay.resize_preview();
+            if release {
+                this.save_overlay_options();
+            }
+        } else {
+            this.profile.preferences.overlay.background_transparency = percent;
+            this.overlay.adjust_preview(percent);
+            if release {
+                this.persist();
+            }
         }
         cx.notify();
     })
@@ -1163,7 +1180,9 @@ impl Workspace {
 
     #[cfg(windows)]
     fn overlay_settings(&self, cx: &Context<Self>) -> Div {
+        use crate::overlay::options::Detection;
         use pigeon_client::OverlayPreferences;
+        let options = &self.overlay.options;
         let prefs = self.profile.preferences.overlay;
         let toggle = |id: &'static str,
                       label: &'static str,
@@ -1188,6 +1207,9 @@ impl Workspace {
                         .disabled(!enabled)
                         .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                             *field(&mut this.profile.preferences.overlay) = *checked;
+                            if id == "overlay-performance" {
+                                this.save_overlay_options();
+                            }
                             this.overlay
                                 .settings_changed(this.profile.preferences.overlay);
                             this.persist();
@@ -1198,12 +1220,12 @@ impl Workspace {
         column()
             .gap_4()
             .child(
-                group(crate::i18n::tr("全屏应用"))
+                group(crate::i18n::tr("游戏识别与外观"))
                     .child(toggle(
                         "overlay-enabled",
                         crate::i18n::tr("启用游戏内覆盖"),
                         crate::i18n::tr(
-                            "跟随前台全屏应用，鼠标操作可穿透。语音和消息需连接服务器。",
+                            "跟随前台游戏，鼠标可穿透。语音和消息需要连接服务器。",
                         ),
                         true,
                         |p| &mut p.enabled,
@@ -1212,7 +1234,34 @@ impl Workspace {
                         crate::i18n::tr("背景透明度"),
                         format!("{}%", prefs.background_transparency),
                         &self.settings.transparency,
-                    ))
+                    ).id("overlay-transparency"))
+                    .child(level_control(crate::i18n::tr("覆盖大小"), format!("{}%", options.scale), &self.settings.overlay_size).id("overlay-size"))
+                    .child(row().gap_2().flex_wrap().children([
+                        (Detection::Automatic, crate::i18n::tr("自动识别")),
+                        (Detection::Fullscreen, crate::i18n::tr("仅全屏")),
+                        (Detection::Registered, crate::i18n::tr("仅指定程序")),
+                    ].into_iter().enumerate().map(|(i, (mode, label))| {
+                        action(("overlay-detection", i), label, if options.detection == mode { Look::Soft } else { Look::Outline }, cx, move |this, _, _| {
+                            this.overlay.options.detection = mode;
+                            this.save_overlay_options();
+                        }).small()
+                    })))
+                    .child(secondary(match options.detection {
+                        Detection::Automatic => crate::i18n::tr("识别全屏应用和常见窗口化游戏。漏识别时可添加游戏主程序。"),
+                        Detection::Fullscreen => crate::i18n::tr("仅跟随铺满显示器的前台应用，包括视频和浏览器。"),
+                        Detection::Registered => crate::i18n::tr("只在下方程序位于前台时显示，包括窗口和全屏模式。"),
+                    }))
+                    .when(options.detection != Detection::Fullscreen, |group| group
+                        .child(row().gap_2().child(action("overlay-add-game", crate::i18n::tr("添加游戏程序"), Look::Outline, cx, |this, _, cx| this.add_overlay_game(cx)).small()))
+                        .children(options.games.iter().enumerate().map(|(index, path)| {
+                            row().gap_2().child(div().flex_1().min_w_0().truncate().child(path.to_string_lossy().into_owned()))
+                            .child(action(("overlay-remove", index), crate::i18n::tr("移除"), Look::Outline, cx, move |this, _, _| {
+                                if index < this.overlay.options.games.len() {
+                                    this.overlay.options.games.remove(index);
+                                    this.save_overlay_options();
+                                }
+                            }).small())
+                        })))
                     .child(
                         row()
                             .gap_3()
@@ -1229,11 +1278,11 @@ impl Workspace {
                                     |this, _, _| this.overlay.preview(),
                                 )
                                 .disabled(
-                                    !prefs.voice && !prefs.messages && !prefs.show_performance(),
+                                    !prefs.voice && !prefs.messages && !options.extra.enabled(prefs),
                                 ),
                             )
                             .child(secondary(crate::i18n::tr(
-                                "预览使用示例数据。背景调到 100% 时全透明。",
+                                "预览使用示例数据。小窗口会自动缩小覆盖层。",
                             ))),
                     ),
             )
@@ -1246,7 +1295,24 @@ impl Workspace {
                         prefs.enabled,
                         |p| &mut p.performance,
                     ))
-                    .children(prefs.performance.then(|| self.monitor_settings(cx))),
+                    .children(prefs.performance.then(|| self.monitor_settings(cx)))
+                    .children(prefs.performance.then(|| {
+                        row().gap_2().flex_wrap()
+                            .child(action("overlay-check", if self.overlay.checking_sensors {
+                                crate::i18n::tr("正在读取…")
+                            } else {crate::i18n::tr("检测本机传感器")}, Look::Outline, cx,
+                                |this, _, cx| this.check_overlay_sensors(cx))
+                                .small().disabled(self.overlay.checking_sensors))
+                            .children(self.overlay.readings.clone().map(secondary))
+                    }))
+                    .children(prefs.performance.then(|| {
+                        if crate::overlay::permissions::elevated() {
+                            secondary(crate::i18n::tr("当前以管理员身份运行。")).into_any_element()
+                        } else {
+                            column().gap_2().child(secondary(crate::i18n::tr("当前使用普通权限。若帧率提示无权限或无法读取部分传感器，可按需申请管理员权限。")))
+                                .child(row().child(action("overlay-elevate", crate::i18n::tr("以管理员身份重启"), Look::Outline, cx, |this, w, cx| this.confirm_overlay_restart(w, cx)).small())).into_any_element()
+                        }
+                    })),
             )
             .child(
                 group(crate::i18n::tr("语音与消息"))
@@ -1304,6 +1370,25 @@ impl Workspace {
                             this.overlay
                                 .settings_changed(this.profile.preferences.overlay);
                             this.persist();
+                            cx.notify();
+                        })),
+                )
+            };
+        let extra =
+            |id: &'static str,
+             label: &'static str,
+             field: fn(&mut crate::overlay::options::Extra) -> &mut bool| {
+                let mut current = self.overlay.options.extra;
+                div().w(px(130.)).child(
+                    Checkbox::new(id)
+                        .checked(*field(&mut current))
+                        .label(label)
+                        .disabled(!prefs.enabled)
+                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                            *field(&mut this.overlay.options.extra) = *checked;
+                            this.overlay
+                                .settings_changed(this.profile.preferences.overlay);
+                            this.save_overlay_options();
                             cx.notify();
                         })),
                 )
@@ -1392,8 +1477,27 @@ impl Workspace {
                         &mut m.loss
                     })),
             )
+            .child(secondary(crate::i18n::tr("温度、频率与功耗")))
+            .child(options()
+                .child(extra("overlay-cpu-temp", crate::i18n::tr("CPU 温度"), |m| &mut m.cpu_temp))
+                .child(extra("overlay-gpu-temp", crate::i18n::tr("GPU 温度"), |m| &mut m.gpu_temp))
+                .child(extra("overlay-cpu-frequency", crate::i18n::tr("CPU 频率"), |m| &mut m.cpu_frequency))
+                .child(extra("overlay-gpu-frequency", crate::i18n::tr("GPU 频率"), |m| &mut m.gpu_frequency))
+                .child(extra("overlay-cpu-power", crate::i18n::tr("CPU 功耗"), |m| &mut m.cpu_power))
+                .child(extra("overlay-gpu-power", crate::i18n::tr("GPU 功耗"), |m| &mut m.gpu_power))
+                .child(extra("overlay-vram-frequency", crate::i18n::tr("显存频率"), |m| &mut m.vram_frequency))
+                .child(extra("overlay-gpu-fan", crate::i18n::tr("GPU 风扇"), |m| &mut m.gpu_fan))
+            )
+            .child(secondary(crate::i18n::tr("前台游戏进程")))
+            .child(options()
+                .child(extra("overlay-game-cpu", crate::i18n::tr("游戏 CPU"), |m| &mut m.game_cpu))
+                .child(extra("overlay-game-gpu", crate::i18n::tr("游戏 GPU"), |m| &mut m.game_gpu))
+                .child(extra("overlay-game-ram", crate::i18n::tr("游戏内存"), |m| &mut m.game_ram))
+                .child(extra("overlay-game-vram", crate::i18n::tr("游戏显存"), |m| &mut m.game_vram))
+            )
+            .child(secondary(crate::i18n::tr("CPU 温度与功耗支持 HWiNFO 共享内存、LibreHardwareMonitor 和 OpenHardwareMonitor。部分华硕电脑还支持直接读取 CPU 温度。缺少读数时显示 —。")))
             .children(
-                (!prefs.metrics.any())
+                (!self.overlay.options.extra.enabled(prefs))
                     .then(|| secondary(crate::i18n::tr("未选择指标，性能面板已隐藏。"))),
             )
             .children(prefs.metrics.frames().then(|| {
@@ -1472,7 +1576,7 @@ impl Workspace {
                             .gap_1()
                             .child(crate::i18n::tr("界面过渡与交互动效"))
                             .child(secondary(
-                                crate::i18n::tr("切换页面、加入频道、调节音量及开关麦克风等常用操作时展示柔和动效。"),
+                                crate::i18n::tr("平滑滚动消息和列表，切换页面、收发消息和操作语音控件时显示动效。关闭后立即切换。"),
                             )),
                     )
                     .child(
@@ -1481,6 +1585,7 @@ impl Workspace {
                             .checked(prefs.page_animations)
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.profile.preferences.page_animations = *checked;
+                                cx.set_reduce_motion(!*checked);
                                 this.persist();
                                 cx.notify();
                             })),

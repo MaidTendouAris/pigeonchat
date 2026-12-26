@@ -2,6 +2,112 @@ use super::*;
 use crate::overlay::{FADE_IN, FADE_OUT, IDLE_HOLD, Session, Speaker};
 use std::time::Instant;
 
+// Run this test alone in Release. Measure CPU time of the HUD process,
+// excluding the D3D11 producer. No user's game or desktop capture is needed.
+#[test]
+#[ignore = "shows a live monitor and requires D3D11 and ETW"]
+fn live_overlay_budget() -> Result<()> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    use windows::Win32::{Foundation::FILETIME, System::Threading::*};
+    let cpu = || -> Result<f64> {
+        let [mut created, mut exited, mut k, mut u] = [FILETIME::default(); 4];
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut k,
+                &mut u,
+            )?;
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Ok((ticks(k) + ticks(u)) as f64 / 10_000_000.)
+    };
+    let mut child = Command::new(std::env::current_exe()?)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args(["live_present_stats", "--ignored", "--nocapture"])
+        .env("PIGEONCHAT_DXGI_TEST_CHILD", "1")
+        .env("PIGEONCHAT_DXGI_BUDGET", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let prefs = OverlayPreferences {
+        performance: true,
+        voice: false,
+        messages: false,
+        ..Default::default()
+    };
+    let extra = Extra {
+        cpu_temp: true,
+        gpu_temp: true,
+        cpu_frequency: true,
+        gpu_frequency: true,
+        cpu_power: true,
+        gpu_power: true,
+        vram_frequency: true,
+        gpu_fan: true,
+        game_cpu: true,
+        game_gpu: true,
+        game_ram: true,
+        game_vram: true,
+    };
+    let mut sampler = None;
+    let mut session = Session::with_extra(
+        Target {
+            pid: child.id(),
+            dpi: 96,
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 1024,
+                bottom: 768,
+            },
+            ..Default::default()
+        },
+        prefs,
+        extra,
+        false,
+        Instant::now(),
+    );
+    session.performance.connect(&mut sampler, child.id());
+    drop(child.stdin.take());
+    let started = Instant::now();
+    let mut baseline = None;
+    let mut saw_live = false;
+    let mut largest = 0;
+    let mut updates = 0;
+    while child.try_wait()?.is_none() {
+        let now = Instant::now();
+        if started.elapsed() > Duration::from_secs(2) && baseline.is_none() {
+            baseline = Some((now, cpu()?));
+        }
+        session.performance.update(None);
+        session.present(None)?;
+        if let Frames::Live(t) = session.performance.sample.frames {
+            saw_live = true;
+            largest = largest.max(t.graph.peaks.iter().copied().max().unwrap());
+        }
+        updates += 1;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let (start, first) = baseline.expect("worker must run longer than warm-up");
+    let elapsed = start.elapsed().as_secs_f64();
+    let cost = cpu()? - first;
+    eprintln!(
+        "HUD incl. trace, sensors, layered display: {cost:.4}s CPU in {elapsed:.2}s, {:.2}% of one core. {updates} ticks, {:?}",
+        100. * cost / elapsed,
+        session.performance.sample.load
+    );
+    assert!(saw_live && largest == 255);
+    assert!(session.performance.sample.load.cpu.is_some());
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
 #[test]
 fn fullscreen_is_client_sized_and_positions_follow_scaled_secondary_monitor() {
     let screen = RECT {
@@ -66,14 +172,8 @@ fn fullscreen_is_client_sized_and_positions_follow_scaled_secondary_monitor() {
 }
 
 fn pixels(canvas: &Canvas) -> Vec<u8> {
-    let mut bytes = vec![
-        0;
-        (canvas.target.px(MESSAGE_WIDTH)
-            * canvas
-                .target
-                .px((62 + GAP) * crate::overlay::MAX_MESSAGES as i32)
-            * 4) as usize
-    ];
+    let mut bytes =
+        vec![0; (canvas.target.px(MESSAGE_WIDTH) * canvas.target.px(CANVAS_HEIGHT) * 4) as usize];
     let len = bytes.len() as i32;
     unsafe {
         let _ = GdiFlush();
@@ -233,6 +333,97 @@ fn scaled_preview_loops_without_repainting_text() -> Result<()> {
 }
 
 #[test]
+fn complete_layout_is_bounded_and_scales_with_window_and_dpi() -> Result<()> {
+    let extra = Extra {
+        cpu_temp: true,
+        gpu_temp: true,
+        cpu_frequency: true,
+        gpu_frequency: true,
+        cpu_power: true,
+        gpu_power: true,
+        vram_frequency: true,
+        gpu_fan: true,
+        game_cpu: true,
+        game_gpu: true,
+        game_ram: true,
+        game_vram: true,
+    };
+    let mut monitor = Monitor::with_extra(Default::default(), extra);
+    assert!(monitor.width <= MESSAGE_WIDTH && monitor.height <= CANVAS_HEIGHT);
+    for dpi in [58, 96, 120, 144, 192] {
+        let canvas = Canvas::new(Target {
+            dpi,
+            ..Default::default()
+        })?;
+        monitor = Monitor::with_extra(Default::default(), extra);
+        monitor.paint(&canvas, &Sample::example(), 0)?;
+        save_bitmap(
+            &canvas,
+            &format!("all-{dpi}.png"),
+            monitor.width,
+            monitor.height,
+        )?;
+        let mut stalled = Sample::example();
+        stalled.preview = false;
+        monitor.paint(&canvas, &stalled, 4_000_000)?;
+        save_bitmap(
+            &canvas,
+            &format!("stall-{dpi}.png"),
+            monitor.width,
+            monitor.height,
+        )?;
+    }
+    for (w, h) in [(640, 360), (800, 600), (1920, 1080), (3840, 2160)] {
+        let target = Target {
+            dpi: 144,
+            bounds: RECT {
+                left: -w,
+                top: 0,
+                right: 0,
+                bottom: h,
+            },
+            ..Default::default()
+        };
+        for position in [
+            OverlayPosition::TopLeft,
+            OverlayPosition::TopRight,
+            OverlayPosition::BottomLeft,
+            OverlayPosition::BottomRight,
+        ] {
+            let prefs = OverlayPreferences {
+                performance: true,
+                position,
+                ..Default::default()
+            };
+            let opts = Options {
+                extra,
+                scale: 200,
+                ..Default::default()
+            };
+            let fit = target.fitted(&opts, prefs, &mut Probe::default()).unwrap();
+            for (corner, width, height) in [
+                (Corner::Voice, VOICE_WIDTH, MAX_VOICE_HEIGHT),
+                (Corner::Performance, monitor.width, monitor.height),
+                (Corner::Messages, MESSAGE_WIDTH, 198),
+            ] {
+                let size = SIZE {
+                    cx: fit.px(width),
+                    cy: fit.px(height),
+                };
+                let origin = fit.position(size, corner, position, monitor.height);
+                assert!(
+                    origin.x >= -w
+                        && origin.y >= 0
+                        && origin.x + size.cx <= 0
+                        && origin.y + size.cy <= h
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn software_surface_preserves_alpha_and_draws_cjk_text() -> Result<()> {
     let canvas = Canvas::new(Target {
         dpi: 144,
@@ -287,6 +478,20 @@ fn live_windows_preserve_focus_and_hit_testing() -> Result<()> {
             SWP_NOACTIVATE | SWP_NOZORDER,
         )?;
         assert!(Target::inspect(fixture.0, false).is_none());
+        let options = Options {
+            detection: crate::overlay::options::Detection::Registered,
+            games: vec![std::env::current_exe()?],
+            ..Default::default()
+        };
+        let windowed = Target::inspect_with(
+            fixture.0,
+            std::process::id(),
+            false,
+            &mut Probe::default(),
+            &options,
+        )
+        .expect("registered windowed executable");
+        assert_eq!(windowed.bounds.bottom - windowed.bounds.top, height - 48);
         let foreground = GetForegroundWindow();
         let voice_point = POINT {
             x: target.px(34),
@@ -342,9 +547,11 @@ fn live_windows_preserve_focus_and_hit_testing() -> Result<()> {
         session.present(None)?;
         let panel = Monitor::new(prefs.metrics);
         save_sample(&session, "performance.png", panel.width, panel.height)?;
+        let idle = Instant::now();
         for _ in 0..10_000 {
-            session.present(None)?;
+            session.present_at(None, idle)?;
         }
+        eprintln!("10,000 idle overlay updates: {:?}", idle.elapsed());
         let display = session.display.as_ref().unwrap();
         assert_eq!(
             display.canvas.draws.get(),
@@ -388,6 +595,31 @@ fn live_windows_preserve_focus_and_hit_testing() -> Result<()> {
         }
         assert_eq!(GetForegroundWindow(), foreground);
         assert_eq!(under, hit_test());
+        let display = session.display.as_mut().unwrap();
+        let before_draws = display.canvas.draws.get();
+        let start = Instant::now();
+        for i in 1..=300 {
+            display.scroll((i * 16_000) % 4_800_000, true)?;
+        }
+        let _ = GdiFlush();
+        eprintln!(
+            "300 plot steps incl. layered window updates: {:?}, mean {:?}/step",
+            start.elapsed(),
+            start.elapsed() / 300
+        );
+        assert_eq!(display.canvas.draws.get(), before_draws);
+        let moved = Target {
+            bounds: RECT {
+                left: 12,
+                top: 12,
+                right: width - 12,
+                bottom: height - 12,
+            },
+            ..target
+        };
+        assert!(display.reposition(moved));
+        assert_eq!(display.stats.as_ref().unwrap().0, handles[2]);
+        assert!(display.reposition(target));
         let mut before = RECT::default();
         GetWindowRect(handles[2], &mut before)?;
         session.performance.sample.frames = Frames::NoPresents;

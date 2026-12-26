@@ -535,6 +535,7 @@ fn nested_channels_and_quick_settings_work_at_minimum_window_size(cx: &mut TestA
         window.click(("settings-page", SettingsPage::Appearance as usize), cx);
         window.click("page-animations", cx);
         assert!(!model.read(cx).profile.preferences.page_animations);
+        assert!(cx.reduce_motion());
         window.click("settings-back", cx);
         window.render_frame(cx);
         assert!(window.find("output").visible());
@@ -2700,6 +2701,42 @@ fn fresh_server_enters_main_text_channel_without_voice_and_blocks_deleting_last_
     visual.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("current-voice-room").is_none());
+        // Exercise the real send path before the loopback server can settle
+        // the optimistic rows, then verify the confirmed feed below.
+        model.update(cx, |this, cx| {
+            this.profile.preferences.page_animations = true;
+            cx.notify();
+        });
+        let scroll = model.read(cx).scroll.clone();
+        let initial = scroll.offset().y;
+        for suffix in ["first", "second"] {
+            model.update(cx, |this, cx| {
+                this.set_compose(&format!("{} {suffix}", "motion ".repeat(230)), window, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("send", cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(model.read(cx).pending.len(), 2);
+        assert_eq!(scroll.offset().y, initial);
+        assert!(scroll.max_offset().y > px(40.));
+        motion_frame(window, cx, 38);
+        assert!(scroll.offset().y < initial && scroll.offset().y > -scroll.max_offset().y);
+    });
+    wait_until(visual, "text receipts", &|ws| {
+        ws.pending.is_empty()
+            && ws
+                .messages
+                .get(&DEFAULT_TEXT)
+                .is_some_and(|log| log.len() >= 2)
+    });
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        motion_frame(window, cx, 550);
+        let ws = model.read(cx);
+        assert_eq!(ws.scroll.offset().y, -ws.scroll.max_offset().y);
+        assert_eq!(ws.new_below, 0);
         model.update(cx, |this, cx| this.disconnect(window, cx));
     });
 
@@ -3293,7 +3330,6 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
         assert!(handle.max_offset().y > px(200.));
         handle.set_offset(point(px(0.), px(-100.)));
         w.render_frame(cx);
-        model.read(cx).scrolling.sample_message_scroll(0);
         (w.find("message-feed").bounds().center(), handle)
     });
     let step = || ScrollEvent {
@@ -3308,14 +3344,16 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
         "wheel jumped {initial:?}"
     );
     visual.update(|w, cx| {
-        model.read(cx).scrolling.sample_message_scroll(35);
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(35));
         w.simulate_next_frame(cx);
         w.render_frame(cx);
     });
     let middle = scroll.offset().y;
     assert!(middle < initial, "no scroll {middle:?}");
     visual.update(|w, cx| {
-        model.read(cx).scrolling.sample_message_scroll(205);
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(170));
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         assert!(scroll.offset().y < middle);
@@ -3446,7 +3484,7 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
             "scroll should not teleport on frame 0: before={before_offset:?} frame0={offset_frame0:?}"
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(35));
+        cx.background_executor().advance_clock(std::time::Duration::from_millis(35));
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         let offset_mid = scroll.offset().y;
@@ -3455,7 +3493,7 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
             "scroll should ease downward in sync: before={before_offset:?} mid={offset_mid:?}"
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        cx.background_executor().advance_clock(std::time::Duration::from_millis(200));
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         let max_after = scroll.max_offset().y;
@@ -3496,6 +3534,237 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
             scroll.offset().y,
             scroll.max_offset().y
         );
+    });
+}
+
+fn motion_post(id: i64) -> pigeon_protocol::Message {
+    pigeon_protocol::Message {
+        id,
+        channel: 1,
+        client_id: uuid::Uuid::from_u128(id as u128),
+        sender: "remote".into(),
+        name: "Remote".into(),
+        text: format!("A message for the scroll test {id}"),
+        sent_at: id,
+        recalled: false,
+        recalled_by_admin: false,
+        reply: None,
+    }
+}
+
+fn motion_chat(ws: &mut Workspace) {
+    ws.snapshot.as_mut().unwrap().channels[0].channel.text_only = true;
+    ws.selected = Some(1);
+    ws.text_ready = Some(1);
+    ws.focused = true;
+    ws.messages
+        .insert(1, (1..=30).map(|id| (id, motion_post(id))).collect());
+    ws.jump_to_bottom();
+}
+
+fn motion_frame(w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, millis: u64) {
+    cx.background_executor()
+        .advance_clock(std::time::Duration::from_millis(millis));
+    w.simulate_next_frame(cx);
+    w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn removing_a_focused_input_keeps_page_shortcuts_working(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (model, visual, _tmp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(690.)));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        for enabled in [true, false] {
+            model.update(cx, |ws, cx| {
+                ws.profile.preferences.page_animations = enabled;
+                cx.set_reduce_motion(!enabled);
+                cx.notify();
+            });
+            let compose = model.read(cx).fields.compose.read(cx).focus_handle(cx);
+            compose.focus(w, cx);
+            w.render_frame(cx);
+            assert!(compose.is_focused(w));
+            w.press("ctrl-,", cx);
+            w.render_frame(cx);
+            assert!(model.read(cx).panel == Panel::Settings);
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(model.read(cx).panel == Panel::Chat);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn user_scroll_wins_over_receipts_and_jump_button_never_resizes_the_feed(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    use pigeon_protocol::ServerFrame;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    let (position, scroll) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let scroll = model.read(cx).scroll.clone();
+        assert!(scroll.max_offset().y > px(500.));
+        (scroll.bounds().center(), scroll)
+    });
+    let initial = scroll.offset().y;
+    let height = scroll.bounds().size.height;
+    visual.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., 3.)),
+        ..Default::default()
+    });
+    visual.update(|w, cx| {
+        // The wheel target changed, but its first frame hasn't run yet.
+        assert_eq!(initial, scroll.offset().y);
+        model.update(cx, |ws, cx| {
+            ws.control(ServerFrame::Message {
+                message: motion_post(31),
+            });
+            assert_eq!(ws.new_below, 1);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(scroll.bounds().size.height, height);
+        motion_frame(w, cx, 250);
+        assert!(scroll.offset().y > initial);
+        assert!(w.find("jump-latest").visible());
+        let away = scroll.offset().y;
+        w.click("jump-latest", cx);
+        w.render_frame(cx);
+        assert_eq!(scroll.offset().y, away);
+        assert_eq!(scroll.bounds().size.height, height);
+        motion_frame(w, cx, 35);
+        assert!(scroll.offset().y < away);
+        assert!(scroll.offset().y > -scroll.max_offset().y);
+    });
+    let before = scroll.offset().y;
+    visual.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(22.))),
+        ..Default::default()
+    });
+    visual.update(|w, cx| {
+        motion_frame(w, cx, 300);
+        assert!((scroll.offset().y - before - px(22.)).abs() < px(1.));
+        model.update(cx, |ws, cx| {
+            ws.receive_post(uuid::Uuid::new_v4(), true);
+            assert_eq!(ws.new_below, 0);
+            assert!(!ws.scrolling.following());
+            cx.notify();
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn history_prepends_keep_the_reading_boundary_and_hover_actions_local(cx: &mut TestAppContext) {
+    use pigeon_protocol::ServerFrame;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            ws.messages.get_mut(&1).unwrap().retain(|id, _| *id > 10);
+            ws.history_more.insert(1, true);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let scroll = model.read(cx).scroll.clone();
+        scroll.set_offset(Default::default());
+        w.render_frame(cx);
+        let first = w.find(("message-row", 11usize)).bounds();
+        model.update(cx, |ws, cx| {
+            ws.control(ServerFrame::History {
+                channel: 1,
+                messages: (1..=10).map(motion_post).collect(),
+                more: false,
+                before: Some(11),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let after = w.find(("message-row", 11usize)).bounds();
+        assert!((after.top() - first.top()).abs() <= first.size.height);
+        assert!(w.try_find(("msg-quick-copy", 11usize)).is_none());
+        w.hover(("message-row", 11usize), cx);
+        motion_frame(w, cx, 130);
+        assert!(w.find(("msg-quick-copy", 11usize)).visible());
+        assert!(w.try_find(("msg-quick-copy", 12usize)).is_none());
+        assert_eq!(w.find(("message-row", 11usize)).bounds(), after);
+        w.hover(("message-row", 12usize), cx);
+        motion_frame(w, cx, 220);
+        assert!(w.try_find(("msg-quick-copy", 11usize)).is_none());
+        assert!(w.find(("msg-quick-copy", 12usize)).visible());
+    });
+}
+
+#[gpui_kit::test]
+fn live_burst_retargets_quote_centers_and_reduced_motion_settles(cx: &mut TestAppContext) {
+    use pigeon_protocol::ServerFrame;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let scroll = model.read(cx).scroll.clone();
+        let start = scroll.offset().y;
+        for id in 31..=34 {
+            let before = scroll.offset().y;
+            model.update(cx, |ws, cx| {
+                ws.control(ServerFrame::Message {
+                    message: motion_post(id),
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(scroll.offset().y, before);
+            motion_frame(w, cx, 24);
+            assert!(scroll.offset().y < before && scroll.offset().y > -scroll.max_offset().y);
+        }
+        assert!(scroll.offset().y < start - px(40.));
+        motion_frame(w, cx, 350);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(model.read(cx).new_below, 0);
+        model.update(cx, |ws, cx| {
+            ws.emoji = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        model.update(cx, |ws, cx| {
+            ws.jump_to_message(1, 9, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        motion_frame(w, cx, 45);
+        let mid = scroll.offset().y;
+        assert!(mid > -scroll.max_offset().y);
+        motion_frame(w, cx, 500);
+        assert!(scroll.offset().y > mid);
+        let target = w.find(("message-row", 9usize)).bounds();
+        assert!((target.center().y - scroll.bounds().center().y).abs() < px(2.));
+        assert!(w.find("jump-latest").visible());
+        w.click("jump-latest", cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 30);
+        assert!(model.read(cx).scrolling.following());
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(!model.read(cx).scrolling.following());
+        motion_frame(w, cx, 350);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
     });
 }
 

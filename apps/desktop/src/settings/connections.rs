@@ -970,7 +970,7 @@ impl Workspace {
                         .child(
                             column()
                                 .id("bookmark-channel-options")
-                                .overflow_y_scroll()
+                                .smooth_list(self, "bookmark-channel-options", cx)
                                 .max_h(px(180.))
                                 .gap_1()
                                 .child(list_choice(

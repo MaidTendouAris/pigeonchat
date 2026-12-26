@@ -1,233 +1,226 @@
-//! Animate discrete wheel steps and synchronized scroll-to-bottom motion on new messages.
-//! Precision touchpads already deliver per-pixel motion and inertia, so those events keep GPUI's native behavior.
+//! Discrete wheels and programmatic jumps use the frame clock. Precision
+//! touchpads keep their native per-pixel motion and inertia.
 use crate::workspace::Workspace;
 use gpui_kit::*;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// Duration shared between message entrance animation and smooth scroll-to-bottom.
-pub(crate) const MESSAGE_SCROLL_DURATION_MS: u64 = 180;
+type ListKey = (&'static str, usize);
+const CHAT: ListKey = ("messages", 0);
 
 #[derive(Default)]
-pub(crate) struct Scrolling(RefCell<HashMap<(&'static str, usize), Track>>);
+pub(crate) struct Scrolling(RefCell<HashMap<ListKey, Rc<Track>>>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Track {
     handle: ScrollHandle,
-    before: Rc<Cell<Pixels>>,
-    tween: Rc<Cell<Option<Tween>>>,
-    scheduled: Rc<Cell<bool>>,
-    #[cfg(test)]
-    sample_at: Rc<Cell<Option<Duration>>>,
+    before: Cell<Pixels>,
+    glide: Cell<Option<Glide>>,
+    request: Cell<Option<Destination>>,
+    instant: Cell<bool>,
+    scheduled: Cell<bool>,
+    mounted: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TweenMode {
+enum Destination {
     Wheel,
-    FollowBottom {
-        /// True when a newly inserted item hasn't been laid out yet, so `capture`
-        /// should resolve `-max_offset().y` after prepaint on this frame.
-        pending_layout: bool,
-        /// True once the tween has locked onto a moving target after layout.
-        started: bool,
-    },
+    Bottom,
+    Item(usize),
 }
 
 #[derive(Clone, Copy)]
-struct Tween {
-    start: f32,
+struct Glide {
+    goal: Destination,
+    state: SpringState,
     target: f32,
-    last: f32,
     at: Instant,
-    mode: TweenMode,
+    frequency: f32,
 }
 
-impl Tween {
-    fn wheel(current: f32, delta: f32, range: f32, old: Option<Self>) -> Self {
-        let base = old
-            .filter(|t| matches!(t.mode, TweenMode::Wheel) && (t.target - current) * delta > 0.)
-            .map_or(current, |t| t.target);
+impl Glide {
+    fn new(
+        goal: Destination,
+        current: f32,
+        target: f32,
+        previous: Option<Self>,
+        at: Instant,
+    ) -> Self {
+        let distance = target - current;
+        let frequency = match goal {
+            Destination::Wheel => 42.,
+            _ if distance.abs() > 400. => 30.,
+            _ => 36.,
+        };
+        // Carry the speed of a burst through each new layout. Discard opposing
+        // momentum on reversal and limit velocity so the spring cannot overshoot.
+        let velocity = previous
+            .filter(|g| g.goal == goal && (g.state.position - current).abs() <= 1.)
+            .map_or(0., |g| g.state.velocity);
+        let limit = distance * frequency;
+        let velocity = velocity.clamp(limit.min(0.), limit.max(0.));
         Self {
-            start: current,
-            target: (base + delta).clamp(-range, 0.),
-            last: current,
-            at: Instant::now(),
-            mode: TweenMode::Wheel,
-        }
-    }
-
-    fn follow_bottom_pending(current: f32) -> Self {
-        Self {
-            start: current,
-            target: current,
-            last: current,
-            at: Instant::now(),
-            mode: TweenMode::FollowBottom {
-                pending_layout: true,
-                started: false,
+            goal,
+            state: SpringState {
+                position: current,
+                velocity,
             },
+            target,
+            at,
+            frequency,
         }
     }
 
-    fn duration(self) -> Duration {
-        match self.mode {
-            TweenMode::Wheel => Duration::from_millis(160),
-            TweenMode::FollowBottom { .. } => Duration::from_millis(MESSAGE_SCROLL_DURATION_MS),
-        }
+    fn wheel(current: f32, delta: f32, range: f32, old: Option<Self>, at: Instant) -> Self {
+        // Multiple events before the next display frame must not keep
+        // resetting the clock and starving the first visible step.
+        let (base, at) = old
+            .filter(|g| g.goal == Destination::Wheel && (g.target - current) * delta > 0.)
+            .map_or((current, at), |g| (g.target, g.at));
+        Self::new(
+            Destination::Wheel,
+            current,
+            (base + delta).clamp(-range, 0.),
+            old,
+            at,
+        )
     }
 
-    fn position(self, elapsed: Duration) -> f32 {
-        match self.mode {
-            TweenMode::Wheel => {
-                let t = (elapsed.as_secs_f32() / 0.16).min(1.);
-                self.target + (self.start - self.target) * (1. - t).powi(3)
-            }
-            TweenMode::FollowBottom { .. } => {
-                let t =
-                    (elapsed.as_secs_f32() / (MESSAGE_SCROLL_DURATION_MS as f32 / 1000.)).min(1.);
-                // Exact ease_out_quint curve matching `animate_message_bubble`.
-                let eased = 1. - (1. - t).powi(5);
-                self.start + (self.target - self.start) * eased
-            }
+    fn step(&mut self, now: Instant) -> bool {
+        let seconds = now.saturating_duration_since(self.at).as_secs_f32();
+        self.at = now;
+        let f = self.frequency;
+        self.state = SpringConfig::new(f * f, 2. * f, 1.).step(self.state, self.target, seconds);
+        let done = (self.state.position - self.target).abs() < 0.35;
+        if done {
+            self.state.position = self.target;
         }
-    }
-
-    fn is_follow_bottom(self) -> bool {
-        matches!(self.mode, TweenMode::FollowBottom { .. })
+        done
     }
 }
 
 impl Track {
-    fn advance(self, view: EntityId, w: &Window) {
+    fn goal(&self) -> Option<Destination> {
+        self.request
+            .get()
+            .or_else(|| self.glide.get().map(|g| g.goal))
+    }
+
+    fn cancel(&self) {
+        self.request.set(None);
+        self.glide.set(None);
+        self.instant.set(false);
+    }
+
+    fn finish(&self) {
+        match self.goal() {
+            Some(Destination::Bottom) => self.handle.scroll_to_bottom(),
+            Some(Destination::Item(index)) => self.handle.scroll_to_item(index),
+            _ => {}
+        }
+        self.cancel();
+    }
+
+    fn schedule(self: &Rc<Self>, view: EntityId, window: &Window) {
         if self.scheduled.replace(true) {
             return;
         }
-        w.on_next_frame(move |w, cx| {
-            self.scheduled.set(false);
-            let Some(mut tween) = self.tween.get() else {
+        let track = self.clone();
+        window.on_next_frame(move |_, cx| {
+            track.scheduled.set(false);
+            let Some(mut glide) = track.glide.get() else {
                 return;
             };
-            let mut position = self.handle.offset();
-            // A keyboard jump, content relayout or another scroll source wins.
-            if (f32::from(position.y) - tween.last).abs() > 1. {
-                self.tween.set(None);
+            let mut offset = track.handle.offset();
+            if (f32::from(offset.y) - glide.state.position).abs() > 1. {
+                // Another scroll source has taken control.
+                track.cancel();
                 return;
             }
-            let max = f32::from(self.handle.max_offset().y);
-            match tween.mode {
-                TweenMode::Wheel => {
-                    tween.target = tween.target.clamp(-max, 0.);
-                }
-                TweenMode::FollowBottom {
-                    pending_layout: true,
-                    started: false,
-                } => {
-                    // Wait for this frame's layout/capture to resolve the new max_offset.
-                    self.tween.set(Some(tween));
-                    self.advance(view, w);
-                    return;
-                }
-                TweenMode::FollowBottom {
-                    pending_layout: true,
-                    started: true,
-                } => {
-                    // Keep gliding without dropping a frame while `capture` checks
-                    // whether the incoming confirmation changed `max_offset()`.
-                    tween.target = tween.target.clamp(-max, 0.);
-                }
-                TweenMode::FollowBottom {
-                    pending_layout: false,
-                    ..
-                } => {
-                    tween.target = -max;
-                }
-            }
-            let elapsed = tween.at.elapsed();
-            #[cfg(test)]
-            let elapsed = self.sample_at.get().unwrap_or(elapsed);
-            let next = tween.position(elapsed).clamp(-max, 0.);
-            let pending = matches!(
-                tween.mode,
-                TweenMode::FollowBottom {
-                    pending_layout: true,
-                    ..
-                }
-            );
-            let done =
-                !pending && ((next - tween.target).abs() < 0.4 || elapsed >= tween.duration());
-            tween.last = if done { tween.target } else { next };
-            position.y = px(tween.last);
-            self.handle.set_offset(position);
-            self.tween.set((!done).then_some(tween));
+            let done = glide.step(cx.background_executor().now());
+            offset.y = px(glide.state.position);
+            track.handle.set_offset(offset);
+            track.glide.set((!done).then_some(glide));
+            // Only a mounted list schedules the following frame, after layout.
             cx.notify(view);
-            if !done {
-                self.advance(view, w);
-            }
-        })
+        });
     }
 
-    /// Called during `capture` paint after the list's prepaint has updated `max_offset()`.
-    fn resolve_follow_bottom(&self, view: EntityId, w: &Window) {
-        let Some(mut tween) = self.tween.get() else {
-            return;
-        };
-        let TweenMode::FollowBottom {
-            pending_layout: true,
-            started,
-        } = tween.mode
-        else {
-            return;
-        };
-        let max = f32::from(self.handle.max_offset().y);
-        let current = f32::from(self.handle.offset().y).clamp(-max, 0.);
-        let target = -max;
-        if started {
-            // If an active follow-bottom tween was already gliding and the newly confirmed
-            // message kept the exact same height, keep the existing timeline uninterrupted.
-            if (target - tween.target).abs() > 0.5 {
-                tween.start = current;
-                tween.target = target;
-                tween.last = current;
-                tween.at = Instant::now();
+    fn after_layout(self: &Rc<Self>, view: EntityId, w: &Window, now: Instant) {
+        let Some(goal) = self.goal() else { return };
+        self.request.set(None);
+        let old = self.glide.get();
+        let current = f32::from(self.handle.offset().y);
+        let range = f32::from(self.handle.max_offset().y);
+        let target = match goal {
+            Destination::Wheel => old.expect("wheel always starts with a glide").target,
+            Destination::Bottom => -range,
+            Destination::Item(index) => {
+                let Some(row) = self.handle.bounds_for_item(index) else {
+                    self.cancel();
+                    return;
+                };
+                let bounds = self.handle.bounds();
+                // Center the quoted post, keeping the start of tall messages readable.
+                f32::from(
+                    bounds.top() - row.top()
+                        + (bounds.size.height - row.size.height).max(px(0.)) * 0.5,
+                )
             }
-            tween.mode = TweenMode::FollowBottom {
-                pending_layout: false,
-                started: true,
-            };
-            self.tween.set(Some(tween));
-            self.clone().advance(view, w);
-        } else if (target - current).abs() < 0.5 {
-            // Already at bottom (e.g., list does not overflow yet).
-            self.tween.set(None);
-        } else {
-            tween.start = current;
-            tween.target = target;
-            tween.last = current;
-            tween.at = Instant::now();
-            tween.mode = TweenMode::FollowBottom {
-                pending_layout: false,
-                started: true,
-            };
-            self.tween.set(Some(tween));
-            self.clone().advance(view, w);
         }
+        .clamp(-range, 0.);
+        if target == current {
+            self.cancel();
+            return;
+        }
+        if old.is_none_or(|g| g.goal != goal || g.target != target || g.state.position != current) {
+            self.glide
+                .set(Some(Glide::new(goal, current, target, old, now)));
+        }
+        self.schedule(view, w);
     }
 }
 
 impl Scrolling {
-    /// Capture the actual offset before GPUI applies the wheel delta, and resolve any
-    /// pending smooth scroll-to-bottom requests once layout has updated `max_offset()`.
+    fn track(&self, key: ListKey, handle: Option<&ScrollHandle>) -> Rc<Track> {
+        self.0
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                Rc::new(Track {
+                    handle: handle.cloned().unwrap_or_default(),
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+
+    /// Installed last, after all visible lists have been bound. Only those
+    /// lists participate in scroll capture, even after visiting many pages.
     pub fn capture(&self, view: EntityId) -> impl IntoElement + use<> {
-        let tracks: Vec<_> = self.0.borrow().values().cloned().collect();
+        let tracks: Vec<_> = self
+            .0
+            .borrow()
+            .values()
+            .filter(|track| {
+                let mounted = track.mounted.replace(false);
+                if !mounted || track.instant.get() {
+                    track.finish();
+                }
+                mounted
+            })
+            .cloned()
+            .collect();
         canvas(
             |_, _, _| (),
-            move |_, _, window, _| {
-                for t in &tracks {
-                    t.resolve_follow_bottom(view, window);
+            move |_, _, window, cx| {
+                let now = cx.background_executor().now();
+                for track in &tracks {
+                    track.after_layout(view, window, now);
                 }
                 window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture {
@@ -242,54 +235,103 @@ impl Scrolling {
         .inset_0()
     }
 
-    pub(crate) fn cancel(&self, key: &'static str) {
-        if let Some(track) = self.0.borrow().get(&(key, 0)) {
-            track.tween.set(None);
+    pub(crate) fn scroll_to_bottom(&self, handle: &ScrollHandle, animate: bool) {
+        let track = self.track(CHAT, Some(handle));
+        if !animate {
+            track.cancel();
+            track.instant.set(true);
+        }
+        track.request.set(Some(Destination::Bottom));
+    }
+
+    pub(crate) fn reveal(&self, handle: &ScrollHandle, index: usize, animate: bool) {
+        let track = self.track(CHAT, Some(handle));
+        track.cancel();
+        track.instant.set(!animate);
+        track.request.set(Some(Destination::Item(index)));
+    }
+
+    pub(crate) fn prepend(&self, handle: &ScrollHandle, added: usize) {
+        if added == 0 || handle.children_count() == 0 || self.at_bottom(handle) {
+            return;
+        }
+        let track = self.track(CHAT, Some(handle));
+        track.cancel();
+        // GPUI resolves the new child bounds during prepaint, avoiding a
+        // frame showing the very beginning of the fetched page.
+        handle.scroll_to_top_of_item(handle.top_item() + added);
+    }
+
+    pub(crate) fn following(&self) -> bool {
+        self.0.borrow().get(&CHAT).and_then(|track| track.goal()) == Some(Destination::Bottom)
+    }
+
+    pub(crate) fn at_bottom(&self, handle: &ScrollHandle) -> bool {
+        match self.0.borrow().get(&CHAT).and_then(|track| track.goal()) {
+            Some(Destination::Bottom) => true,
+            // A wheel step away from the end takes precedence even on frame zero.
+            Some(_) => false,
+            None => handle.max_offset().y + handle.offset().y <= px(2.),
         }
     }
 
-    /// Arm a smooth ease-out scroll to the new bottom of `key`, synchronized with
-    /// message entrance animations once the next frame finishes laying out.
-    pub(crate) fn scroll_to_bottom(&self, key: &'static str, handle: &ScrollHandle) {
-        let track = self
-            .0
-            .borrow_mut()
-            .entry((key, 0))
-            .or_insert_with(|| Track {
-                handle: handle.clone(),
-                ..Default::default()
-            })
-            .clone();
-        let current = f32::from(track.handle.offset().y);
-        let next = match track.tween.get() {
-            Some(mut existing) if existing.is_follow_bottom() => {
-                if let TweenMode::FollowBottom { pending_layout, .. } = &mut existing.mode {
-                    *pending_layout = true;
-                }
-                existing
+    pub fn bind(
+        &self,
+        element: Stateful<Div>,
+        key: ListKey,
+        ws: &Workspace,
+        view: EntityId,
+    ) -> Stateful<Div> {
+        let track = self.track(key, (key == CHAT).then_some(&ws.scroll));
+        let list = element.overflow_y_scroll().track_scroll(&track.handle);
+        // Preserve a pinned tail across composer height changes (reply,
+        // attachments, multiline draft), wrap changes and window resizing.
+        // Explicit scroll requests and readers above the end always win.
+        if key == CHAT
+            && track.goal().is_none()
+            && track.handle.offset().y + track.handle.max_offset().y <= px(0.5)
+        {
+            track.handle.scroll_to_bottom();
+        }
+        if !ws.profile.preferences.page_animations {
+            return list;
+        }
+        track.mounted.set(true);
+        list.on_scroll(move |event, w, cx| {
+            if event.delta.precise() {
+                track.cancel();
+                return;
             }
-            _ => Tween::follow_bottom_pending(current),
-        };
-        track.tween.set(Some(next));
-    }
-
-    /// Sample a frame at a deterministic time even if rendering the test
-    /// window or a parallel build takes longer than the entire animation.
-    #[cfg(test)]
-    pub(crate) fn sample_message_scroll(&self, millis: u64) {
-        self.0.borrow()[&("messages", 0)]
-            .sample_at
-            .set(Some(Duration::from_millis(millis)));
-    }
-
-    pub(crate) fn is_following_bottom(&self, key: &'static str) -> bool {
-        self.0
-            .borrow()
-            .get(&(key, 0))
-            .and_then(|track| track.tween.get())
-            .is_some_and(Tween::is_follow_bottom)
+            // GPUI already applied this step. Restore the pre-event offset
+            // before paint, then apply the distance over subsequent frames.
+            let mut offset = track.handle.offset();
+            let dy = offset.y - track.before.get();
+            let max = f32::from(track.handle.max_offset().y);
+            if max <= 0. || dy == px(0.) {
+                return;
+            }
+            let current = f32::from(track.before.get()).clamp(-max, 0.);
+            offset.y = px(current);
+            track.handle.set_offset(offset);
+            let old = track.glide.get();
+            track.cancel();
+            let glide = Glide::wheel(
+                current,
+                f32::from(dy),
+                max,
+                old,
+                cx.background_executor().now(),
+            );
+            if glide.target == current {
+                return;
+            }
+            cx.stop_propagation();
+            track.glide.set(Some(glide));
+            track.schedule(view, w);
+        })
     }
 }
+
 pub(crate) trait SmoothList {
     fn smooth_list(self, ws: &Workspace, key: &'static str, cx: &Context<Workspace>) -> Self;
 }
@@ -303,94 +345,48 @@ impl SmoothList for Stateful<Div> {
         ws.scrolling.bind(self, (key, index), ws, cx.entity_id())
     }
 }
-impl Scrolling {
-    pub fn bind(
-        &self,
-        element: Stateful<Div>,
-        key: (&'static str, usize),
-        ws: &Workspace,
-        view: EntityId,
-    ) -> Stateful<Div> {
-        let track = self
-            .0
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| Track {
-                handle: if key.0 == "messages" {
-                    ws.scroll.clone()
-                } else {
-                    ScrollHandle::new()
-                },
-                ..Default::default()
-            })
-            .clone();
-        let list = element.overflow_y_scroll().track_scroll(&track.handle);
-        if !ws.profile.preferences.page_animations {
-            if track.tween.take().is_some_and(Tween::is_follow_bottom) {
-                track.handle.scroll_to_bottom();
-            }
-            return list;
-        }
-        list.on_scroll(move |event, w, cx| {
-            if event.delta.precise() {
-                track.tween.set(None);
-                return;
-            }
-            // GPUI 0.3's built-in bubble handler has already applied this step
-            // to the tracked offset. Reapply it over frames before the next paint.
-            let dy = track.handle.offset().y - track.before.get();
-            let max = f32::from(track.handle.max_offset().y);
-            if max <= 0. || dy == px(0.) {
-                return;
-            }
-            let mut offset = track.handle.offset();
-            let current = f32::from(offset.y - dy).clamp(-max, 0.);
-            offset.y = px(current);
-            track.handle.set_offset(offset);
-            let old = track.tween.get();
-            let tween = Tween::wheel(current, f32::from(dy), max, old);
-            if tween.target == current {
-                track.tween.set(None);
-                return;
-            }
-            cx.stop_propagation();
-            track.tween.set(Some(tween));
-            track.clone().advance(view, w);
-        })
-    }
-}
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, MESSAGE_SCROLL_DURATION_MS, Tween, TweenMode};
+    use super::{Destination, Glide, Instant};
+    use std::time::Duration;
+
     #[test]
-    fn wheel_eases_accumulates_and_reverses_without_overshooting() {
-        let t = Tween::wheel(0., -60., 100., None);
-        let mid = t.position(Duration::from_millis(65));
-        assert!(mid < 0. && mid > -60.);
-        let t = Tween::wheel(mid, -60., 100., Some(t));
-        assert_eq!(t.position(Duration::from_millis(180)), -100.);
-        let t = Tween::wheel(mid, 20., 100., Some(t));
-        assert_eq!(t.target, mid + 20.);
+    fn wheel_accumulates_and_reverses_without_overshooting() {
+        let start = Instant::now();
+        let mut glide = Glide::wheel(0., -60., 100., None, start);
+        let mid = start + Duration::from_millis(35);
+        assert!(!glide.step(mid));
+        let y = glide.state.position;
+        assert!(y < 0. && y > -60.);
+        let next = Glide::wheel(y, -60., 100., Some(glide), mid);
+        assert_eq!(next.target, -100.);
+        assert_eq!(next.state.velocity, glide.state.velocity);
+        let mut reverse = Glide::wheel(y, 20., 100., Some(next), mid);
+        assert_eq!(reverse.target, y + 20.);
+        assert_eq!(reverse.state.velocity, 0.);
+        assert!(reverse.step(mid + Duration::from_millis(200)));
+        assert_eq!(reverse.state.position, y + 20.);
     }
 
     #[test]
-    fn follow_bottom_eases_with_quint_curve_and_reaches_exact_bottom() {
-        let t = Tween {
-            start: -400.,
-            target: -460.,
-            last: -400.,
-            at: Instant::now(),
-            mode: TweenMode::FollowBottom {
-                pending_layout: false,
-                started: true,
-            },
-        };
-        let early = t.position(Duration::from_millis(45));
-        assert!(early < -400. && early > -460.);
-        assert_eq!(
-            t.position(Duration::from_millis(MESSAGE_SCROLL_DURATION_MS)),
-            -460.
-        );
+    fn follow_preserves_velocity_and_is_frame_rate_independent() {
+        let start = Instant::now();
+        let mut a = Glide::new(Destination::Bottom, -400., -460., None, start);
+        let mut b = a;
+        for ms in [8, 16, 24, 32, 40, 48] {
+            a.step(start + Duration::from_millis(ms));
+        }
+        let mid = start + Duration::from_millis(48);
+        b.step(mid);
+        assert!((a.state.position - b.state.position).abs() < 0.001);
+        let mut burst = Glide::new(Destination::Bottom, a.state.position, -580., Some(a), mid);
+        assert_eq!(burst.state.velocity, a.state.velocity);
+        for ms in [16, 32, 56, 89, 150, 280] {
+            let old = burst.state.position;
+            burst.step(mid + Duration::from_millis(ms));
+            assert!(burst.state.position <= old && burst.state.position >= -580.);
+        }
+        assert_eq!(burst.state.position, -580.);
     }
 }

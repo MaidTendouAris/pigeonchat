@@ -104,7 +104,8 @@ impl History {
         let metrics = self.metrics;
         let mut graph = Graph::default();
         if metrics.graph {
-            graph.last = chain.last;
+            // Anchor the strip to sampling time, including empty time after a stall.
+            graph.last = now;
             graph.chain = chain.key;
         }
         let mut recent = (0u64, 0u64);
@@ -130,7 +131,7 @@ impl History {
                 recent.1 += u64::from(interval);
             }
             if metrics.graph {
-                let bin = (chain.last / STEP_US - end / STEP_US) as usize;
+                let bin = (now / STEP_US - end / STEP_US) as usize;
                 if bin < BARS {
                     let slot = &mut graph.peaks[BARS - 1 - bin];
                     *slot = (*slot).max((interval * 6).div_ceil(1000).min(255) as u8);
@@ -141,7 +142,16 @@ impl History {
                 self.sorted.push(interval);
             }
         }
-        self.sorted.sort_unstable_by(|a, b| b.cmp(a));
+        // Only the slowest tail contributes to either Low. Partition in
+        // linear time, then order at most 41 intervals, never the whole log.
+        let count = self.sorted.len();
+        if count >= 100 {
+            let n = count.div_ceil(100);
+            self.sorted.select_nth_unstable_by(n - 1, |a, b| b.cmp(a));
+            if metrics.low_01 && count >= 1000 {
+                self.sorted[..n].select_nth_unstable_by(count.div_ceil(1000) - 1, |a, b| b.cmp(a));
+            }
+        }
         let rate = |count: u64, total: u64| ((count * 1_000_000 + total / 2) / total) as u32;
         let slowest = |divisor: usize| {
             let n = self.sorted.len().div_ceil(divisor);

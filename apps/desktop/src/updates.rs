@@ -263,7 +263,7 @@ impl Workspace {
         .detach();
     }
 
-    fn restart_blocked(&self) -> bool {
+    pub(crate) fn restart_blocked(&self) -> bool {
         self.updates.server.is_some()
             || self.backup_busy
             || self.files.busy > 0

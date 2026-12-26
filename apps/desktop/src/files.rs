@@ -1001,11 +1001,7 @@ impl Workspace {
                 if room.is_some() {
                     self.files.chat_offset = if first { 0 } else { self.oldest_file_offset() };
                     if first {
-                        if self.scrolling.is_following_bottom("messages") {
-                            self.smooth_jump_to_bottom();
-                        } else if self.scroll.max_offset().y + self.scroll.offset().y <= px(2.) {
-                            self.jump_to_bottom();
-                        }
+                        self.follow_reflow();
                     }
                 }
             }
@@ -1081,7 +1077,7 @@ impl Workspace {
                     }
                 }
                 if visible && new {
-                    self.incoming_line();
+                    self.receive_post(id, false);
                 }
             }
             FileEvent::Removed { id, reason } => {
@@ -1467,6 +1463,8 @@ impl Workspace {
         self.publish_drafts(text);
         if self.files.drafts.is_empty() {
             self.set_compose("", w, cx);
+            self.motion
+                .note_message_sent(self.profile.preferences.page_animations);
             self.smooth_jump_to_bottom();
         }
         true
@@ -1891,11 +1889,7 @@ impl Workspace {
                             return;
                         }
                         this.persist_media_dims(id, w_px, h_px);
-                        if this.scrolling.is_following_bottom("messages") {
-                            this.smooth_jump_to_bottom();
-                        } else if this.scroll.max_offset().y + this.scroll.offset().y <= px(2.) {
-                            this.jump_to_bottom();
-                        }
+                        this.follow_reflow();
                     } else {
                         this.files.states.insert(
                             id,
@@ -2640,24 +2634,25 @@ impl Workspace {
                 && active.is_none()
                 && !progress.is_some_and(|p| p.error.is_some());
             let model = ws.downgrade();
+            let level = self.motion.hover.level(id);
             let post = if hover {
                 self.channel_post(&c.sender, &c.author, c.created, body)
                     .relative()
-                    .group("media-post")
-                    .child(
+                    .children((level > 0.).then(|| {
                         bar.absolute()
                             .right_2()
                             .top_0()
                             .bg(rgb(crate::view::PAPER))
                             .rounded_md()
-                            .opacity(0.)
-                            .group_hover("media-post", |s| s.opacity(1.)),
-                    )
+                            .shadow_sm()
+                            .opacity(level)
+                    }))
             } else {
                 self.channel_post(&c.sender, &c.author, c.created, body.child(bar))
             };
             div().w_full().min_w_0().flex_shrink_0().child(
                 post.id(("media-post-row", i))
+                    .on_hover(crate::view::track_hover(id.into(), ws.downgrade()))
                     .test_support()
                     .context_menu(move |menu, _, cx| {
                         crate::menus::media_post_menu(menu, &model, id, cx)
@@ -2748,7 +2743,10 @@ impl Workspace {
             .skip(cards.len().saturating_sub(CHAT_CARDS + offset))
             .take(CHAT_CARDS)
             .enumerate()
-            .map(|(i, c)| (c.created, self.file_card(c, i, cx).into_any_element()))
+            .map(|(i, c)| {
+                let post = self.motion.posts.row(c.file.id, self.file_card(c, i, cx));
+                (c.created, post.into_any_element())
+            })
             .collect()
     }
     pub fn inline_drafts(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2769,7 +2767,12 @@ impl Workspace {
         {
             return None;
         }
-        Some(self.draft_box(p, cx).into_any_element())
+        Some(crate::view::appear(
+            self.draft_box(p, cx),
+            "draft-appear",
+            0.,
+            4.,
+        ))
     }
     pub(crate) fn draft_box_for(
         &self,
@@ -2777,6 +2780,8 @@ impl Workspace {
         full: bool,
         caption: &Entity<gpui_kit::component::input::InputState>,
         ws: &Entity<Workspace>,
+        scrolling: &crate::scrolling::Scrolling,
+        view_id: EntityId,
     ) -> Div {
         let route = self.files.route.unwrap_or(Route::Direct);
         let managed = p.channel_media.is_some()
@@ -2798,11 +2803,11 @@ impl Workspace {
                     p.store_mib
                 )));
         }
-        let mut drafts = column()
+        let drafts = column()
             .id("inline-files")
             .gap_1()
-            .max_h(px(if full { 320. } else { 108. }))
-            .overflow_y_scroll();
+            .max_h(px(if full { 320. } else { 108. }));
+        let mut drafts = scrolling.bind(drafts, ("inline-files", 0), self, view_id);
         for (i, d) in self.files.drafts.iter().enumerate() {
             let f = &d.file;
             let id = f.id;
@@ -2932,7 +2937,14 @@ impl Workspace {
     }
 
     fn draft_box(&self, p: &Policy, cx: &Context<Self>) -> Div {
-        self.draft_box_for(p, false, &self.fields.file_caption, &cx.entity())
+        self.draft_box_for(
+            p,
+            false,
+            &self.fields.file_caption,
+            &cx.entity(),
+            &self.scrolling,
+            cx.entity_id(),
+        )
     }
 }
 

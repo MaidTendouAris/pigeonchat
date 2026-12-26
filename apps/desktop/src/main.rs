@@ -9,6 +9,7 @@ mod details;
 mod files;
 mod menus;
 mod messaging;
+mod motion;
 #[cfg(windows)]
 mod overlay;
 mod scrolling;
@@ -77,7 +78,20 @@ fn main() -> Result<()> {
                 window.set_window_title("PigeonChat");
                 cx.new(|cx| {
                     Workspace::start_update_checks(cx);
-                    Workspace::new(window, cx, handle, store, profile, identity, audio)
+                    let workspace =
+                        Workspace::new(window, cx, handle, store, profile, identity, audio);
+                    #[cfg(windows)]
+                    let workspace = {
+                        let mut ws = workspace;
+                        if std::env::args_os()
+                            .nth(3)
+                            .is_some_and(|arg| arg == "--overlay-settings")
+                        {
+                            ws.open_settings(settings::SettingsPage::Overlay);
+                        }
+                        ws
+                    };
+                    workspace
                 })
             });
             cx.spawn(async move |cx| match opening.await {
@@ -96,6 +110,19 @@ fn main() -> Result<()> {
             .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    // GPUI defers DestroyWindow. Disconnect pending UI Automation
+                    // queries before AccessKit can be asked for bounds on a dead
+                    // HWND. Only do this on final exit, never on hide-to-tray.
+                    #[cfg(windows)]
+                    cx.foreground_executor()
+                        .spawn(async {
+                            // SAFETY: called on the UI thread, outside WM_CLOSE,
+                            // with no remaining application windows or arguments.
+                            let _ = unsafe {
+                                windows::Win32::UI::Accessibility::UiaDisconnectAllProviders()
+                            };
+                        })
+                        .detach();
                     cx.quit();
                 }
             })

@@ -91,7 +91,7 @@ fn inactive_and_preview_sessions_do_not_queue_real_messages() {
 #[gpui_kit::test]
 fn controls_persist_and_fit_narrow_windows(cx: &mut TestAppContext) {
     let (model, visual, temp, _runtime) = client(cx);
-    visual.simulate_resize(size(px(1120.), px(1280.)));
+    visual.simulate_resize(size(px(1120.), px(2000.)));
     visual.update(|window, cx| {
         window.render_frame(cx);
         window.click("dock-settings", cx);
@@ -108,11 +108,32 @@ fn controls_persist_and_fit_narrow_windows(cx: &mut TestAppContext) {
         window.click(("overlay-position", 3usize), cx);
         window.click("overlay-graph", cx);
         window.click("overlay-loss", cx);
-        window.click("slider-bar-container", cx);
+        window
+            .within("overlay-transparency")
+            .click("slider-bar-container", cx);
+        window
+            .within("overlay-size")
+            .click("slider-bar-container", cx);
+        window.click(("overlay-detection", 2usize), cx);
+        window.click("overlay-game-ram", cx);
+        assert!(model.read(cx).overlay.options.extra.game_ram);
+        assert_eq!(
+            model.read(cx).overlay.options.detection,
+            options::Detection::Registered
+        );
         window.click("overlay-hide-idle", cx);
         window.click("overlay-text", cx);
         window.click("overlay-voice", cx);
         assert!(window.find("overlay-preview").visible());
+        if !permissions::elevated() {
+            use gpui_kit::component::WindowExt as _;
+            window.click("overlay-elevate", cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+        }
     });
     visual.run_until_parked();
     let prefs = ProfileStore::open(temp.path().into())
@@ -127,6 +148,10 @@ fn controls_persist_and_fit_narrow_windows(cx: &mut TestAppContext) {
     assert!(!prefs.metrics.graph && !prefs.metrics.loss && prefs.metrics.latency);
     assert!(prefs.performance);
     assert_eq!(prefs.background_transparency, 50);
+    let restored = Overlay::load(&ProfileStore::open(temp.path().into()).unwrap(), prefs);
+    assert_eq!(restored.options.scale, 130);
+    assert!(restored.options.extra.game_ram);
+    assert_eq!(restored.options.detection, options::Detection::Registered);
     visual.simulate_resize(size(px(790.), px(510.)));
     visual.update(|window, cx| {
         window.render_frame(cx);
@@ -141,6 +166,10 @@ fn controls_persist_and_fit_narrow_windows(cx: &mut TestAppContext) {
             "overlay-messages",
             "overlay-text",
             "overlay-preview",
+            "overlay-add-game",
+            "overlay-game-vram",
+            "overlay-cpu-temp",
+            "overlay-check",
         ] {
             assert!(window.find(id).bounds().right() <= window.viewport_size().width);
         }

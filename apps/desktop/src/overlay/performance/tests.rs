@@ -22,7 +22,7 @@ fn absolute_buckets_do_not_move_spikes_when_a_batch_arrives() {
 }
 
 #[test]
-fn graph_scroll_is_continuous_across_batches_and_stops_during_stalls() {
+fn graph_scroll_is_continuous_across_batches_and_stalls() {
     let t = Instant::now();
     let mut playback = Playback::default();
     let mut graph = Graph {
@@ -46,11 +46,14 @@ fn graph_scroll_is_continuous_across_batches_and_stops_during_stalls() {
             previous = Some((position, ms));
         }
     }
-    playback.tick(&graph, false, t + Duration::from_millis(1400), false);
-    assert!(playback.next.is_none());
+    let before = playback.offset;
+    assert!(playback.tick(&graph, false, t + Duration::from_millis(1400), false));
+    assert!(playback.offset >= before + 400_000 && playback.next.is_some());
     let last = playback.offset;
     playback.tick(&graph, false, t + Duration::from_secs(2), true);
-    assert_eq!(playback.offset, last);
+    assert_eq!(playback.offset, last + 600_000);
+    assert!(playback.next.is_some());
+    playback.tick(&graph, false, t + Duration::from_secs(8), false);
     assert!(playback.next.is_none());
 }
 
@@ -177,9 +180,25 @@ fn preview_is_local_and_chat_is_optional() {
 #[ignore = "reads live Windows system counters"]
 fn live_resources() {
     let mut counters = resources::Resources::default();
-    let first = counters.sample(Default::default());
+    let extra = Extra {
+        cpu_temp: true,
+        gpu_temp: true,
+        cpu_frequency: true,
+        gpu_frequency: true,
+        cpu_power: true,
+        gpu_power: true,
+        vram_frequency: true,
+        gpu_fan: true,
+        game_cpu: true,
+        game_gpu: true,
+        game_ram: true,
+        game_vram: true,
+    };
+    let first = counters.sample_for(Default::default(), extra, std::process::id());
     thread::sleep(Duration::from_secs(1));
-    let next = counters.sample(Default::default());
+    let started = Instant::now();
+    let next = counters.sample_for(Default::default(), extra, std::process::id());
+    eprintln!("Warm physical counter sample: {:?}", started.elapsed());
     eprintln!("Windows counters {first:?} -> {next:?}");
     assert!(next.cpu.is_some_and(|p| p <= 100) && next.ram_mib.is_some_and(|v| v > 0));
     assert!(next.gpu.is_none_or(|p| p <= 100));
@@ -290,15 +309,26 @@ fn submit_frames() -> anyhow::Result<()> {
     std::io::stdin().read_line(&mut String::new())?;
     let started = Instant::now();
     let mut previous = started;
-    for i in 0..=120 {
+    let count = if std::env::var_os("PIGEONCHAT_DXGI_BUDGET").is_some() {
+        850
+    } else {
+        120
+    };
+    for i in 0..=count {
         if i != 0 {
-            thread::sleep(Duration::from_millis(if i == 120 { 34 } else { 10 }));
+            thread::sleep(Duration::from_millis(if i == count / 2 && count > 120 {
+                600
+            } else if i == count {
+                34
+            } else {
+                10
+            }));
         }
         let now = Instant::now();
         let result = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
         anyhow::ensure!(result.0 == 0, "Present returned {result:?}");
-        if i == 120 {
-            let expected = 120. / (now - started).as_secs_f64();
+        if i == count {
+            let expected = count as f64 / (now - started).as_secs_f64();
             println!("\nsubmitted={expected},{}", (now - previous).as_micros());
         }
         previous = now;

@@ -1141,7 +1141,10 @@ impl SubWindow {
                     )
                     .p_5()
                     .gap_4()
-                    .child(content),
+                    .child(crate::motion::fade_in(
+                        content,
+                        ("section-enter", self.server_section as usize),
+                    )),
             )
             .children(show_file_draft_bar.then(|| self.render_file_draft_bar(ws, cx)));
 
@@ -2154,7 +2157,10 @@ impl SubWindow {
             FileTab::R2 => self.render_r2(ws, cx),
         };
 
-        page.child(body)
+        page.child(crate::motion::fade_in(
+            body,
+            ("tab-enter", active_tab as usize),
+        ))
     }
 
     fn render_channel_media(&self, ws: &Workspace, p: &Policy, cx: &Context<Self>) -> Div {

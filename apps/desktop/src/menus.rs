@@ -1240,7 +1240,7 @@ pub fn text_channel_feed_menu(
             model,
             crate::i18n::tr("滚动到最新消息"),
             IconName::ArrowDown,
-            |this, _, _| this.jump_to_bottom(),
+            |this, _, _| this.smooth_jump_to_bottom(),
         ))
         .separator()
         .item(item(

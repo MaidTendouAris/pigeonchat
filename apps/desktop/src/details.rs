@@ -1,3 +1,4 @@
+use crate::scrolling::SmoothList as _;
 use crate::{
     menus,
     view::{
@@ -15,7 +16,7 @@ impl Workspace {
             .id("channel-preview")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .smooth_list(self, "channel-preview", cx)
             .px_4()
             .py_3()
             .children(self.channel(id).map(|room| self.channel_summary(room, cx)))

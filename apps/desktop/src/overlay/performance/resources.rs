@@ -1,12 +1,16 @@
-use super::{Load, OverlayMetrics};
+mod sensors;
+use super::{Extra, Load, OverlayMetrics};
 use std::collections::HashMap;
 use windows::{
     Win32::{
         Foundation::FILETIME,
         System::{
             Performance::*,
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::GetSystemTimes,
+            Threading::{
+                GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
     },
     core::{Owned, PCWSTR, w},
@@ -17,10 +21,12 @@ pub(super) struct Resources {
     times: Option<(u64, u64)>,
     counters: Option<Counters>,
     initialized: bool,
+    game_times: Option<(u64, u64)>,
+    sensors: sensors::Sensors,
 }
 
 impl Resources {
-    pub(super) fn sample(&mut self, metrics: OverlayMetrics) -> Load {
+    pub(super) fn sample_for(&mut self, metrics: OverlayMetrics, extra: Extra, pid: u32) -> Load {
         let mut load = Load::default();
         let (mut idle, mut kernel, mut user) = (
             FILETIME::default(),
@@ -32,13 +38,15 @@ impl Resources {
             ..Default::default()
         };
         unsafe {
-            if metrics.cpu
+            if (metrics.cpu || extra.game_cpu)
                 && GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok()
             {
                 let ticks =
                     |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
                 let current = (ticks(idle), ticks(kernel) + ticks(user));
-                if let Some(before) = self.times.replace(current) {
+                if let Some(before) = self.times.replace(current)
+                    && metrics.cpu
+                {
                     load.cpu = cpu_percent(before, current);
                 }
             }
@@ -46,17 +54,67 @@ impl Resources {
                 load.ram_mib = Some((mem.ullTotalPhys - mem.ullAvailPhys) >> 20);
             }
         }
-        if !self.initialized && (metrics.gpu || metrics.vram) {
-            self.counters = Counters::open(metrics.vram);
+        if (extra.game_ram || extra.game_cpu) && pid != 0 {
+            self.process(pid, extra, &mut load);
+        }
+        if !self.initialized {
+            self.counters = Counters::open(metrics, extra);
             self.initialized = true;
         }
+        let mut adapter = None;
         if let Some(counters) = &mut self.counters {
-            counters.sample(&mut load);
+            adapter = counters.sample(&mut load, pid, extra);
             if !metrics.gpu {
                 load.gpu = None;
             }
         }
+        self.sensors.read(extra, adapter.as_deref(), &mut load);
         load
+    }
+
+    fn process(&mut self, pid: u32, extra: Extra, load: &mut Load) {
+        // No VM_READ, module inspection or debug privilege. Only OS counters.
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return;
+            };
+            let handle = Owned::new(handle);
+            if extra.game_ram {
+                let mut mem = PROCESS_MEMORY_COUNTERS::default();
+                if GetProcessMemoryInfo(
+                    *handle,
+                    &mut mem,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+                .is_ok()
+                {
+                    load.game_ram_mib = Some((mem.WorkingSetSize >> 20) as u64);
+                }
+            }
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if extra.game_cpu
+                && let Some((_, total)) = self.times
+                && GetProcessTimes(*handle, &mut creation, &mut exit, &mut kernel, &mut user)
+                    .is_ok()
+            {
+                let ticks =
+                    |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+                let used = ticks(kernel) + ticks(user);
+                if let Some((before, prev)) = self.game_times.replace((used, total))
+                    && total > prev
+                    && used >= before
+                {
+                    load.game_cpu = Some(
+                        ((used - before) as f64 * 100. / (total - prev) as f64)
+                            .round()
+                            .min(100.) as u8,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -71,11 +129,18 @@ struct Counters {
     query: Owned<PDH_HQUERY>,
     engines: PDH_HCOUNTER,
     memory: PDH_HCOUNTER,
+    frequency: PDH_HCOUNTER,
+    game_memory: PDH_HCOUNTER,
     buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
 }
 
 impl Counters {
-    fn open(vram: bool) -> Option<Self> {
+    fn open(metrics: OverlayMetrics, extra: Extra) -> Option<Self> {
+        let gpu =
+            metrics.gpu || metrics.vram || extra.game_gpu || extra.game_vram || extra.gpu_sensors();
+        if !gpu && !extra.cpu_frequency {
+            return None;
+        }
         let mut handle = PDH_HQUERY::default();
         unsafe {
             if PdhOpenQueryW(None, 0, &mut handle) != 0 {
@@ -90,34 +155,77 @@ impl Counters {
                     PDH_HCOUNTER::default()
                 }
             };
-            let engines = add(w!(r"\GPU Engine(*)\Utilization Percentage"));
-            let memory = if vram {
-                add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"))
-            } else {
-                PDH_HCOUNTER::default()
+            let optional = |enabled: bool, name| {
+                if enabled {
+                    add(name)
+                } else {
+                    PDH_HCOUNTER::default()
+                }
             };
-            if engines.is_invalid() && memory.is_invalid() {
+            let engines = optional(gpu, w!(r"\GPU Engine(*)\Utilization Percentage"));
+            let memory = optional(metrics.vram, w!(r"\GPU Adapter Memory(*)\Dedicated Usage"));
+            let game_memory = optional(
+                extra.game_vram,
+                w!(r"\GPU Process Memory(*)\Dedicated Usage"),
+            );
+            let frequency = optional(
+                extra.cpu_frequency,
+                w!(r"\Processor Information(_Total)\Processor Frequency"),
+            );
+            if [engines, memory, game_memory, frequency]
+                .iter()
+                .all(|c| c.is_invalid())
+            {
                 return None;
             }
             Some(Self {
                 query,
                 engines,
                 memory,
+                frequency,
+                game_memory,
                 buffer: Vec::new(),
             })
         }
     }
 
-    fn sample(&mut self, load: &mut Load) {
+    fn sample(&mut self, load: &mut Load, pid: u32, extra: Extra) -> Option<String> {
         if unsafe { PdhCollectQueryData(*self.query) } != 0 {
-            return;
+            return None;
         }
         let mut usage = Usage::default();
-        self.values(self.engines, |name, value| usage.add_engine(name, value));
+        let mut game = Usage::default();
+        let prefix = format!("pid_{pid}_");
+        self.values(self.engines, |name, value| {
+            usage.add_engine(name, value);
+            if name.starts_with(&prefix) {
+                game.add_engine(name, value);
+            }
+        });
         self.values(self.memory, |name, value| {
             usage.memory.insert(name.to_owned(), value as u64 >> 20);
         });
-        (load.gpu, load.vram_mib) = usage.busiest();
+        self.values(self.game_memory, |name, value| {
+            if let Some(key) = name.strip_prefix(&prefix) {
+                game.memory.insert(key.to_owned(), value as u64 >> 20);
+            }
+        });
+        self.values(self.frequency, |_, value| {
+            if (1.0..=12000.).contains(&value) {
+                load.cpu_mhz = Some(value.round() as u32);
+            }
+        });
+        // On hybrid systems prefer the adapter actually rendering the game.
+        let adapter = game.adapter().or_else(|| usage.adapter());
+        (load.gpu, load.vram_mib) = usage.on(adapter.as_deref());
+        let (busy, mem) = game.on(adapter.as_deref());
+        if extra.game_gpu {
+            load.game_gpu = busy;
+        }
+        if extra.game_vram {
+            load.game_vram_mib = mem;
+        }
+        adapter
     }
 
     fn values(&mut self, counter: PDH_HCOUNTER, mut process: impl FnMut(&str, f64)) {
@@ -190,29 +298,31 @@ impl Usage {
         }
     }
 
-    fn busiest(&self) -> (Option<u8>, Option<u64>) {
-        // Sum processes sharing one physical engine. Different engines can
-        // execute in parallel. Match dedicated usage to the chosen adapter.
-        if let Some((key, value)) = self
+    fn adapter(&self) -> Option<String> {
+        self.engines
+            .iter()
+            .filter(|(_, v)| **v > 0.)
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
+            .and_then(|(k, _)| k.split_once("_eng_"))
+            .map(|(key, _)| key.to_owned())
+    }
+
+    fn on(&self, adapter: Option<&str>) -> (Option<u8>, Option<u64>) {
+        let busy = self
             .engines
             .iter()
-            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
-        {
-            let memory = key
-                .split_once("_eng_")
-                .and_then(|(gpu, _)| self.memory.get(gpu))
-                .copied();
-            (Some(value.round().min(100.) as u8), memory)
-        } else {
-            (
-                None,
-                if self.memory.len() == 1 {
-                    self.memory.values().next().copied()
-                } else {
-                    None
-                },
-            )
-        }
+            .filter(|(k, _)| {
+                adapter.is_none() || k.split_once("_eng_").map(|(gpu, _)| gpu) == adapter
+            })
+            .map(|(_, v)| *v)
+            .max_by(f64::total_cmp)
+            .map(|v| v.round().min(100.) as u8);
+        let mem = match adapter {
+            Some(key) => self.memory.get(key),
+            None if self.memory.len() == 1 => self.memory.values().next(),
+            None => None,
+        };
+        (busy, mem.copied())
     }
 }
 
@@ -231,6 +341,7 @@ mod tests {
         usage.add_engine("pid_6_luid_def_phys_0_eng_1_engtype_3D", 65.);
         usage.memory.insert("luid_abc_phys_0".into(), 1024);
         usage.memory.insert("luid_def_phys_0".into(), 512);
-        assert_eq!(usage.busiest(), (Some(70), Some(1024)));
+        assert_eq!(usage.on(usage.adapter().as_deref()), (Some(70), Some(1024)));
+        assert_eq!(usage.on(Some("luid_def_phys_0")), (Some(65), Some(512)));
     }
 }

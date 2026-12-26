@@ -1,6 +1,9 @@
 //! Small independent layered windows on the GPUI thread. Windows retains the
 //! last pixels; there is no swap chain, extra message pump or frame callback.
+mod games;
+pub(super) use games::Probe;
 mod monitor;
+use super::options::{Extra, Options};
 use super::{
     Kind, Message, Tone, Voice,
     performance::{Frames, Sample},
@@ -28,6 +31,7 @@ use windows::{
 const VOICE_WIDTH: i32 = 246;
 const MAX_VOICE_HEIGHT: i32 = 38 + 26 * super::MAX_SPEAKERS as i32;
 const MESSAGE_WIDTH: i32 = 312;
+const CANVAS_HEIGHT: i32 = 384;
 const GAP: i32 = 6;
 const MARGIN: i32 = 18;
 const BG: u32 = 0x101c30;
@@ -53,9 +57,12 @@ fn covers(client: RECT, screen: RECT) -> bool {
 }
 
 impl Target {
-    pub(super) fn foreground(preview: bool) -> Option<Self> {
-        // Only query the foreground window. A maximized window with a title bar
-        // or taskbar does not have a monitor-sized client area.
+    pub(super) fn foreground(
+        preview: bool,
+        probe: &mut Probe,
+        options: &Options,
+        prefs: OverlayPreferences,
+    ) -> Option<Self> {
         unsafe {
             let window = GetForegroundWindow();
             if window.is_invalid()
@@ -71,11 +78,29 @@ impl Target {
             if pid == 0 || (pid == std::process::id()) != preview {
                 return None;
             }
-            Self::inspect(window, preview).map(|target| Self { pid, ..target })
+            let target = Self::inspect_with(window, pid, preview, probe, options)?;
+            target.fitted(options, prefs, probe)
         }
     }
 
+    #[cfg(test)]
     fn inspect(window: HWND, preview: bool) -> Option<Self> {
+        Self::inspect_with(
+            window,
+            0,
+            preview,
+            &mut Probe::default(),
+            &Options::default(),
+        )
+    }
+
+    fn inspect_with(
+        window: HWND,
+        pid: u32,
+        preview: bool,
+        probe: &mut Probe,
+        options: &Options,
+    ) -> Option<Self> {
         unsafe {
             let mut class = [0u16; 64];
             let n = GetClassNameW(window, &mut class) as usize;
@@ -97,7 +122,7 @@ impl Target {
                 ..Default::default()
             };
             GetMonitorInfoW(monitor, &mut info).ok().ok()?;
-            let bounds = if preview { info.rcWork } else { info.rcMonitor };
+            let mut bounds = if preview { info.rcWork } else { info.rcMonitor };
             if !preview {
                 let mut rect = RECT::default();
                 GetClientRect(window, &mut rect).ok()?;
@@ -109,19 +134,77 @@ impl Target {
                     right: origin.x + rect.right,
                     bottom: origin.y + rect.bottom,
                 };
-                if !covers(client, bounds) {
+                let full = covers(client, bounds);
+                if !probe.accepts(window, pid, &class[..n], full, options) {
                     return None;
+                }
+                // Follow only the visible client area on the main monitor.
+                // Never cover title bars or the desktop across a monitor edge.
+                if !full {
+                    bounds.left = bounds.left.max(client.left);
+                    bounds.top = bounds.top.max(client.top);
+                    bounds.right = bounds.right.min(client.right);
+                    bounds.bottom = bounds.bottom.min(client.bottom);
                 }
             }
             let (mut dpi, mut y) = (96, 96);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
             Some(Self {
                 window,
-                pid: 0,
+                pid,
                 bounds,
                 dpi: dpi.clamp(96, 384),
             })
         }
+    }
+
+    pub(super) fn same_window(self, other: Self) -> bool {
+        self.window == other.window && self.pid == other.pid
+    }
+
+    fn fitted(
+        mut self,
+        options: &Options,
+        prefs: OverlayPreferences,
+        probe: &mut Probe,
+    ) -> Option<Self> {
+        let width = self.bounds.right - self.bounds.left;
+        let height = self.bounds.bottom - self.bounds.top;
+        if width < 320 || height < 200 {
+            return None;
+        }
+        let panel = probe.dimensions(prefs, options.extra);
+        // Reserve the largest transient stack, so the UI never resizes when a
+        // speaker or notification appears. Opposite columns may share height.
+        let mut left = if prefs.voice { VOICE_WIDTH } else { 0 };
+        let mut right = if prefs.messages { MESSAGE_WIDTH } else { 0 };
+        let mut left_height = if prefs.voice {
+            MAX_VOICE_HEIGHT + GAP
+        } else {
+            0
+        };
+        let mut right_height = if prefs.messages {
+            (62 + GAP) * super::MAX_MESSAGES as i32
+        } else {
+            0
+        };
+        if let Some((w, h)) = panel {
+            if matches!(
+                prefs.position,
+                OverlayPosition::TopLeft | OverlayPosition::BottomLeft
+            ) {
+                left = left.max(w);
+                left_height += h;
+            } else {
+                right = right.max(w);
+                right_height += h;
+            }
+        }
+        let desired = (self.dpi * u32::from(options.scale.clamp(60, 200)) + 50) / 100;
+        let max_dpi = ((width - 4) * 96 / (left + right + GAP + 2 * MARGIN))
+            .min((height - 4) * 96 / (left_height.max(right_height) + 2 * MARGIN));
+        self.dpi = desired.min(max_dpi as u32);
+        (self.dpi >= 48).then_some(self)
     }
 
     fn px(self, value: i32) -> i32 {
@@ -283,17 +366,61 @@ pub(super) struct Display {
 }
 
 impl Display {
+    pub(super) fn reposition(&mut self, target: Target) -> bool {
+        if target.dpi != self.canvas.target.dpi {
+            return false;
+        }
+        for (corner, layer) in [
+            (Corner::Voice, &self.top),
+            (Corner::Messages, &self.bottom),
+            (Corner::Performance, &self.stats),
+        ] {
+            let Some(layer) = layer else { continue };
+            let mut bounds = RECT::default();
+            unsafe {
+                if GetWindowRect(layer.0, &mut bounds).is_err() {
+                    return false;
+                }
+                let size = SIZE {
+                    cx: bounds.right - bounds.left,
+                    cy: bounds.bottom - bounds.top,
+                };
+                let pos = target.position(
+                    size,
+                    corner,
+                    self.position,
+                    self.monitor.as_ref().map_or(0, |m| m.height),
+                );
+                if SetWindowPos(
+                    layer.0,
+                    None,
+                    pos.x,
+                    pos.y,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        self.canvas.target = target;
+        true
+    }
+
     pub(super) fn set_transparency(&mut self, percent: u8) {
         self.canvas.opacity = 1. - f32::from(percent.min(100)) / 100.;
     }
 
-    pub(super) fn new(target: Target, prefs: OverlayPreferences) -> Result<Self> {
+    pub(super) fn new(target: Target, prefs: OverlayPreferences, extra: Extra) -> Result<Self> {
         Ok(Self {
             canvas: Canvas::new(target)?,
             position: prefs.position,
-            monitor: prefs
-                .show_performance()
-                .then(|| Monitor::new(prefs.metrics)),
+            monitor: extra
+                .enabled(prefs)
+                .then(|| Monitor::with_extra(prefs.metrics, extra)),
             voice_image: None,
             top: None,
             bottom: None,
@@ -453,6 +580,32 @@ impl Display {
             cy: target.px(monitor.height),
         };
         let origin = target.position(size, Corner::Performance, self.position, monitor.height);
+        if let Some(layer) = &self.stats {
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let src = POINT::default();
+            let dirty = monitor.dirty_rect(target);
+            let update = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &origin,
+                psize: &size,
+                hdcSrc: source,
+                pptSrc: &src,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty,
+                ..Default::default()
+            };
+            // SAFETY: the backing bitmap and all pointed-to values live
+            // throughout this synchronous call. Only the curve has changed.
+            if unsafe { UpdateLayeredWindowIndirect(layer.0, &update) }.as_bool() {
+                return Ok(());
+            }
+        }
         Layer::show(
             &mut self.stats,
             origin,
@@ -534,6 +687,7 @@ struct Canvas {
     draws: std::cell::Cell<usize>,
     target: Target,
     renderer: ID2D1DCRenderTarget,
+    write: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     title: IDWriteTextFormat,
     label: IDWriteTextFormat,
@@ -584,7 +738,7 @@ impl MemoryDc {
 impl Canvas {
     fn new(target: Target) -> Result<Self> {
         let width = target.px(MESSAGE_WIDTH);
-        let height = target.px((62 + GAP) * super::MAX_MESSAGES as i32);
+        let height = target.px(CANVAS_HEIGHT);
         let dc = MemoryDc::new(width, height)?;
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -639,6 +793,7 @@ impl Canvas {
                 opacity: 1.,
                 target,
                 renderer,
+                write: write.clone(),
                 brush,
                 dc,
                 caption: font(
@@ -726,6 +881,10 @@ impl Canvas {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         };
+        self.draw_glyphs(rect, color, draw);
+    }
+
+    fn draw_glyphs(&self, rect: D2D_RECT_F, color: u32, draw: impl Fn(D2D_RECT_F)) {
         // On bright scenes keep the glyph edge legible even with no panel.
         if self.opacity < 0.85 {
             self.color(0x020711, 0.85);

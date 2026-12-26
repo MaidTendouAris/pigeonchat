@@ -1,5 +1,6 @@
 use crate::community::{ChannelDropZone, TreeDrag};
 use crate::menus;
+use crate::motion::{ContentPage, Hover, Posts, ease};
 use crate::scrolling::SmoothList as _;
 use crate::settings::{SettingsPage, list_choice};
 use crate::subwindows::SubWindowKey;
@@ -21,7 +22,7 @@ use gpui_kit::{
 use pigeon_client::VoiceMode;
 use pigeon_protocol::*;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     f32::consts::PI,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -48,37 +49,6 @@ const CONTENT_MIN_WIDTH: f32 = 345.;
 const TREE_LINE: u32 = 0xb9cbdf;
 const TREE_GROUP: u32 = 0xe4edf8;
 const TREE_CURRENT: u32 = 0xdaf4ea;
-
-#[derive(PartialEq, Eq)]
-enum ContentPage {
-    Connections,
-    ServerPreview(String),
-    Settings(SettingsPage),
-    Channel(Option<ChannelId>, bool),
-    Direct(MemberId),
-    Detail(Panel),
-}
-
-#[derive(Default)]
-pub(crate) struct PageTransition {
-    page: Option<ContentPage>,
-    revision: usize,
-    animate: bool,
-}
-
-impl PageTransition {
-    fn update(&mut self, page: ContentPage, enabled: bool) -> Option<usize> {
-        if self.page.as_ref() != Some(&page) {
-            self.animate = enabled && self.page.is_some();
-            self.page = Some(page);
-            self.revision += 1;
-        }
-        if !enabled {
-            self.animate = false;
-        }
-        self.animate.then_some(self.revision)
-    }
-}
 
 #[derive(Default)]
 struct ChangeMotion<T: PartialEq> {
@@ -145,19 +115,18 @@ impl AudioHover {
 
 #[derive(Default)]
 pub(crate) struct UiMotion {
-    rail: ChangeMotion<String>,
+    pub(crate) hover: Hover,
     voice: ChangeMotion<(u8, Option<ChannelId>)>,
     mic: ChangeMotion<bool>,
     deafen: ChangeMotion<bool>,
     roster: ChangeMotion<bool>,
-    jump: ChangeMotion<bool>,
     expanded: HashMap<ChannelId, usize>,
     expand_rev: usize,
     mic_hover_rev: usize,
     output_hover_rev: usize,
     send_rev: usize,
     send_animate: bool,
-    live_messages: VecDeque<Uuid>,
+    pub(crate) posts: Posts,
 }
 
 impl UiMotion {
@@ -195,23 +164,14 @@ impl UiMotion {
     }
 
     pub(crate) fn note_live_message(&mut self, id: Uuid, enabled: bool) {
-        if !enabled {
-            return;
-        }
-        if !self.live_messages.contains(&id) {
-            if self.live_messages.len() >= 64 {
-                self.live_messages.pop_front();
-            }
-            self.live_messages.push_back(id);
+        if enabled {
+            self.posts.insert(id);
         }
     }
 
     pub(crate) fn clear_live_messages(&mut self) {
-        self.live_messages.clear();
-    }
-
-    fn is_live_message(&self, id: Uuid, enabled: bool) -> bool {
-        enabled && self.live_messages.contains(&id)
+        self.posts.clear();
+        self.send_animate = false;
     }
 }
 
@@ -248,19 +208,20 @@ impl Render for Workspace {
         let roster_fits = width >= RAIL_WIDTH + sidebar_width + MEMBER_PANE_WIDTH + 400.;
         let settings = self.panel == Panel::Settings;
         let community = self.in_community();
-        let anim = self.profile.preferences.page_animations;
-        let page = self.content_page();
-        let transition = self.page_transition.update(page, anim);
-        let rail_key = if settings {
-            "settings".to_owned()
-        } else if let Panel::ServerPreview(addr) = &self.panel {
-            format!("preview:{addr}")
-        } else if community {
-            format!("server:{}", self.profile.address)
-        } else {
-            "home".to_owned()
-        };
-        self.motion.rail.update(rail_key, anim);
+        let anim = self.profile.preferences.page_animations && !cx.reduce_motion();
+        let now = cx.background_executor().now();
+        if !anim || self.panel != Panel::Chat {
+            self.motion.clear_live_messages();
+        }
+        if !anim || !community {
+            self.motion.expanded.clear();
+        }
+        let navigating = self.page_transition.update(self.content_page(), anim, now);
+        let entering = self.motion.posts.advance(now);
+        let hovering = self.motion.hover.advance(now, anim);
+        if navigating || entering || hovering {
+            window.request_animation_frame();
+        }
         let conn_tag = match self.connection {
             Connection::Online => 1,
             Connection::Connecting => 2,
@@ -275,7 +236,6 @@ impl Render for Workspace {
         self.motion
             .roster
             .update(roster_fits && self.show_members, anim);
-        self.motion.jump.update(self.new_below > 0, anim);
         let scale = window.scale_factor();
         let navigation = if settings {
             self.settings_navigation(cx).into_any_element()
@@ -298,21 +258,12 @@ impl Render for Workspace {
                 _ => self.chat(roster_fits, cx).into_any_element(),
             }
         };
-        let body = column().flex_1().min_h_0().min_w_0().child(body);
-        let body = match transition {
-            Some(revision) => body
-                .relative()
-                .with_animation(
-                    ("page-transition", revision),
-                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                    |body, progress| {
-                        body.top(px(6. * (1. - progress)))
-                            .opacity(0.68 + 0.32 * progress)
-                    },
-                )
-                .into_any_element(),
-            None => body.into_any_element(),
-        };
+        let body = self
+            .page_transition
+            .body(column().flex_1().min_h_0().min_w_0().child(body));
+        let navigation = self
+            .page_transition
+            .navigation(column().flex_1().min_h_0().child(navigation));
         let sidebar = resizable_panel()
             .fixed()
             .size(px(sidebar_width))
@@ -331,7 +282,14 @@ impl Render for Workspace {
             );
         let workspace = resizable_panel()
             .size_range(px(CONTENT_MIN_WIDTH)..Pixels::MAX)
-            .child(column().size_full().min_w_0().min_h_0().child(body));
+            .child(
+                column()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(body),
+            );
         column()
             .size_full()
             .bg(rgb(WASH))
@@ -481,7 +439,7 @@ impl Render for Workspace {
                         ),
                     ),
             )
-            .children(anim.then(|| self.scrolling.capture(cx.entity_id())))
+            .child(self.scrolling.capture(cx.entity_id()))
     }
 }
 
@@ -493,6 +451,9 @@ impl Workspace {
         if let Panel::ServerPreview(address) = &self.panel {
             return ContentPage::ServerPreview(address.clone());
         }
+        if self.panel == Panel::Center {
+            return ContentPage::Detail(Panel::Center);
+        }
         if !self.in_community() {
             return ContentPage::Connections;
         }
@@ -501,8 +462,10 @@ impl Workspace {
                 Some(peer) => ContentPage::Direct(peer.clone()),
                 None => ContentPage::Channel(
                     self.selected,
-                    self.current_room()
-                        .is_some_and(|room| self.selected == Some(room)),
+                    self.text_room().is_some()
+                        || self
+                            .current_room()
+                            .is_some_and(|room| self.selected == Some(room)),
                 ),
             },
             panel => ContentPage::Detail(panel.clone()),
@@ -609,15 +572,14 @@ impl Workspace {
     }
 
     fn server_rail(&self, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
-        let anim = self.profile.preferences.page_animations;
-        let rail_rev = self.motion.rail.current(anim);
+        let hover = &self.motion.hover;
         let online = self.snapshot.as_ref();
         let saved_current = self
             .profile
             .bookmarks
             .iter()
             .any(|bookmark| bookmark.address == self.profile.address);
-        let home_active = self.panel != Panel::Settings
+        let home_active = !matches!(self.panel, Panel::Settings | Panel::Center)
             && !self.in_community()
             && !matches!(self.panel, Panel::ServerPreview(_));
         let settings_open = self.panel == Panel::Settings;
@@ -635,7 +597,7 @@ impl Workspace {
             .border_color(rgb(LINE))
             .child(rail_home_item(
                 home_active,
-                rail_rev,
+                hover,
                 scale,
                 cx,
                 |this, _, _| this.open_connections(),
@@ -651,7 +613,7 @@ impl Workspace {
                     .smooth_list(self, "rail-servers", cx)
                     .gap_2()
                     .children(online.filter(|_| !saved_current).map(|state| {
-                        let active = self.in_community();
+                        let active = self.panel == Panel::Chat;
                         rail_item_styled(
                             "rail-active-server",
                             format!("{} · {}", state.server, self.profile.address),
@@ -659,7 +621,7 @@ impl Workspace {
                             active,
                             Some(GREEN),
                             None,
-                            rail_rev,
+                            hover,
                             cx,
                             |this, _, _, _| this.open_community(),
                         )
@@ -675,8 +637,7 @@ impl Workspace {
                                     && self.profile.address == bookmark.address;
                                 let attempting_this = self.is_attempting_connection()
                                     && self.profile.address == bookmark.address;
-                                let active = (self.in_community()
-                                    && self.profile.address == bookmark.address)
+                                let active = (self.panel == Panel::Chat && online_this)
                                     || matches!(
                                         &self.panel,
                                         Panel::ServerPreview(addr) if addr == &bookmark.address
@@ -705,7 +666,7 @@ impl Workspace {
                                     active,
                                     status_color,
                                     None,
-                                    rail_rev,
+                                    hover,
                                     cx,
                                     move |this, event, w, cx| {
                                         if online_this {
@@ -724,7 +685,7 @@ impl Workspace {
                         crate::i18n::tr("连接或添加服务器"),
                         icon(IconName::Plus, 0xcde1ff, 20.),
                         false,
-                        rail_rev,
+                        hover,
                         cx,
                         |this, w, cx| {
                             this.open_connections();
@@ -750,7 +711,7 @@ impl Workspace {
                     self.panel == Panel::Directs,
                     None,
                     (dm_unread > 0).then(|| ("dock-directs-badge", corner_badge_text(dm_unread))),
-                    rail_rev,
+                    hover,
                     cx,
                     |this, _, _, _| {
                         if this.panel == Panel::Settings {
@@ -768,7 +729,7 @@ impl Workspace {
                 None,
                 (self.center.unread > 0)
                     .then(|| ("dock-center-badge", corner_badge_text(self.center.unread))),
-                rail_rev,
+                hover,
                 cx,
                 |this, _, _, _| this.toggle_center(),
             ))
@@ -796,7 +757,7 @@ impl Workspace {
                             .child(crate::i18n::tr("设置")),
                     ),
                 settings_open,
-                rail_rev,
+                hover,
                 cx,
                 |this, _, _| {
                     if this.panel == Panel::Settings {
@@ -2617,9 +2578,16 @@ impl Workspace {
                             .px_2()
                             .rounded_md()
                             .cursor_pointer()
-                            .bg(rgb(if drop_into { 0xc2dcff } else { background }))
-                            .when(drop_into, |row| row.border_1().border_color(rgb(BLUE)))
-                            .hover(|style| style.bg(rgb(BLUE_BG)))
+                            .bg(tint(
+                                background,
+                                BLUE_BG,
+                                self.motion.hover.level(("room", room as usize)),
+                            ))
+                            .on_hover(hover_target(("room", room as usize), cx))
+                            .when(drop_into, |row| {
+                                row.bg(rgb(0xc2dcff)).border_1().border_color(rgb(BLUE))
+                            })
+                            .active(|style| style.bg(rgb(0xc5dbfd)))
                             .when(
                                 self.admin() && self.tools().is_some() && filtered.is_none(),
                                 |row| {
@@ -2799,10 +2767,10 @@ impl Workspace {
                             entry
                         }
                     }));
-                animate_slide_down(
+                animate_slide_up(
                     branch,
                     branch_anim.map(|rev| (SharedString::from(format!("tree-expand-{room}")), rev)),
-                    6.,
+                    -4.,
                 )
             }))
     }
@@ -2859,8 +2827,12 @@ impl Workspace {
             .pl_1()
             .pr_2()
             .rounded_md()
-            .bg(rgb(if selected { BLUE_BG } else { CLOUD }))
-            .hover(|style| style.bg(rgb(0xe4ecf8)))
+            .bg(tint(
+                if selected { BLUE_BG } else { CLOUD },
+                0xe4ecf8,
+                self.motion.hover.level(("tree-member", member.voice_id)),
+            ))
+            .on_hover(hover_target(("tree-member", member.voice_id), cx))
             .cursor_pointer()
             .when(mine || self.can_manage(member), |row| {
                 row.on_drag(
@@ -2989,7 +2961,7 @@ impl Workspace {
                         .repeat_synced()
                         .with_max_fps(24.)
                         .with_easing(pulsating_between(0.76, 1.0)),
-                    |el, alpha| el.opacity(alpha),
+                    move |el, alpha| el.border_color(rgb(ring).opacity(alpha)),
                 )
                 .into_any_element()
         } else {
@@ -3245,6 +3217,24 @@ impl Workspace {
             )
     }
 
+    // The lookup map is keyed by random client IDs. Keep consecutive sends
+    // in submission order until the server replaces the optimistic rows.
+    fn pending_rows(&self) -> impl Iterator<Item = (&Uuid, &PendingText)> {
+        let mut rows = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                if let Some(peer) = self.private_active.as_ref() {
+                    pending.direct.as_ref() == Some(peer)
+                } else {
+                    pending.channel == self.selected
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(_, pending)| pending.queued_at);
+        rows.into_iter()
+    }
+
     fn chat(&self, roster_fits: bool, cx: &Context<Self>) -> Div {
         if let Some(peer) = &self.private_active
             && let Some(thread) = self.private.get(peer)
@@ -3315,33 +3305,17 @@ impl Workspace {
                     mine,
                     cx,
                 );
-                let animate = self
-                    .motion
-                    .is_live_message(message.id, self.profile.preferences.page_animations);
                 (
                     message.sent_at,
-                    animate_message_bubble(
-                        bubble,
-                        animate.then_some(("msg-anim", message.id.as_u128() as usize)),
-                        mine,
-                        false,
-                    ),
+                    self.motion.posts.row(message.id, bubble).into_any_element(),
                 )
             });
             let letter_posts = peer_letters.iter().map(|letter| {
                 let anim_id = crate::workspace::letter_anim_id(letter.id);
-                let animate = self
-                    .motion
-                    .is_live_message(anim_id, self.profile.preferences.page_animations);
                 let bubble = self.direct_letter_row(peer, letter, cx);
                 (
                     letter.sent_at,
-                    animate_message_bubble(
-                        bubble,
-                        animate.then_some(("msg-anim", anim_id.as_u128() as usize)),
-                        false,
-                        false,
-                    ),
+                    self.motion.posts.row(anim_id, bubble).into_any_element(),
                 )
             });
             return main_panel()
@@ -3355,45 +3329,35 @@ impl Workspace {
                     ),
                 )
                 .child(
-                    self.message_list(cx)
-                        .children(
-                            (thread.messages.is_empty()
-                                && peer_letters.is_empty()
-                                && !self.has_chat_files())
-                            .then(|| {
-                                empty_state(
-                                    IconName::MessagesSquare,
-                                    crate::i18n::tr("开始私聊"),
-                                    if can_offline {
-                                        crate::i18n::tr(
-                                            "在线时实时投递，对方离线时自动转为离线留言",
-                                        )
-                                    } else {
-                                        crate::i18n::tr("消息仅投递给当前在线的双方")
-                                    },
-                                )
-                            }),
-                        )
-                        .children(self.timeline(cx, live_posts.chain(letter_posts)))
-                        .children(
-                            self.pending
-                                .iter()
-                                .filter(|(_, pending)| pending.direct.as_ref() == Some(peer))
-                                .map(|(id, pending)| {
-                                    let animate = self.motion.is_live_message(
-                                        *id,
-                                        self.profile.preferences.page_animations,
-                                    );
-                                    animate_message_bubble(
-                                        self.pending_bubble_row(*id, pending),
-                                        animate.then_some(("msg-anim", id.as_u128() as usize)),
-                                        true,
-                                        false,
+                    self.message_viewport(
+                        self.message_list(cx)
+                            .children(
+                                (thread.messages.is_empty()
+                                    && peer_letters.is_empty()
+                                    && !self.has_chat_files())
+                                .then(|| {
+                                    empty_state(
+                                        IconName::MessagesSquare,
+                                        crate::i18n::tr("开始私聊"),
+                                        if can_offline {
+                                            crate::i18n::tr(
+                                                "在线时实时投递，对方离线时自动转为离线留言",
+                                            )
+                                        } else {
+                                            crate::i18n::tr("消息仅投递给当前在线的双方")
+                                        },
                                     )
                                 }),
-                        ),
+                            )
+                            .children(self.timeline(cx, live_posts.chain(letter_posts)))
+                            .children(self.pending_rows().map(|(id, pending)| {
+                                self.motion
+                                    .posts
+                                    .row(*id, self.pending_bubble_row(*id, pending))
+                            })),
+                        cx,
+                    ),
                 )
-                .children(self.jump_to_latest(cx))
                 .child(self.composer(can_send, disabled_reason, cx));
         }
         let Some(room) = self.selected.and_then(|id| self.channel(id)) else {
@@ -3674,23 +3638,12 @@ impl Workspace {
                                     cx,
                                 )
                             };
-                            let animate = !message.recalled
-                                && self.motion.is_live_message(
-                                    message.client_id,
-                                    self.profile.preferences.page_animations,
-                                );
-                            (
-                                message.sent_at,
-                                animate_message_bubble(
-                                    bubble,
-                                    animate.then_some((
-                                        "msg-anim",
-                                        message.client_id.as_u128() as usize,
-                                    )),
-                                    mine,
-                                    true,
-                                ),
-                            )
+                            let post = if message.recalled {
+                                bubble
+                            } else {
+                                self.motion.posts.row(message.client_id, bubble)
+                            };
+                            (message.sent_at, post.into_any_element())
                         })
                         .chain(
                             notices
@@ -3699,23 +3652,10 @@ impl Workspace {
                         ),
                 ),
             )
-            .children(
-                self.pending
-                    .iter()
-                    .filter(|(_, pending)| pending.channel == Some(id))
-                    .map(|(pending_id, pending)| {
-                        let animate = self
-                            .motion
-                            .is_live_message(*pending_id, self.profile.preferences.page_animations);
-                        let row = self.pending_text_post_row(*pending_id, pending);
-                        animate_message_bubble(
-                            row,
-                            animate.then_some(("msg-anim", pending_id.as_u128() as usize)),
-                            true,
-                            true,
-                        )
-                    }),
-            );
+            .children(self.pending_rows().map(|(pending_id, pending)| {
+                let row = self.pending_text_post_row(*pending_id, pending);
+                self.motion.posts.row(*pending_id, row)
+            }));
         let msg_list_el = if room.channel.text_only {
             msg_list
                 .test_support()
@@ -3732,8 +3672,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(msg_list_el)
-            .children(self.jump_to_latest(cx))
+            .child(self.message_viewport(msg_list_el, cx))
             .children(
                 self.text_error
                     .as_ref()
@@ -3982,7 +3921,12 @@ impl Workspace {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(CLOUD)))
+                    .bg(tint(
+                        WASH,
+                        CLOUD,
+                        self.motion.hover.level(("member", member.voice_id)),
+                    ))
+                    .on_hover(hover_target(("member", member.voice_id), cx))
                     .when(member.id == state.me || self.can_manage(member), |row| {
                         row.on_drag(
                             TreeDrag::User(member.voice_id, member.name.clone()),
@@ -4013,38 +3957,53 @@ impl Workspace {
                     })
             }))
             .children(is_text.then(|| self.offline_rows(cx)).flatten());
-        animate_slide_left(
-            roster,
-            self.motion
-                .roster
-                .current(anim)
-                .map(|rev| ("roster-slide-anim", rev)),
-            12.,
-        )
+        match self.motion.roster.current(anim) {
+            Some(rev) => appear(roster, ("roster-slide-anim", rev), 10., 0.),
+            None => roster.into_any_element(),
+        }
     }
 
-    fn jump_to_latest(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let anim = self.profile.preferences.page_animations;
-        (self.new_below > 0).then(|| {
-            animate_slide_up(
-                row().justify_center().py_1().child(
-                    action(
-                        "jump-latest",
-                        localized!("{} 条新消息", "{} new messages", self.new_below),
-                        Look::Soft,
-                        cx,
-                        |this, _, _| this.smooth_jump_to_bottom(),
-                    )
+    fn message_viewport(&self, list: impl IntoElement, cx: &Context<Self>) -> Div {
+        let unread = self.new_below;
+        let away = self.scroll.max_offset().y + self.scroll.offset().y > px(140.);
+        let show = (unread > 0 || away) && !self.scrolling.following();
+        let content = column().flex_1().min_h_0().min_w_0().child(list);
+        column()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(self.page_transition.feed(content))
+            .children(show.then(|| {
+                let button = Button::new("jump-latest")
+                    .small()
                     .icon(IconName::ArrowDown)
-                    .small(),
-                ),
-                self.motion
-                    .jump
-                    .current(anim)
-                    .map(|rev| ("jump-latest-anim", rev)),
-                8.,
-            )
-        })
+                    .rounded_full()
+                    .accessibility_label(crate::i18n::tr("滚动到最新消息"))
+                    .tooltip(crate::i18n::tr("滚动到最新消息"))
+                    .when(unread > 0, |b| {
+                        b.primary()
+                            .label(localized!("{unread} 条新消息", "{unread} new messages"))
+                    })
+                    .when(unread == 0, |b| b.outline())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.smooth_jump_to_bottom();
+                        cx.notify();
+                    }));
+                div()
+                    .absolute()
+                    .right_4()
+                    .bottom_3()
+                    .child(animate_slide_up(
+                        div().rounded_full().shadow_md().child(button),
+                        self.profile
+                            .preferences
+                            .page_animations
+                            .then_some("jump-latest-appear"),
+                        6.,
+                    ))
+            }))
     }
 
     /// Both text and media rows share the same left-aligned Discord author gutter,
@@ -4131,7 +4090,7 @@ impl Workspace {
             .items_center()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.jump_to_message(channel, target_id);
+                this.jump_to_message(channel, target_id, cx);
                 cx.notify();
             }))
             .child(
@@ -4177,69 +4136,71 @@ impl Workspace {
         let compact = self.profile.preferences.compact;
         let size = if compact { 30. } else { 38. };
         let msg_id = message.id;
-        let group_name = SharedString::from(format!("msg-row-{msg_id}"));
+        let hover = self.motion.hover.level(message.client_id);
         let picture = self.discord_avatar(&message.sender, &message.name, size);
         let can_recall = self.can_recall_message(channel, message);
-        let highlighted = self
+        let highlight = self
             .highlight_message
-            .is_some_and(|(ch, id, _)| ch == channel && id == msg_id);
+            .filter(|(ch, id, _)| *ch == channel && *id == msg_id);
         let reply_el = message
             .reply
             .as_ref()
             .map(|reply| self.discord_reply_strip(channel, msg_id, reply, compact, cx));
         let model = cx.weak_entity();
-        let copy_text = message.text.clone();
-        let reply_msg = message.clone();
-        let quick_actions = row()
-            .absolute()
-            .right_2()
-            .top_1()
-            .gap_0p5()
-            .px_1()
-            .py(px(2.))
-            .rounded_md()
-            .bg(rgb(PAPER))
-            .border_1()
-            .border_color(rgb(LINE))
-            .opacity(0.)
-            .group_hover(group_name.clone(), |s| s.opacity(1.))
-            .children((can_chat && can_reply).then(|| {
-                Button::new(("msg-quick-reply", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Quote, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("引用回复"))
-                    .tooltip(crate::i18n::tr("引用回复"))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.start_reply(channel, &reply_msg, w, cx);
-                        cx.notify();
-                    }))
-            }))
-            .child(
-                Button::new(("msg-quick-copy", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Copy, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("复制消息"))
-                    .tooltip(crate::i18n::tr("复制消息"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        this.notice = Some(crate::i18n::tr("已复制消息").into());
-                        cx.notify();
-                    })),
-            )
-            .children(can_recall.then(|| {
-                Button::new(("msg-quick-recall", msg_id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(IconName::Undo2, MUTED, 13.))
-                    .accessibility_label(crate::i18n::tr("撤回消息"))
-                    .tooltip(crate::i18n::tr("撤回消息"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recall_message(channel, msg_id);
-                        cx.notify();
-                    }))
-            }));
+        let quick_actions = (hover > 0.).then(|| {
+            let copy_text = message.text.clone();
+            let reply_msg = message.clone();
+            row()
+                .absolute()
+                .right_2()
+                .top_1()
+                .gap_0p5()
+                .px_1()
+                .py(px(2.))
+                .rounded_md()
+                .bg(rgb(PAPER))
+                .border_1()
+                .border_color(rgb(LINE))
+                .opacity(hover)
+                .shadow_sm()
+                .children((can_chat && can_reply).then(|| {
+                    Button::new(("msg-quick-reply", msg_id as usize))
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(IconName::Quote, MUTED, 13.))
+                        .accessibility_label(crate::i18n::tr("引用回复"))
+                        .tooltip(crate::i18n::tr("引用回复"))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.start_reply(channel, &reply_msg, w, cx);
+                            cx.notify();
+                        }))
+                }))
+                .child(
+                    Button::new(("msg-quick-copy", msg_id as usize))
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(IconName::Copy, MUTED, 13.))
+                        .accessibility_label(crate::i18n::tr("复制消息"))
+                        .tooltip(crate::i18n::tr("复制消息"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            this.notice = Some(crate::i18n::tr("已复制消息").into());
+                            cx.notify();
+                        })),
+                )
+                .children(can_recall.then(|| {
+                    Button::new(("msg-quick-recall", msg_id as usize))
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(IconName::Undo2, MUTED, 13.))
+                        .accessibility_label(crate::i18n::tr("撤回消息"))
+                        .tooltip(crate::i18n::tr("撤回消息"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.recall_message(channel, msg_id);
+                            cx.notify();
+                        }))
+                }))
+        });
         let post_row = row()
             .w_full()
             .min_w_0()
@@ -4293,7 +4254,7 @@ impl Workspace {
         div().w_full().min_w_0().child(
             column()
                 .id(("message-row", msg_id as usize))
-                .group(group_name)
+                .on_hover(hover_target(message.client_id, cx))
                 .test_support()
                 .relative()
                 .w_full()
@@ -4303,11 +4264,29 @@ impl Workspace {
                 .px_2()
                 .py(px(if compact { 2. } else { 5. }))
                 .rounded_md()
-                .when(highlighted, |v| v.bg(rgb(0xe8f1ff)))
-                .hover(|v| v.bg(rgb(0xf0f4fa)))
+                .bg(tint(PAPER, 0xf0f4fa, hover))
+                .children(highlight.map(|(_, _, revision)| {
+                    let wash = div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_md()
+                        .bg(rgb(BLUE_BG))
+                        .border_l_2()
+                        .border_color(rgb(BLUE));
+                    if self.profile.preferences.page_animations && !cx.reduce_motion() {
+                        wash.with_animation(
+                            ("quote-flash", revision),
+                            Animation::new(Duration::from_millis(1050)).with_max_fps(24.),
+                            |el, p| el.opacity(1. - ((p - 0.35) / 0.65).clamp(0., 1.)),
+                        )
+                        .into_any_element()
+                    } else {
+                        wash.into_any_element()
+                    }
+                }))
                 .children(reply_el)
                 .child(post_row)
-                .child(quick_actions)
+                .children(quick_actions)
                 .context_menu(move |menu, w, cx| {
                     menus::message_menu(menu, &model, channel, msg_id, w, cx)
                 }),
@@ -4817,7 +4796,10 @@ impl Workspace {
         }
         column()
             .flex_shrink_0()
-            .children((enabled && self.emoji).then(|| self.emoji_picker(cx)))
+            .children(
+                (enabled && self.emoji)
+                    .then(|| appear(self.emoji_picker(cx), "emoji-appear", 0., 5.)),
+            )
             .children(self.files.problem.as_ref().map(|problem| {
                 row()
                     .px_4()
@@ -4842,7 +4824,8 @@ impl Workspace {
                     .then(|| self.active_reply().cloned())
                     .flatten()
                     .map(|reply| {
-                        row()
+                        let reply_id = reply.id;
+                        let bar = row()
                             .id("reply-preview-bar")
                             .test_support()
                             .px_4()
@@ -4884,7 +4867,8 @@ impl Workspace {
                                 false,
                                 cx,
                                 |this, _, _| this.clear_reply(),
-                            ))
+                            ));
+                        appear(bar, ("reply-appear", reply_id as usize), 0., 4.)
                     }),
             )
             .child(view)
@@ -5016,15 +5000,68 @@ fn preview_stat(label: &'static str, value: String) -> Div {
         )
 }
 
+fn hover_target<T: Into<ElementId>>(
+    id: T,
+    cx: &Context<Workspace>,
+) -> impl Fn(&bool, &mut Window, &mut App) + use<T> {
+    track_hover(id.into(), cx.weak_entity())
+}
+
+pub(crate) fn track_hover(
+    id: ElementId,
+    model: WeakEntity<Workspace>,
+) -> impl Fn(&bool, &mut Window, &mut App) {
+    move |over, _, cx| {
+        let _ = model.update(cx, |this, cx| {
+            this.motion
+                .hover
+                .set(id.clone(), *over, cx.background_executor().now());
+            cx.notify();
+        });
+    }
+}
+
+fn tint(base: u32, accent: u32, level: f32) -> Rgba {
+    rgb(base).blend(rgb(accent).opacity(level))
+}
+
+// Keep the hit area fixed. The indicator grows from its midpoint and the
+// circular server icon rounds into a tile on hover or selection.
+fn rail_slot(id: &ElementId, active: bool, level: f32, cx: &Context<Workspace>) -> Stateful<Div> {
+    let height = if active { 32. } else { 16. * level };
+    row()
+        .id(SharedString::from(format!("rail-slot-{id:?}")))
+        .relative()
+        .w_full()
+        .justify_center()
+        .flex_shrink_0()
+        .on_hover(hover_target(id.clone(), cx))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .w(px(4.))
+                .rounded_r_full()
+                .bg(rgb(PAPER))
+                .with_spring(
+                    "rail-selection",
+                    SpringAnimation::new(SpringConfig::new(1600., 80., 1.))
+                        .to(height)
+                        .with_epsilon(0.1),
+                    |pill, h| pill.h(px(h.max(0.))).opacity((h / 10.).clamp(0., 1.)),
+                ),
+        )
+}
+
 fn rail_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     mark: impl IntoElement,
     active: bool,
-    rail_rev: Option<usize>,
+    hover: &Hover,
     cx: &Context<Workspace>,
     handler: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     rail_item_styled(
         id,
         label,
@@ -5032,7 +5069,7 @@ fn rail_item(
         active,
         None,
         None,
-        rail_rev,
+        hover,
         cx,
         move |this, _, window, cx| handler(this, window, cx),
     )
@@ -5054,104 +5091,84 @@ fn rail_item_styled(
     active: bool,
     status_color: Option<u32>,
     corner_badge: Option<(&'static str, SharedString)>,
-    rail_rev: Option<usize>,
+    hover: &Hover,
     cx: &Context<Workspace>,
     handler: impl Fn(&mut Workspace, &ClickEvent, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let label = label.into();
-    let pill = active.then(|| {
-        let base = div()
-            .absolute()
-            .left_0()
-            .w(px(3.5))
-            .rounded_r_full()
-            .bg(rgb(0x8bb8ff));
-        match rail_rev {
-            Some(rev) => base
-                .with_animation(
-                    ("rail-pill-anim", rev),
-                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                    |bar, p| bar.h(px(8. + 16. * p)).opacity(0.4 + 0.6 * p),
-                )
-                .into_any_element(),
-            None => base.h(px(24.)).into_any_element(),
-        }
-    });
-    row()
-        .relative()
-        .w_full()
-        .justify_center()
-        .flex_shrink_0()
-        .children(pill)
-        .child(
-            div()
-                .relative()
-                .size(px(44.))
-                .flex_shrink_0()
-                .child(
-                    Button::new(id)
-                        .custom(ButtonCustomVariant::new(cx))
-                        .p_0()
-                        .size(px(44.))
-                        .flex_shrink_0()
-                        .accessibility_label(label.clone())
-                        .tooltip(label)
-                        .child(
-                            row()
-                                .relative()
-                                .size(px(42.))
-                                .justify_center()
-                                .rounded(px(if active { 13. } else { 15. }))
-                                .bg(rgb(if active { BLUE } else { 0x263e60 }))
-                                .border_1()
-                                .border_color(rgb(if active { 0x6196fb } else { 0x344e71 }))
-                                .hover(|style| {
-                                    if active {
-                                        style.bg(rgb(0x2a69dc)).border_color(rgb(0x7aa8ff))
-                                    } else {
-                                        style.bg(rgb(0x334f78)).border_color(rgb(0x557eb8))
-                                    }
-                                })
-                                .child(mark)
-                                .children(status_color.map(|color| {
-                                    div()
-                                        .absolute()
-                                        .right(px(2.))
-                                        .bottom(px(2.))
-                                        .size(px(9.))
-                                        .rounded_full()
-                                        .bg(rgb(color))
-                                        .border_1()
-                                        .border_color(rgb(RAIL))
-                                })),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            handler(this, event, window, cx);
-                            cx.notify();
-                        })),
-                )
-                .children(corner_badge.map(|(badge_id, text)| {
-                    row()
-                        .id(badge_id)
-                        .test_support()
-                        .absolute()
-                        .top(px(-2.))
-                        .right(px(-2.))
-                        .min_w(px(17.))
-                        .h(px(17.))
-                        .px(px(4.))
-                        .justify_center()
-                        .rounded_full()
-                        .bg(rgb(0xd93b48))
-                        .border_1()
-                        .border_color(rgb(RAIL))
-                        .text_color(rgb(PAPER))
-                        .text_size(px(10.))
-                        .line_height(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(text)
-                })),
-        )
+    let id = id.into();
+    let level = hover.level(id.clone());
+    let radius = if active { 13. } else { 21. - 8. * level };
+    rail_slot(&id, active, level, cx).child(
+        div()
+            .relative()
+            .size(px(44.))
+            .flex_shrink_0()
+            .child(
+                Button::new(id)
+                    .custom(ButtonCustomVariant::new(cx))
+                    .p_0()
+                    .size(px(44.))
+                    .flex_shrink_0()
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .child(
+                        row()
+                            .relative()
+                            .size(px(42.))
+                            .justify_center()
+                            .rounded(px(radius))
+                            .bg(if active {
+                                tint(BLUE, 0x2a69dc, level)
+                            } else {
+                                tint(0x263e60, 0x345d9d, level)
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                tint(0x6196fb, 0x7aa8ff, level)
+                            } else {
+                                tint(0x344e71, 0x557eb8, level)
+                            })
+                            .child(mark)
+                            .children(status_color.map(|color| {
+                                div()
+                                    .absolute()
+                                    .right(px(2.))
+                                    .bottom(px(2.))
+                                    .size(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(color))
+                                    .border_1()
+                                    .border_color(rgb(RAIL))
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        handler(this, event, window, cx);
+                        cx.notify();
+                    })),
+            )
+            .children(corner_badge.map(|(badge_id, text)| {
+                row()
+                    .id(badge_id)
+                    .test_support()
+                    .absolute()
+                    .top(px(-2.))
+                    .right(px(-2.))
+                    .min_w(px(17.))
+                    .h(px(17.))
+                    .px(px(4.))
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(0xd93b48))
+                    .border_1()
+                    .border_color(rgb(RAIL))
+                    .text_color(rgb(PAPER))
+                    .text_size(px(10.))
+                    .line_height(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(text)
+            })),
+    )
 }
 
 fn drop_insert_line(top: bool) -> Div {
@@ -5180,62 +5197,38 @@ fn drop_insert_line(top: bool) -> Div {
 
 fn rail_home_item(
     active: bool,
-    rail_rev: Option<usize>,
+    hover: &Hover,
     scale: f32,
     cx: &Context<Workspace>,
     handler: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Div {
-    let pill = active.then(|| {
-        let base = div()
-            .absolute()
-            .left_0()
-            .w(px(3.5))
-            .rounded_r_full()
-            .bg(rgb(0x8bb8ff));
-        match rail_rev {
-            Some(rev) => base
-                .with_animation(
-                    ("rail-pill-anim", rev),
-                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                    |bar, p| bar.h(px(8. + 16. * p)).opacity(0.4 + 0.6 * p),
-                )
-                .into_any_element(),
-            None => base.h(px(24.)).into_any_element(),
-        }
-    });
-    let radius = if active { 13. } else { 15. };
-    row()
-        .relative()
-        .w_full()
-        .justify_center()
-        .flex_shrink_0()
-        .children(pill)
-        .child(
-            Button::new("rail-home")
-                .custom(ButtonCustomVariant::new(cx))
-                .p_0()
-                .size(px(44.))
-                .flex_shrink_0()
-                .accessibility_label(crate::i18n::tr("PigeonChat 首页"))
-                .tooltip(crate::i18n::tr("PigeonChat 首页"))
-                .child(
-                    row()
-                        .size(px(42.))
-                        .justify_center()
-                        .overflow_hidden()
-                        .rounded(px(radius))
-                        .bg(rgb(BLUE))
-                        .border_1()
-                        .border_color(rgb(if active { 0x7aa8ff } else { 0x3b5e96 }))
-                        .opacity(if active { 1. } else { 0.88 })
-                        .hover(|style| style.opacity(1.).border_color(rgb(0x7aa8ff)))
-                        .child(app_icon(40., scale).rounded(px(radius - 1.))),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    handler(this, window, cx);
-                    cx.notify();
-                })),
-        )
+) -> Stateful<Div> {
+    let level = hover.level("rail-home");
+    let radius = if active { 13. } else { 21. - 8. * level };
+    rail_slot(&"rail-home".into(), active, level, cx).child(
+        Button::new("rail-home")
+            .custom(ButtonCustomVariant::new(cx))
+            .p_0()
+            .size(px(44.))
+            .flex_shrink_0()
+            .accessibility_label(crate::i18n::tr("PigeonChat 首页"))
+            .tooltip(crate::i18n::tr("PigeonChat 首页"))
+            .child(
+                row()
+                    .size(px(42.))
+                    .justify_center()
+                    .overflow_hidden()
+                    .rounded(px(radius))
+                    .bg(rgb(BLUE))
+                    .border_1()
+                    .border_color(rgb(if active { 0x7aa8ff } else { 0x3b5e96 }))
+                    .opacity(if active { 1. } else { 0.88 + 0.12 * level })
+                    .child(app_icon(40., scale).rounded(px(radius - 1.))),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                handler(this, window, cx);
+                cx.notify();
+            })),
+    )
 }
 
 fn server_mark(name: &str, active: bool) -> Div {
@@ -5375,56 +5368,33 @@ fn status_dot(
     }
 }
 
-fn animate_slide_up<E, I>(element: E, id: Option<I>, distance: f32) -> AnyElement
-where
-    E: IntoElement + Styled + 'static,
-    I: Into<ElementId>,
-{
-    match id {
-        Some(id) => element
-            .relative()
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                move |el, p| el.top(px(distance * (1. - p))).opacity(0.45 + 0.55 * p),
-            )
-            .into_any_element(),
-        None => element.into_any_element(),
-    }
+pub(crate) fn appear<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    x: f32,
+    y: f32,
+) -> AnyElement {
+    element
+        .relative()
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(155)).with_easing(ease),
+            move |el, p| {
+                el.top(px(y * (1. - p)))
+                    .left(px(x * (1. - p)))
+                    .opacity(0.48 + 0.52 * p)
+            },
+        )
+        .into_any_element()
 }
 
-fn animate_slide_down<E, I>(element: E, id: Option<I>, distance: f32) -> AnyElement
-where
-    E: IntoElement + Styled + 'static,
-    I: Into<ElementId>,
-{
+fn animate_slide_up<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: Option<impl Into<ElementId>>,
+    distance: f32,
+) -> AnyElement {
     match id {
-        Some(id) => element
-            .relative()
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                move |el, p| el.top(px(-distance * (1. - p))).opacity(0.45 + 0.55 * p),
-            )
-            .into_any_element(),
-        None => element.into_any_element(),
-    }
-}
-
-fn animate_slide_left<E, I>(element: E, id: Option<I>, distance: f32) -> AnyElement
-where
-    E: IntoElement + Styled + 'static,
-    I: Into<ElementId>,
-{
-    match id {
-        Some(id) => element
-            .relative()
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                move |el, p| el.left(px(distance * (1. - p))).opacity(0.5 + 0.5 * p),
-            )
-            .into_any_element(),
+        Some(id) => appear(element, id, 0., distance),
         None => element.into_any_element(),
     }
 }
@@ -5436,54 +5406,11 @@ where
     let wrapped = div().relative().child(element);
     match id {
         Some(id) => wrapped
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |el, p| el.top(px(-2.5 * (PI * p).sin())),
-            )
+            .with_animation(id, Animation::new(Duration::from_millis(150)), |el, p| {
+                el.top(px(-2. * (PI * p).sin()))
+            })
             .into_any_element(),
         None => wrapped.into_any_element(),
-    }
-}
-
-fn animate_message_bubble<I>(element: Div, id: Option<I>, mine: bool, flat_post: bool) -> AnyElement
-where
-    I: Into<ElementId>,
-{
-    match id {
-        Some(id) => {
-            let x_offset = if flat_post {
-                0.
-            } else if mine {
-                4.
-            } else {
-                -4.
-            };
-            let y_offset = 6.;
-            // Keep the direct child of `message_list` completely fixed in layout
-            // so animating `.top(...)` never alters `ScrollHandle::max_offset()`
-            // while `Scrolling` smoothly eases `offset.y` in exact lockstep.
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .child(
-                    element.relative().with_animation(
-                        id,
-                        Animation::new(Duration::from_millis(
-                            crate::scrolling::MESSAGE_SCROLL_DURATION_MS,
-                        ))
-                        .with_easing(ease_out_quint()),
-                        move |el, p| {
-                            let remain = 1. - p;
-                            el.top(px(y_offset * remain))
-                                .when(x_offset != 0., |el| el.left(px(x_offset * remain)))
-                                .opacity(0.25 + 0.75 * p)
-                        },
-                    ),
-                )
-                .into_any_element()
-        }
-        None => element.into_any_element(),
     }
 }
 
@@ -5494,11 +5421,10 @@ where
     let wrapped = div().relative().child(element);
     match id {
         Some(id) => wrapped
-            .with_animation(
-                id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |el, p| el.left(px(3.5 * (PI * p).sin())),
-            )
+            .with_animation(id, Animation::new(Duration::from_millis(165)), |el, p| {
+                let pulse = (PI * p).sin();
+                el.top(px(-1.5 * pulse)).opacity(1. - 0.14 * pulse)
+            })
             .into_any_element(),
         None => wrapped.into_any_element(),
     }
@@ -6047,21 +5973,7 @@ fn chat_bubble(
 
 #[cfg(test)]
 mod transition_tests {
-    use super::{ContentPage, PageTransition, SettingsPage, UiMotion};
-
-    #[test]
-    fn animation_changes_only_on_navigation_and_stops_when_disabled() {
-        let mut state = PageTransition::default();
-        assert_eq!(state.update(ContentPage::Connections, true), None);
-        let settings = || ContentPage::Settings(SettingsPage::Appearance);
-        let first = state.update(settings(), true).unwrap();
-        assert_eq!(state.update(settings(), true), Some(first));
-        assert_eq!(state.update(settings(), false), None);
-        assert_eq!(state.update(ContentPage::Connections, false), None);
-        assert_eq!(state.update(ContentPage::Connections, true), None);
-        let next = state.update(settings(), true).unwrap();
-        assert!(next > first);
-    }
+    use super::UiMotion;
 
     #[test]
     fn ui_motion_triggers_only_on_state_changes_and_honors_disabled_flag() {
@@ -6087,12 +5999,5 @@ mod transition_tests {
         assert_eq!(motion.send_revision(false), None);
         motion.note_message_sent(true);
         assert!(motion.send_revision(true).unwrap() > send1);
-
-        let id_a = uuid::Uuid::new_v4();
-        let id_b = uuid::Uuid::new_v4();
-        motion.note_live_message(id_a, true);
-        assert!(motion.is_live_message(id_a, true));
-        assert!(!motion.is_live_message(id_a, false));
-        assert!(!motion.is_live_message(id_b, true));
     }
 }

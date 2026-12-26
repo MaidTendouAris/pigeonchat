@@ -6,6 +6,7 @@ mod resources;
 mod tests;
 mod trace;
 
+use super::options::Extra;
 use frames::History;
 use pigeon_client::{NetworkStats, OverlayMetrics, OverlayPreferences};
 use std::{
@@ -16,11 +17,29 @@ use std::{
 use tokio::sync::watch;
 
 const PERIOD: Duration = Duration::from_millis(250);
+
+// A manual, one-shot diagnostic, independent of preview and ETW. Two reads
+// let PDH pick the busy adapter, just as it does during gameplay.
+pub(super) fn check_sensors() -> Load {
+    let mut resources = resources::Resources::default();
+    let extra = Extra {
+        cpu_temp: true,
+        gpu_temp: true,
+        cpu_frequency: true,
+        gpu_frequency: true,
+        cpu_power: true,
+        gpu_power: true,
+        ..Default::default()
+    };
+    resources.sample_for(Default::default(), extra, 0);
+    thread::sleep(Duration::from_secs(1));
+    resources.sample_for(Default::default(), extra, 0)
+}
 pub(super) const STEP_US: i64 = 100_000;
 pub(super) const VISIBLE: usize = 48;
 // Keep completed buckets ahead of the viewport for playback between samples.
-const BARS: usize = VISIBLE + 8;
-pub(super) const PLOT_TICK: Duration = Duration::from_millis(32);
+pub(super) const BARS: usize = VISIBLE + 8;
+pub(super) const PLOT_TICK: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Graph {
@@ -56,34 +75,24 @@ impl Playback {
         // Draw a little behind the incoming stream. Old peaks keep their
         // original timestamps when the next 250 ms batch arrives.
         const DELAY: i64 = 350_000;
-        let (start, base, chain) =
-            *self
-                .origin
-                .get_or_insert((now, graph.last - DELAY, graph.chain));
-        let elapsed = now.saturating_duration_since(start).as_micros() as i64;
-        let mut cursor = base + elapsed;
-        if !preview
-            && (chain != graph.chain || (changed && (cursor - graph.last + DELAY).abs() > 300_000))
-        {
-            cursor = graph.last - DELAY;
-            self.origin = Some((now, cursor, graph.chain));
+        if self.origin.is_some_and(|(_, _, key)| key != graph.chain) {
+            *self = Self::default();
         }
+        let (start, base, _) = *self
+            .origin
+            .get_or_insert((now, graph.last - DELAY, graph.chain));
+        let elapsed = now.saturating_duration_since(start).as_micros() as i64;
         let window = VISIBLE as i64 * STEP_US;
         let start_us = (graph.last / STEP_US + 1 - BARS as i64) * STEP_US;
-        // An unrelated CPU or network update during a stall must not
-        // rewind the graph to replay the last few buckets.
-        if !preview {
-            if chain == graph.chain {
-                cursor = cursor.max(self.cursor);
-            }
-            self.cursor = cursor.min(graph.last);
-        }
+        // Sample timestamps and Instant are both monotonic. A delayed/empty
+        // ETW batch must never pull the playhead back or stop its movement.
+        self.cursor = base + elapsed;
         let offset = if preview {
             elapsed % window
         } else {
-            (self.cursor - window - start_us).clamp(0, (BARS - VISIBLE) as i64 * STEP_US)
+            (self.cursor - window - start_us).clamp(0, BARS as i64 * STEP_US)
         };
-        self.next = (preview || cursor < graph.last).then_some(now + PLOT_TICK);
+        self.next = (preview || offset < BARS as i64 * STEP_US).then_some(now + PLOT_TICK);
         let moved = self.offset != offset;
         self.offset = offset;
         moved
@@ -117,6 +126,18 @@ pub(super) struct Load {
     pub gpu: Option<u8>,
     pub ram_mib: Option<u64>,
     pub vram_mib: Option<u64>,
+    pub cpu_temp: Option<u16>,
+    pub gpu_temp: Option<u16>,
+    pub cpu_mhz: Option<u32>,
+    pub gpu_mhz: Option<u32>,
+    pub mem_mhz: Option<u32>,
+    pub fan_rpm: Option<u32>,
+    pub cpu_w: Option<u32>,
+    pub gpu_w: Option<u32>,
+    pub game_cpu: Option<u8>,
+    pub game_gpu: Option<u8>,
+    pub game_ram_mib: Option<u64>,
+    pub game_vram_mib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,9 +146,17 @@ pub(super) struct Sample {
     pub load: Load,
     pub chat: Option<(u64, Option<u32>)>,
     pub preview: bool,
+    pub trail: Option<Graph>,
 }
 
 impl Sample {
+    pub(super) fn graph(&self) -> Option<&Graph> {
+        match &self.frames {
+            Frames::Live(t) => Some(&t.graph),
+            Frames::NoPresents => self.trail.as_ref(),
+            _ => None,
+        }
+    }
     pub(super) fn example() -> Self {
         Self {
             frames: Frames::Live(Timing {
@@ -150,9 +179,22 @@ impl Sample {
                 gpu: Some(82),
                 ram_mib: Some(12900),
                 vram_mib: Some(6420),
+                cpu_temp: Some(68),
+                gpu_temp: Some(72),
+                cpu_mhz: Some(4210),
+                gpu_mhz: Some(1890),
+                mem_mhz: Some(7000),
+                fan_rpm: Some(1650),
+                cpu_w: Some(45),
+                gpu_w: Some(108),
+                game_cpu: Some(24),
+                game_gpu: Some(78),
+                game_ram_mib: Some(5230),
+                game_vram_mib: Some(4870),
             },
             chat: Some((28, Some(0))),
             preview: true,
+            trail: None,
         }
     }
 }
@@ -160,6 +202,7 @@ impl Sample {
 pub(super) struct Panel {
     playback: Playback,
     plot: bool,
+    extra: Extra,
     metrics: Option<OverlayMetrics>,
     pub(super) sample: Sample,
     pub(super) dirty: bool,
@@ -167,10 +210,16 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    #[cfg(test)]
     pub(super) fn new(prefs: OverlayPreferences, preview: bool) -> Self {
-        let enabled = prefs.show_performance();
+        Self::with_extra(prefs, Extra::default(), preview)
+    }
+
+    pub(super) fn with_extra(prefs: OverlayPreferences, extra: Extra, preview: bool) -> Self {
+        let enabled = extra.enabled(prefs);
         Self {
             playback: Playback::default(),
+            extra,
             plot: enabled && prefs.metrics.graph,
             metrics: (enabled && !preview).then_some(prefs.metrics),
             sample: if enabled && preview {
@@ -189,11 +238,16 @@ impl Panel {
 
     pub(super) fn scroll(&mut self, now: Instant) -> bool {
         if self.plot
-            && let Frames::Live(t) = &self.sample.frames
+            && let Some(graph) = self.sample.graph()
         {
-            return self
+            let moved = self
                 .playback
-                .tick(&t.graph, self.sample.preview, now, self.dirty);
+                .tick(graph, self.sample.preview, now, self.dirty);
+            if self.playback.next.is_none() && self.sample.trail.is_some() {
+                self.sample.trail = None;
+                self.dirty = true;
+            }
+            return moved;
         }
         if self.playback.origin.is_some() {
             self.playback = Playback::default();
@@ -209,7 +263,10 @@ impl Panel {
     }
 
     pub(super) fn connect(&mut self, sampler: &mut Option<Sampler>, pid: u32) {
-        let Some(metrics) = self.metrics.filter(|m| m.frames() || m.resources()) else {
+        let Some(metrics) = self
+            .metrics
+            .filter(|m| m.frames() || m.resources() || self.extra != Extra::default())
+        else {
             return;
         };
         if sampler.is_none() {
@@ -218,7 +275,10 @@ impl Panel {
         let (tx, rx) = watch::channel(Sample::default());
         if let Some(worker) = sampler
             && pid != 0
-            && worker.requests.send(Some((pid, metrics, tx))).is_ok()
+            && worker
+                .requests
+                .send(Some((pid, metrics, self.extra, tx)))
+                .is_ok()
         {
             self.rx = Some(rx);
         } else {
@@ -250,6 +310,9 @@ impl Panel {
                 (if metrics.latency { s.rtt_ms } else { 0 }, loss)
             });
         }
+        if self.plot && matches!(next.frames, Frames::NoPresents) {
+            next.trail = self.sample.graph().copied();
+        }
         if self.sample != next {
             self.dirty = true;
             self.sample = next;
@@ -257,21 +320,39 @@ impl Panel {
     }
 }
 
-type Request = (u32, OverlayMetrics, watch::Sender<Sample>);
+type Request = (u32, OverlayMetrics, Extra, watch::Sender<Sample>);
 
 pub(super) struct Sampler {
     requests: mpsc::Sender<Option<Request>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
+// Lower the priority of our own background sampling threads only.
+fn background_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 impl Sampler {
     fn start() -> std::io::Result<Self> {
-        let (requests, rx) = mpsc::channel();
+        let (requests, rx) = mpsc::channel::<Option<Request>>();
         let worker = thread::Builder::new()
             .name("pigeon-monitor".into())
             .spawn(move || {
+                background_priority();
+                let mut loads = None;
                 let mut request = rx.recv().ok().flatten();
-                while let Some((pid, metrics, tx)) = request {
+                while let Some((pid, metrics, extra, tx)) = request {
+                    if (metrics.resources() || extra != Extra::default()) && !tx.is_closed() {
+                        loads = loads.or_else(|| resource_worker().ok());
+                        if let Some(worker) = &loads {
+                            let _ = worker.send((pid, metrics, extra, tx.clone()));
+                        }
+                    }
                     request = run(pid, metrics, tx, &rx);
                 }
             })?;
@@ -291,7 +372,38 @@ impl Drop for Sampler {
     }
 }
 
-// A new fullscreen target gets its own receiver and fresh frame history.
+// Optional COM providers and GPU drivers can take hundreds of milliseconds
+// to answer, especially on a hybrid laptop. They must never hold up ETW,
+// the application thread or teardown. Only one resource worker can run.
+fn resource_worker() -> std::io::Result<mpsc::Sender<Request>> {
+    let (sender, rx) = mpsc::channel::<Request>();
+    thread::Builder::new()
+        .name("pigeon-sensors".into())
+        .spawn(move || {
+            background_priority();
+            let mut pending = rx.recv().ok();
+            while let Some((pid, metrics, extra, tx)) = pending.take() {
+                let mut resources = resources::Resources::default();
+                while !tx.is_closed() {
+                    let load = resources.sample_for(metrics, extra, pid);
+                    tx.send_modify(|s| s.load = load);
+                    match rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(next) => {
+                            pending = Some(next);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                drop(resources);
+                pending = pending.or_else(|| rx.recv().ok());
+            }
+        })?;
+    Ok(sender)
+}
+
+// A new foreground target gets its own receiver and fresh frame history.
 // Switching targets cannot mix data, even if Windows is slow to close ETW.
 fn run(
     pid: u32,
@@ -299,36 +411,21 @@ fn run(
     tx: watch::Sender<Sample>,
     rx: &mpsc::Receiver<Option<Request>>,
 ) -> Option<Request> {
-    if !tx.is_closed() {
-        let mut trace = metrics.frames().then(|| trace::Trace::start(pid));
-        let mut history = History::new(metrics);
-        let mut resources = resources::Resources::default();
-        let mut sample = Sample::default();
-        let mut next_load = Instant::now();
-        while !tx.is_closed() {
-            let now = Instant::now();
-            sample.frames = match &mut trace {
-                Some(Ok(trace)) => trace.read(&mut history),
-                Some(Err(reason)) => *reason,
-                None => Frames::Waiting,
-            };
-            if metrics.resources() && now >= next_load {
-                sample.load = resources.sample(metrics);
-                next_load = now + Duration::from_secs(1);
+    if metrics.frames() && !tx.is_closed() {
+        match trace::Trace::start(pid) {
+            Ok(mut trace) => {
+                let mut history = History::new(metrics);
+                while !tx.is_closed() {
+                    let frames = trace.read(&mut history);
+                    tx.send_modify(|s| s.frames = frames);
+                    match rx.recv_timeout(PERIOD) {
+                        Ok(next) => return next,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
             }
-            if tx.send(sample).is_err() {
-                break;
-            }
-            let period = if matches!(trace, Some(Ok(_))) {
-                PERIOD
-            } else {
-                Duration::from_secs(1)
-            };
-            match rx.recv_timeout(period) {
-                Ok(next) => return next,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+            Err(reason) => tx.send_modify(|s| s.frames = reason),
         }
     }
     // No timer, trace, active PDH query, or retained sample while hidden.
