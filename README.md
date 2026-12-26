@@ -1,225 +1,186 @@
 <div align="center">
-  <img src="apps/desktop/assets/pigeonchat.svg" width="96" height="96" alt="PigeonChat Logo" />
+  <img src="apps/desktop/assets/pigeonchat.svg" width="88" height="88" alt="PigeonChat" />
   <h1>PigeonChat</h1>
-  <p><strong>面向游戏小队与小型社区的自托管语音与轻量文字聊天应用</strong></p>
-  <p>类自部署 Discord 的桌面工作区 · 更接近 TeamSpeak 3 的语音内核与频道治理 · 专为低配自建服务器设计</p>
-
+  <p><strong>给游戏小队和小型社区的自托管语音与文字聊天</strong></p>
+  <p>自己开服，队友用地址和昵称加入。语音优先，聊天历史、附件和离线留言按需开启。</p>
   <p>
-    <img src="https://img.shields.io/badge/Rust-1.100%2B%20%7C%20Edition%202024-orange?logo=rust" alt="Rust" />
-    <img src="https://img.shields.io/badge/Transport-QUIC%20%2F%20TLS%201.3%20(v3)-235FCE" alt="QUIC" />
-    <img src="https://img.shields.io/badge/Audio-Opus%2048kHz%20%C2%B7%20AEC3-159C95" alt="Audio" />
-    <img src="https://img.shields.io/badge/Desktop-GPUI%20(Windows%20%E4%BC%98%E5%85%88)-2B6DE2" alt="GPUI" />
-    <img src="https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite" alt="SQLite" />
+    <a href="https://github.com/MaidTendouAris/pigeonchat/releases/latest"><img src="https://img.shields.io/github/v/release/MaidTendouAris/pigeonchat?label=Release&amp;color=235FCE" alt="最新正式版" /></a>
+    <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.100.1-orange?logo=rust" alt="Rust 1.100.1" /></a>
+    <a href="docs/voice-transport.md"><img src="https://img.shields.io/badge/Voice-Opus%2048%20kHz-159C95" alt="Opus 48 kHz" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-475569" alt="Apache 2.0" /></a>
   </p>
-
   <p>
-    <a href="#项目定位为什么更接近-teamspeak">项目定位</a> ·
-    <a href="#核心特性">核心特性</a> ·
+    <a href="https://github.com/MaidTendouAris/pigeonchat/releases/latest"><strong>下载正式版</strong></a> ·
+    <a href="#应用截图">应用截图</a> ·
     <a href="#快速开始">快速开始</a> ·
-    <a href="#常用快捷键">快捷键</a> ·
-    <a href="#架构与目录">架构一览</a> ·
-    <a href="#当前限制与路线图">限制与路线图</a> ·
-    <a href="#文档导航">完整文档</a>
+    <a href="#游戏内覆盖">游戏内覆盖</a> ·
+    <a href="#从源码构建">从源码构建</a> ·
+    <a href="docs/README.md">文档中心</a>
   </p>
 </div>
 
----
+PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使用本机身份连接，无需注册中心账号。桌面端支持简体中文和英语，可以收藏多个服务器，同一时间连接一个。在语音频道里看文字、发文件或打开私聊，通话会继续。
 
-## 项目定位：为什么更接近 TeamSpeak？
+## 应用截图
 
-PigeonChat 在桌面布局上采用了大家熟悉的**自部署 Discord 风格**（侧栏服务器书签、语音频道与文字频道树、私聊、消息中心、文件卡片与双语界面），同时由 **Rust + QUIC + SQLite** 驱动服务端、原生 **GPUI** 驱动桌面端，力求零中心账号、单端口开服、低资源占用。
+[![PigeonChat 桌面工作区，左侧是一号小队语音通话，中间是周末联机文字频道，右侧是六位在线成员](docs/assets/workspace.jpg)](docs/assets/workspace.jpg)
 
-与托管在大型云基础设施上的 Discord 不同，自部署环境下的服务器性能、磁盘和公网带宽层次不齐（从家用主机到 2 核 2 GB / 3 Mbps 入门云主机不等）。因此，PigeonChat 在设计上**始终以实时语音频道稳定为第一优先级**，对重云端、高带宽和高常驻开销的功能做了刻意克制——例如**不提供离线消息推送**，文字历史与文件传输默认全部关闭且内置严格配额。
+| 语音输入、实时耳返和降噪 | 游戏识别、覆盖大小和性能监视 |
+| :---: | :---: |
+| [![语音输入设置](docs/assets/voice-input.jpg)](docs/assets/voice-input.jpg) | [![游戏内覆盖设置](docs/assets/overlay-settings.jpg)](docs/assets/overlay-settings.jpg) |
+
+以上截图来自 Windows 桌面端，使用本机示例服务器和虚构成员。点击图片可查看原图。
 
 > [!NOTE]
-> **简而言之**：在当前版本中，PigeonChat 的实际能力边界与运维体验**更接近现代化的自托管 TeamSpeak 3**，适合开黑小队、熟人语音房和小型私密社区，而非全功能云端 Discord 替代品。
-
-### 能力边界一览
-
-| 维度 | 当前已具备（偏向 TeamSpeak 3 体验） | 刻意克制 / 暂未提供（与云端 Discord 的差异） |
-| --- | --- | --- |
-| **实时语音与调度** | QUIC + 48 kHz Opus、按键说话 / 语音激活 / 持续传输、定向喊话、优先发言、频道指挥官、申请发言、本地降噪与回声消除 | 无视频通话、无屏幕共享（支持 Windows 应用声音混音） |
-| **离线消息与提醒** | 支持文字频道未读游标与受限「离线留言」收件箱，成员重连上线后拉取 | **无离线消息推送**（无移动推送网关 / APNs / FCM 或常驻云端通知服务） |
-| **文字与历史存储** | 语音频道实时文字（不落盘）、按需开启的文字频道分页与历史检索，带保留天数、条数及带宽上限 | 默认关闭；不做无限期全量归档与全局跨服检索 |
-| **文件与媒体分享** | 默认关闭；支持双方确认的 P2P 直连、一对一不落盘内存中转、受限小文件留存与语音保护自动暂停 | 不作为长期图床或大文件网盘，不自动下载或托管服务端缩略图 |
-| **账号与连接模型** | 无中心账号注册；本机 Ed25519 密钥身份 + 首次连接 SHA-256 证书指纹校验，单进程单社区 | 客户端同时仅保持一条服务器连接，无跨服联邦与官方云中继 |
-| **平台形态** | 服务端支持 Windows / Linux；原生 GPUI 桌面端（Windows 优先） | 无网页端、无移动端；macOS / Linux 桌面端尚未完成适配验收 |
-
----
-
-## 核心特性
-
-### 🎙️ 低延迟语音与 TeamSpeak 级通话控制
-
-- **语音和文件分开传输**。默认使用 **UDP 32579** 承载语音和控制，用 **TCP 32579** 传文件。TCP 不通时，文件[自动回退到独立的 QUIC 连接](docs/voice-transport.md)。通话中，控制流走 QUIC 可靠流、音频帧走 QUIC 数据报，48 kHz 单声道 Opus 编码，内置抖动缓冲、丢帧补偿、接收端自动增益、逐人 0%–300% 音量滑块与本机静音。
-- **完整发言模式**：支持**按键说话**（默认 `F8`，Windows 支持游戏失焦触发）、**语音激活（VAD）** 与**持续传输**。
-- **小队指挥调度**：支持跨频道**定向喊话**（按住 `F9` 对个人名单或所有频道指挥官发言）、**优先发言**（发言时平滑压低其他成员混音音量）、**频道指挥官**、受限频道**申请发言**以及可逐项开关的分类事件提示音。
-- **内置通话降噪与音频工具**（[详见客户端手册](docs/client.md#通话降噪)）：
-  - **通话前处理**：默认关闭，按需启用四档背景降噪与回声消除（基于 Sonora 0.3 / AEC3）及独立键盘声抑制，可在设置中实时对比处理前后电平。
-  - **实时耳返试音**：离线可用，在「设置 → 语音输入 → 语音测试」实时试听处理后的麦克风效果，测试期间自动暂停对外发言。
-  - **Windows 应用声音共享**：基于 WASAPI 进程树环回捕获指定游戏、音乐播放器或浏览器音频；入口位于左下角独立控制窗口（仅在语音频道开放，与窗口关闭及退出语音耦合，切换语音频道保持不断），开启时自动临时切换为持续传输模式、关闭后自动复位原发言模式，独立于麦克风回声消除与降噪混音并自动切至 Opus 音乐模式编码。
-
-### 🌳 频道树与分级权限治理
-
-- **灵活的频道模型**：支持多级频道分组、永久 / 半永久 / 临时语音频道、永久文字频道、多行频道简介、人数上限、频道密码、同级拖放排序、成员拖动与按分支取消订阅隐藏。
-- **角色与安全治理**：内置 **服主 / 管理员 / 成员 / 访客** 四级角色，独立控制频道的查看、加入、发言和发消息权限；支持临时发言授权、服务端禁麦、踢出、封禁、加盐 PBKDF2 服务器连接密码、服务器公告与管理审计。
-
-### 💬 克制可控的文字聊天与消息中心
-
-- **默认关闭，按需开启**：新开服务器默认关闭语音频道文字、文字频道、在线私聊、历史搜索与离线留言，由服主在「设置 → 书签与连接 → 当前服务器 → 消息与频道」随时热配置（[详见频道与消息](docs/messaging.md)）。
-- **会话清晰隔离**：
-  - **语音频道文字与频道通知**：与文字频道采用统一会话样式；服务端始终只做实时转发不落盘，客户端将其与精确到秒的成员（含本人）进入/离开当前频道记录留存于共享的本地缓存。
-  - **文字频道**：按 20 条分页加载、右侧实时显示未读数量角标、独立新消息提示音、跨重连保留已读游标、支持频道内历史检索（`Ctrl + F`），默认保留 7 天 / 每频道 500 条（可调，或通过 `history_days = 0` 彻底禁用持久化）。
-  - **在线私聊与离线留言**：点击语音频道内成员即可直接发起私聊，普通私聊仅在线双方投递、带收发回执且不归档；成员及以上可显式发送受数量与天数限制的离线留言。
-- **低配保护机制**：内置字符长度上限、单人及全服发送频控与聊天出口令牌桶限速（默认 256 kbps），避免文字流量挤占语音。
-
-### 🎮 Windows 无注入游戏内覆盖与性能监视
-
-- **零注入透明覆盖层**：使用 Windows 原生 Direct2D / DirectWrite 分层窗口绘制，**不注入游戏进程、不读取游戏内存、支持鼠标点击穿透**，适用于无边框全屏游戏（[详见游戏内覆盖](docs/client.md#游戏内覆盖)）。
-- **语音栏与消息提示**：左侧中上方随语音活动平滑淡入淡出（支持空闲收起或常驻，紫色标识定向喊话）；右下角实时接入当前语音频道的文字消息与成员进入/离开当前语音频道通知，支持隐藏正文与背景全透明调节。
-- **离线可用性能面板**：四角可停靠、12 项指标自由勾选，包含基于 Windows ETW 的 DXGI / Direct3D 9 提交 FPS、帧时间、均值 / 1% / 0.1% Low、滚动帧时间柱状图，以及 CPU / RAM / GPU / VRAM 与当前通话 RTT / 丢包。*(帧率采集需要 Windows 性能日志权限，权限不足时平滑显示「—」且不影响资源数据)*。
-
-### 📦 语音优先的可控文件传输
-
-- **[可选 Cloudflare R2 存储](docs/r2.md)** 由服主设置总容量和分流范围。新留存附件可直传直下，默认仅保留服务端校验文件，单文件上限单独设置。
-
-- **[本地聊天缓存](docs/chat-media.md#本地缓存)** 默认 2 GiB，支持容量调整、清理和关闭。重启后按页校验文字频道历史，补齐缺失正文并复用已验证的本地媒体。图片和视频与普通消息共用布局，列表支持平滑滚动。
-- **[聊天媒体与离线成员](docs/chat-media.md)**。服主可单独设置文字频道的图片、视频、通用文件和大小上限。聊天中支持拖放、粘贴、上传占位、自动加载小图和实时进度。点击缩略图可打开查看器，Windows 支持播放本地音视频。开启留言后，成员可从离线名单查看最近 7 天内各成员多久前在线（由服务端同步上次在线时间、客户端按分钟/小时/天推断）并给第一次联系的人留言。
-
-- **默认关闭，三级路径独立授权**（[详见服务端限额](docs/server.md#文件传输) / [客户端收发](docs/client.md#收发文件)）：
-  1. **双方确认直连（P2P）**。使用专用 TCP 或 QUIC 连接并经双向 Ed25519 验签，不消耗服务器文件流量。
-  2. **一对一内存中转**：两段独立加密连接转发，应用层按 32 KiB 块逐段转送，**服务端不落盘**。
-  3. **受限小文件留存**：支持频道分享、离线附件投递与本机缩略图/视频封面预览，严格受全服 / 个人 / 频道配额与自动清理水位约束。
-- **面向低配主机的带宽保护**：内置默认 3 Mbps 出口预算、动态限速、UTC 每日流量账本与**语音保护机制**（网络过载时自动暂停服务器文件流量）；支持断点续传、SHA-256 完整性校验与服主一键紧急停传。
-
-### 🔐 零中心依赖与现代桌面体验
-
-- **加密身份与防中间人**：本机 Ed25519 密钥认证（Windows 下由 DPAPI 加密保护），支持口令加密导出 `.pcid` 跨机迁移；首次连接通过核对服务端 TLS 1.3 SHA-256 指纹建立信任。
-- **轻量原生 UI 与系统托盘常驻**：基于 `gpui-kit` 打造，提供侧栏服务器书签（支持自动加密保存服务器密码与默认频道）、本机联系人（`Ctrl + K`）、消息中心（铃铛入口）、系统托盘留存（点击关闭键默认最小化到托盘，右键托盘菜单退出，可在设置页开关）、离开状态、戳一戳与**简体中文 / English** 双语切换。
-
----
+> [v0.3.0 正式版](docs/releases/v0.3.0.md) 已包含新版应用声音共享、语音频道本地记录、截图粘贴和离线成员管理。本文介绍的是 `main` 分支。**新版界面动效、窗口化游戏识别、覆盖缩放和 24 项性能指标**晚于该正式版，体验这些功能请[从源码构建桌面端](#从源码构建)。
 
 ## 快速开始
 
-> [!IMPORTANT]
-> **版本约定（自 `0.2.0` 起生效，详见 [版本约定与兼容性声明](docs/versioning.md)）**：
-> - **仅客户端改动**：版本号末位加一（如 `0.2.0 -> 0.2.1`），服务端版本号无需变动；
-> - **服务端出现改动或破坏性更新**：版本号中间一位加一（如 `0.1.3 -> 0.2.0`、`0.2.x -> 0.3.0`），并即刻提升版本号；
-> - **双端兼容校验**：当前应用协议为 **v3**，服务端与客户端仅校验协议号及**前两位版本号（`MAJOR.MINOR`）**，前两位匹配即可正常进入服务器；
-> - **初期测试阶段说明**：项目目前仍在初期测试与功能快速开放阶段，不考虑服务器版本迁移导致的旧客户端兼容问题，服务端变更 `MAJOR.MINOR` 版本时请先备份数据并同步更新客户端。
+在 [GitHub Releases](https://github.com/MaidTendouAris/pigeonchat/releases/latest) 展开 **Assets**，按用途选择压缩包。
 
-### 1. 环境准备
+| 用途 | 下载与运行 |
+| --- | --- |
+| Windows x64 加入服务器 | 解压 `PigeonChat-Windows-x64-v*.zip`，打开 `pigeon-desktop.exe` |
+| Windows x64 自己开服 | 使用同一压缩包中的 `pigeon-server.exe`。随包的 `pigeon-update.exe` 供主机管理员维护服务端 |
+| Linux x64 GNU 自己开服 | 解压 `PigeonChat-Linux-x64-v*.tar.gz`，运行 `./pigeon-server` |
 
-- **使用预编译包（Windows x64）**：解压后运行 `pigeon-server.exe` 与 `pigeon-desktop.exe`，`pigeon-update.exe` 仅供本机维护，详见 [快速开始](docs/quickstart.md)。
-- **桌面端更新**。默认每 24 小时检查一次 GitHub 正式版，可在「设置 → 软件更新」手动检查。Windows x64 支持确认下载、校验和安装重启。见[发布与回退](docs/updates.md)。服主登录时会另行检查服务端更新，详见[服务端升级与回退](docs/server-updates.md)。
-- **从源码构建**：
-  - 安装 `rustup` 后，Cargo 会按 [`rust-toolchain.toml`](rust-toolchain.toml) 自动使用 **Rust 1.100.1**。
-  - **Windows 桌面端**：需要 Visual Studio「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake 与 Git。
-  - **Linux 无界面服务端**：仅需 Rust 与 C 编译工具链；单独编译 `pigeon-server` 时会自动跳过桌面与音频依赖。
+### 加入已有服务器
 
-### 2. 启动服务端与客户端
+1. 向服主要服务器地址、端口和证书指纹。在客户端填写地址和昵称，按需输入服务器密码。
+2. 首次连接时，核对客户端显示的 SHA-256 指纹，确认一致后选择「已核对，信任并连接」。
+3. 双击语音频道加入，默认按住 **F8** 发言。可在「设置 → 语音输入」试音，或改用语音激活、持续传输。
 
-在两个终端中分别运行（本机联调）：
+### 在本机试开服务器
 
-```sh
-# 启动自托管服务端（公网或局域网开服请改为 --bind 0.0.0.0:32579 并放行 UDP 和 TCP 32579）
-cargo run --locked -p pigeon-server -- --data ./data --bind 127.0.0.1:32579
+在解压目录打开终端，按系统选择一条命令。保留终端窗口，以便查看指纹和服主令牌。Windows 上可以直接用同机客户端连接 `127.0.0.1:32579`。在另一台机器上开服时，请参考下方的跨设备配置。
 
-# 启动桌面端
-cargo run --locked -p pigeon-desktop
+```powershell
+# Windows PowerShell
+.\pigeon-server.exe --data .\data --bind 127.0.0.1:32579
 ```
 
-### 3. 首次开服配置
+```sh
+# Linux
+./pigeon-server --data ./data --bind 127.0.0.1:32579
+```
 
-1. **核对指纹连接**：在客户端输入昵称并连接 `127.0.0.1:32579`，与服务端控制台输出的 **TLS SHA-256 指纹**核对无误后信任并连接。
-2. **领取服主权限**：打开「设置 → 书签与连接 → 当前服务器」，输入服务端首次启动时控制台打印的**一次性服主令牌**。
-3. **按需开启功能**：聊天和文件传输默认关闭，可在当前服务器设置页按带宽与需求开启「消息与频道」及「文件传输」。
-4. **开始语音**：双击频道加入，默认按住 **`F8`** 即可发言。
+- **领取服主权限**。在「设置 → 当前服务器 → 概览与访问」输入控制台首次启动时给出的一次性服主令牌。权限绑定到领取者的本机身份，请妥善[备份身份](docs/client.md#书签与身份迁移)。
+- **开启聊天与文件**。新服务器默认关闭文字聊天、私聊、留言和文件传输。在「消息与频道」启用需要的功能，再到「文件传输」选择允许的附件类型、大小和带宽。
+- **让队友接入**。上面的命令只监听本机。跨设备访问时，把 `--bind` 改为可达的网卡地址或 `0.0.0.0:32579`，按需配置防火墙及端口转发。**UDP 32579** 承载语音与控制，**TCP 32579** 优先传文件，TCP 连接不通时文件可走独立 QUIC 连接。详见[监听与目录](docs/server.md#监听与目录)。
 
-### 4. 常用服务端命令
+正式版连接要求协议号和版本前两位一致。当前为协议 **v3**、**0.3.x** 系列，`0.2.x` 客户端需同步升级。桌面端在「设置 → 软件更新」检查更新。服务器升级前请[备份数据与附件](docs/server.md#留存目录和备份)，再按[服务端升级与回退](docs/server-updates.md)操作。
 
-| 命令 | 说明 |
+<details>
+<summary>查看常用服务端维护命令</summary>
+
+| 命令 | 用途 |
 | --- | --- |
-| `pigeon-server --data ./data --bind 0.0.0.0:32579` | 启动服务端并在指定地址监听 UDP 和 TCP |
 | `pigeon-server --data ./data owner-token` | 首次领取前重新生成一次性服主令牌 |
-| `pigeon-server --data ./data backup ./backup.sqlite3` | 在线创建一致的 SQLite 数据库快照（不含附件） |
-| `pigeon-server --data ./data backup-full ./full-backup` | 停服后完整备份数据库、配置、证书与已完成留存附件 |
-| `pigeon-server --data ./data clear-password` | 停服后从本机清除忘记的服务器连接密码 |
+| `pigeon-server --data ./data backup ./backup.sqlite3` | 在线创建数据库快照，配置、证书和附件需另行备份 |
+| `pigeon-server --data ./data backup-full ./full-backup` | 停服后备份数据库、配置、证书和已完成的本地留存附件 |
+| `pigeon-server --data ./data clear-password` | 停服后在主机上清除忘记的服务器连接密码 |
 
----
+在 Windows PowerShell 中从解压目录运行时，将命令开头替换为 `.\pigeon-server.exe`。备份请选择新路径，恢复前请阅读[服务端手册](docs/server.md#备份和恢复)。
+
+</details>
+
+## 核心特性
+
+### 语音与频道管理
+
+- **小队通话**。48 kHz 单声道 Opus，支持逐人音量、本机静音、接收端自动增益、背景降噪、回声消除和键盘声抑制。用[实时耳返](docs/client.md#语音测试)试听自己的声音。
+- **跨频道调度**。按住 **F9** 向指定名单或频道指挥官喊话。支持优先发言、申请发言和临时授权。频道可分组、拖动排序，按角色限制查看、加入、发言和发消息。
+- **Windows 应用声音共享**。加入语音后，点麦克风左侧的「应用声音」选择游戏或播放器。共享音频单独混音，开启时临时切到持续传输，关窗或退出语音后恢复原发言模式。[操作说明](docs/client.md#共享应用声音)
+- **社区管理**。服主和管理员可在权限范围内管理在线及离线成员的角色、禁麦和封禁。单个服务端最多 64 个在线会话、128 个频道（含分组），实际容量取决于同时发言人数、转发规模和带宽。
+
+### 聊天、附件与本地记录
+
+| 会话 | 消息保存在哪里 |
+| --- | --- |
+| 语音频道 | 服务端只实时转发。在本机开启缓存时，桌面端可保留自己收到和发出的文字及成员进出记录 |
+| 文字频道 | 服务端按保留期限和条数保存，支持分页、未读位置和频道内检索。客户端可复用已确认有权读取的缓存 |
+| 在线私聊与离线留言 | 普通私聊只在线投递。单独发送的留言由服务器限时保存，收件人重连后拉取，不提供离线推送 |
+
+- **发送附件**。可拖放文件或用 **Ctrl + V** 粘贴截图，每批最多 9 项。支持图片预览、Windows 本地音视频播放、传输进度和断点续传。
+- **控制流量**。服主可分别允许双方确认的直连、一对一内存中转和服务器留存。服务器按配额和带宽限制传输，通话负载高时可暂停文件流量。留存附件可选用[私有 Cloudflare R2 存储](docs/r2.md)。
+- **本地缓存**。默认上限 2 GiB，缓存文件未单独加密。可在「设置 → 界面」调整容量、清空或设为 0 关闭。[缓存范围与清理](docs/chat-media.md#本地缓存)
+- **桌面交互**。收发消息时平滑跟随最新内容，向上翻阅记录时，收到新消息会保留阅读位置。切换频道、私聊和设置时显示过渡。偏好即时切换时，可在「设置 → 界面」关闭「界面过渡与交互动效」。
+
+## 游戏内覆盖
+
+在 Windows 客户端打开「设置 → 游戏内覆盖」，点「预览 5 秒」即可试调大小和透明度。下图由桌面端渲染，使用示例数据。
+
+<table align="center">
+  <tr>
+    <th>性能监视 · 全部指标</th>
+    <th>语音与频道消息</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/overlay-performance.png" width="300" alt="性能面板显示帧时间曲线、低帧统计、温度、资源占用和通话质量" /></td>
+    <td align="center">
+      <p><img src="docs/assets/overlay-voice.png" width="240" alt="语音栏区分正在发言和定向喊话的成员" /></p>
+      <img src="docs/assets/overlay-messages.png" width="300" alt="当前语音频道的两条新消息" />
+    </td>
+  </tr>
+</table>
+
+- **识别和缩放**。自动模式识别全屏应用和部分窗口化游戏。漏识别时可添加实际运行的游戏 `.exe`，想排除全屏视频时用「仅指定程序」。覆盖大小可调至 **60%–200%**，随窗口和显示器缩放适配。
+- **语音和消息**。语音栏区分普通发言与定向喊话，可在空闲时收起。右下角只提示当前语音频道的新消息与频道通知，支持隐藏正文。
+- **性能监视**。无需连接聊天服务器就能使用。可在四角停靠，独立选择 24 项指标，涵盖提交 FPS、1% / 0.1% Low、整机与游戏进程负载、温度、频率、功耗、显存、风扇和通话质量。帧时间曲线按实际时间推进，保留慢帧峰值，缺失样本处留空。
+- **开销与兼容性**。覆盖层使用鼠标可穿透的独立窗口，不向游戏注入代码或读取游戏内存。硬件按需低频采样，取消全部帧指标后停止 ETW 跟踪。FPS 来自 DXGI / Direct3D 9 的提交事件，可能与屏幕实际显示帧率不同。部分独占全屏或限制外部窗口的游戏可能无法显示。
+
+点击「检测本机传感器」可查看可用读数。CPU 温度可来自 HWiNFO 共享内存、LibreHardwareMonitor、OpenHardwareMonitor 或部分华硕设备的 WMI 接口。缺失数据以「—」显示。权限不足时可选择「以管理员身份重启」，Windows 授权后会断开当前通话，整个客户端将以管理员权限运行至退出。硬件与驱动支持仍会影响读数。[覆盖设置与采集说明](docs/client.md#游戏内覆盖)
 
 ## 常用快捷键
 
-| 快捷键 | 功能 |
-| --- | --- |
-| **`F8`** | 按键说话（可在设置中重新绑定，Windows 支持游戏失焦触发） |
-| **`F9`** | 按住定向喊话（当按键说话设为 F9 时自动切换为 `F10`） |
-| **`Ctrl + Shift + M`** | 开关麦克风静音 |
-| **`Ctrl + Shift + D`** | 开关耳机静音 |
-| **`Ctrl + F`** | 搜索当前文字频道的历史记录 |
-| **`Ctrl + K`** | 打开本机联系人与收藏列表 |
-| **`Ctrl + J`** | 打开文件传输管理器 |
-| **`Ctrl + ,`** | 打开或退出设置 |
+| 默认按键 | 功能 | 默认按键 | 功能 |
+| --- | --- | --- | --- |
+| `F8` | 按住说话 | `F9` | 按住定向喊话 |
+| `Ctrl + Shift + M` | 开关麦克风 | `Ctrl + Shift + D` | 开关耳机静音 |
+| `Ctrl + F` | 搜索文字频道 | `Ctrl + K` | 打开联系人 |
+| `Ctrl + J` | 打开文件传输 | `Ctrl + ,` | 打开或退出设置 |
 
----
+Windows 下发言键和喊话键可在游戏获得焦点时使用。把按键说话改为 `F9` 后，喊话键自动改为 `F10`。
+
+## 从源码构建
+
+安装 rustup 后，在仓库根目录运行 Cargo，工具链由 [rust-toolchain.toml](rust-toolchain.toml) 固定。Windows 桌面端需要 Visual Studio 的「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake 和 Git。仅编译 Linux 服务端需要 Rust 和 C 编译工具链。
+
+```sh
+# Windows 桌面客户端
+cargo build --release --locked -p pigeon-desktop
+
+# Windows 或 Linux 服务端
+cargo build --release --locked -p pigeon-server
+```
+
+产物位于 `target/release/`。本机双客户端联调见[快速开始](docs/quickstart.md#同时运行两个本机客户端)，回归测试和覆盖层开销测量见[开发与验收](docs/development.md)。
 
 ## 架构与目录
 
 ```mermaid
 flowchart LR
-    UI["GPUI 桌面端 (apps/desktop)"] <--> CORE["客户端核心 (crates/client-core)"]
-    CORE <--> AUDIO["音频管线 (CPAL · Opus · Sonora AEC3)"]
-    CORE <-->|"QUIC 可靠流 · 控制"| SERVER["自托管服务端 (apps/server)"]
-    CORE <-->|"QUIC 数据报 · 实时语音"| SERVER
-    CORE <-->|"文件 · TLS/TCP 优先，独立 QUIC 回退"| SERVER
-    CORE -.->|"P2P · 双方确认直连"| PEER["对端客户端"]
-    SERVER <--> DB[("SQLite + attachments/")]
+    UI["GPUI 桌面端"] <--> CORE["客户端核心"]
+    CORE <--> AUDIO["音频处理 · Opus"]
+    CORE <-->|"QUIC 可靠流与语音数据报"| SERVER["自托管服务端"]
+    CORE <-->|"文件 · TLS/TCP 或独立 QUIC"| SERVER
+    CORE -.->|"双方确认直连"| PEER["另一客户端"]
+    SERVER <--> DB[("SQLite 与附件目录")]
+    CORE -.->|"授权上传与下载"| R2["可选 R2 私有桶"]
 ```
 
-| 路径 | Crate | 职责 |
-| --- | --- | --- |
-| [`apps/desktop`](apps/desktop) | `pigeon-desktop` | GPUI 桌面窗口、侧栏工作区、频道树、消息/文件界面、Windows 游戏内覆盖与性能监视 |
-| [`apps/server`](apps/server) | `pigeon-server` | QUIC 入口、频道与权限裁决、消息与音频转发、文件限速调度、SQLite 持久化与备份命令 |
-| [`crates/client-core`](crates/client-core) | `pigeon-client` | TLS 指纹校验、Ed25519 签名认证、加密身份与偏好存储、重连与文件传输状态机 |
-| [`crates/audio`](crates/audio) | `pigeon-audio` | 设备热恢复、采样转换、PTT/VAD 门控、降噪/AEC3/键盘声抑制、Opus 编解码、应用混音与实时耳返 |
-| [`crates/protocol`](crates/protocol) | `pigeon-protocol` | v3 协议版本、身份挑战、控制帧、事件模型、语音数据报与文件传输协议定义 |
-| [`crates/releases`](crates/releases) | `pigeon-releases` | 桌面端和服务端共用的 GitHub Release 查询与下载校验 |
-| [`apps/updater`](apps/updater) | `pigeon-update` | 本机签名、验签、备份、升级与回退工具 |
-
----
-
-## 当前限制与路线图
-
-PigeonChat 仍处于持续演进与实机验收阶段，部署前请留意以下边界（完整规划见 [路线图](docs/roadmap.md)）：
-
-- **单实例容量上限**：当前单服务端进程限制最多 **64 个在线会话**与 **128 个频道**（单进程单社区）；实际可用并发取决于同时发言人数、转发规模及服务器带宽。
-- **平台支持现状**：服务端可跨平台部署于 Windows / Linux；桌面端目前为 **Windows 优先**，应用声音共享、游戏内覆盖和性能面板依赖 Windows 原生接口，macOS / Linux 桌面端尚未完成适配验收。
-- **待外部实机验收项**：直连模式仅使用登录观测地址与双向探测（无外部 STUN/TURN），复杂公网 NAT 穿透、双机长时间真实通话听感（目标局域网 P95 ≤ 150 ms）、低配云主机实测及实机游戏覆盖开销仍在持续验证中（详见 [文件传输验收记录](docs/file-transfer-verification.md) 与 [开发与验收](docs/development.md)）。
-- **后续方向**：同时连接多台服务器、同进程多虚拟服务器、自定义服务器组与细粒度 Power/Needed Power 权限体系、多套喊话热键、空间音频与跨平台桌面端完善。
-
----
+| 目录 | 职责 |
+| --- | --- |
+| [桌面端](apps/desktop) · [客户端核心](crates/client-core) · [音频](crates/audio) | GPUI 工作区与游戏覆盖、本机身份与连接、文件传输、设备与音频处理 |
+| [服务端](apps/server) · [协议](crates/protocol) | 频道、权限、消息、语音转发、流量调度、持久化和协议定义 |
+| [发布组件](crates/releases) · [维护工具](apps/updater) | 版本查询、下载校验、服务端升级与回退 |
 
 ## 文档导航
 
-| 文档 | 内容概览 |
-| --- | --- |
-| [版本约定与兼容性](docs/versioning.md) | 0.2.0 起的版本递增规则、前两位版本校验匹配与初期测试阶段兼容声明 |
-| [快速开始](docs/quickstart.md) | 预编译包运行、构建环境准备、首次开服与双客户端联调 |
-| [媒体使用指南](docs/chat-media.md) | 文字频道附件开关、自动加载边界、播放器与离线名单 |
-| [频道与消息](docs/messaging.md) | v3 协议升级、默认开关、未读与留存策略、媒体预览及低配带宽限制 |
-| [客户端手册](docs/client.md) | 频道与密码、公告与留言、联系人、定向喊话、降噪耳返、游戏覆盖与收发文件 |
-| [桌面端更新](docs/updates.md) | GitHub Release 包制作、版本提示、安装与回退 |
-| [服务端升级与回退](docs/server-updates.md) | 版本匹配、服主登录提醒、签名发布、维护工具和手动回退 |
-| [服务端手册](docs/server.md) | 监听与端口、角色权限、配置项、文件低配预设、在线/完整备份与恢复 |
-| [架构与协议](docs/architecture.md) | Workspace 边界、TLS/Ed25519 握手、音频管线、游戏覆盖与文件调度原理 |
-| [语音优先与文件回退](docs/voice-transport.md) | 接收端自动增益、TCP 文件和独立 QUIC 回退的测试结果 |
-| [早期文件传输验收记录](docs/file-transfer-verification.md) | 拆分文件连接前的直连与中转验证、配额清理及模拟数据 |
-| [开发与验收](docs/development.md) | 编译回归测试、环回容量测试与真实设备验收清单 |
-| [路线图](docs/roadmap.md) | TeamSpeak 3 对齐范围、里程碑与性能目标 |
+- **日常使用** · [客户端手册](docs/client.md) · [频道与消息](docs/messaging.md) · [媒体与离线成员](docs/chat-media.md) · [桌面端更新](docs/updates.md)
+- **开服与维护** · [服务端手册](docs/server.md) · [R2 存储](docs/r2.md) · [版本兼容](docs/versioning.md) · [升级与回退](docs/server-updates.md)
+- **原理与验证** · [架构与协议](docs/architecture.md) · [语音与文件回退](docs/voice-transport.md) · [语音实测](docs/voice-audit.md) · [文件传输验收](docs/file-transfer-verification.md) · [路线图](docs/roadmap.md)
 
----
+## 许可与第三方声明
 
-## 第三方声明
-
-- 语音回声消除与背景降噪模块基于 Sonora 0.3（WebRTC Audio Processing 衍生实现），相关许可声明见 [`docs/Sonora-LICENSE.txt`](docs/Sonora-LICENSE.txt)。
-- 核心依赖包括 [gpui-kit](https://crates.io/crates/gpui-kit)、[quinn](https://github.com/quinn-rs/quinn)、[opus](https://opus-codec.org/)、[cpal](https://github.com/RustAudio/cpal) 与 [rusqlite](https://github.com/rusqlite/rusqlite)。
+项目采用 [Apache License 2.0](LICENSE)。桌面界面使用 [gpui-kit](https://crates.io/crates/gpui-kit)，网络与音频组件包括 [quinn](https://github.com/quinn-rs/quinn)、[Opus](https://opus-codec.org/) 和 [CPAL](https://github.com/RustAudio/cpal)。回声消除与背景降噪使用 Sonora 0.3，详见[第三方许可](docs/Sonora-LICENSE.txt)。
