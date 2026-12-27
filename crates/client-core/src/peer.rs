@@ -41,10 +41,10 @@ impl std::error::Error for ConnectError {}
 
 pub struct Peer {
     pub server_build: ServerBuild,
-    pub connection: quinn::Connection,
-    pub send_stream: quinn::SendStream,
-    pub recv_stream: quinn::RecvStream,
-    _endpoint: quinn::Endpoint,
+    pub connection: SessionConnection,
+    pub send_stream: ControlWriter,
+    pub recv_stream: ControlReader,
+    _endpoint: Option<quinn::Endpoint>,
 }
 
 impl Drop for Peer {
@@ -71,27 +71,77 @@ impl Peer {
         password: Option<&str>,
         initial_channel: Option<ChannelId>,
     ) -> std::result::Result<(Self, Snapshot), ConnectError> {
+        Self::connect_with_invite(
+            address,
+            name,
+            identity,
+            pin,
+            password,
+            initial_channel,
+            None,
+        )
+        .await
+    }
+
+    pub async fn connect_with_invite(
+        address: &str,
+        name: &str,
+        identity: &Identity,
+        pin: Option<&str>,
+        password: Option<&str>,
+        initial_channel: Option<ChannelId>,
+        invite: Option<&str>,
+    ) -> std::result::Result<(Self, Snapshot), ConnectError> {
         let address =
             normalize_address(address).map_err(|e| ConnectError::Rejected(e.to_string()))?;
-        let mut addresses = timed(tokio::net::lookup_host(&address))
-            .await
-            .map_err(|e| ConnectError::Network(format!("无法解析服务器地址 {address}：{e}")))?
-            .take(4)
-            .collect::<Vec<_>>();
+        let mut addresses = timed(tokio::net::lookup_host(
+            address.strip_prefix("wss://").unwrap_or(&address),
+        ))
+        .await
+        .map_err(|e| ConnectError::Network(format!("无法解析服务器地址 {address}：{e}")))?
+        .take(4)
+        .collect::<Vec<_>>();
         addresses.dedup();
         let mut last = String::new();
         for remote in addresses {
-            let (endpoint, connection) = match dial(remote, pin).await {
-                Err(ConnectError::Network(error)) => {
-                    last = error;
-                    continue;
-                }
-                Err(error) => return Err(error),
-                Ok(connected) => connected,
+            let (endpoint, connection, mut send_stream, mut recv_stream) = if address
+                .starts_with("wss://")
+            {
+                let stream = match web_tls(remote, &address, pin, wire::CONTROL_ALPN).await {
+                    Ok(stream) => stream,
+                    Err(ConnectError::Network(e)) => {
+                        last = e;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let binding = stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], b"pigeonchat/1 identity", Some(AUTH_CONTEXT))
+                    .map_err(|e| ConnectError::Network(e.to_string()))?;
+                let (conn, tx, rx) =
+                    wire::web_session(stream, remote, binding, Some(address.clone()));
+                (None, conn, tx, rx)
+            } else {
+                let (endpoint, connection) = match dial(remote, pin).await {
+                    Err(ConnectError::Network(error)) => {
+                        last = error;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                    Ok(connected) => connected,
+                };
+                let (tx, rx) = timed(connection.open_bi())
+                    .await
+                    .map_err(|e| classify(&SessionConnection::Quic(connection.clone()), e))?;
+                (
+                    Some(endpoint),
+                    SessionConnection::Quic(connection),
+                    Box::new(tx) as ControlWriter,
+                    Box::new(rx) as ControlReader,
+                )
             };
-            let (mut send_stream, mut recv_stream) = timed(connection.open_bi())
-                .await
-                .map_err(|e| classify(&connection, e))?;
             let (server_build, snapshot) = timed(authenticate(
                 &connection,
                 &mut send_stream,
@@ -100,6 +150,7 @@ impl Peer {
                 name,
                 password,
                 initial_channel,
+                invite,
             ))
             .await
             .map_err(|e| classify(&connection, e))?;
@@ -113,6 +164,11 @@ impl Peer {
                 },
                 snapshot,
             ));
+        }
+        if address.starts_with("wss://") {
+            return Err(ConnectError::Network(format!(
+                "无法连接 {address}，请检查 WSS 端口及证书。{last}"
+            )));
         }
         Err(ConnectError::Network(format!(
             "无法连接 {address}。请检查服务器是否运行及 UDP 端口是否可达。{last}"
@@ -128,12 +184,32 @@ impl Peer {
     }
 
     pub async fn receive(&mut self) -> Result<ServerFrame> {
-        timed(receive(&mut self.recv_stream)).await
+        timed(receive_server(&mut self.recv_stream)).await
     }
 }
 
 pub fn normalize_address(input: &str) -> Result<String> {
     let input = input.trim();
+    if let Some(authority) = input.strip_prefix("wss://") {
+        let raw = authority
+            .strip_suffix(wire::WSS_PATH)
+            .or_else(|| authority.strip_suffix('/'))
+            .unwrap_or(authority);
+        ensure!(
+            !raw.contains('/') && !raw.contains('@'),
+            "请输入 wss://域名:端口"
+        );
+        let full = if raw.parse::<IpAddr>().is_ok() || !raw.contains(':') || raw.ends_with(']') {
+            if let Ok(ip) = raw.parse::<IpAddr>() {
+                SocketAddr::new(ip, 443).to_string()
+            } else {
+                format!("{raw}:443")
+            }
+        } else {
+            raw.to_owned()
+        };
+        return Ok(format!("wss://{}", normalize_address(&full)?));
+    }
     if let Ok(address) = input.parse::<SocketAddr>() {
         ensure!(address.port() > 0, "端口必须大于 0");
         return Ok(address.to_string());
@@ -174,6 +250,91 @@ fn omitted_ports_use_the_default_without_overwriting_explicit_ports() -> Result<
     Ok(())
 }
 
+pub(crate) async fn web_tls(
+    remote: SocketAddr,
+    address: &str,
+    pin: Option<&str>,
+    protocol: &[u8],
+) -> std::result::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>, ConnectError> {
+    let observed = Arc::new(Mutex::new(None));
+    let result = tokio::time::timeout(Duration::from_secs(11), async {
+        let host = address
+            .strip_prefix("wss://")
+            .and_then(|s| s.rsplit_once(':'))
+            .context("WSS 地址无效")?
+            .0;
+        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
+        let socket = tokio::net::TcpStream::connect(remote).await?;
+        socket.set_nodelay(true)?;
+        let outer = tls_config(None, Default::default(), b"http/1.1")?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(outer))
+            .connect(name.clone(), socket)
+            .await?;
+        let chain = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .context("缺少 WSS 证书")?
+            .to_vec();
+        let (edge, intermediates) = chain.split_first().context("缺少 WSS 证书")?;
+        let ws = wire::connect_ws(tls, address).await?;
+        let origin = tls_config(pin, observed.clone(), protocol)?;
+        let inner = tokio_rustls::TlsConnector::from(Arc::new(origin))
+            .connect("pigeonchat.local".try_into()?, ws)
+            .await?;
+        ensure!(
+            inner.get_ref().1.alpn_protocol() == Some(protocol),
+            "WSS 内层协议不匹配"
+        );
+        // A direct self-signed server must present the pinned origin cert on
+        // both layers. A different edge certificate must pass WebPKI validation.
+        if inner
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|c| c.first())
+            != Some(edge)
+        {
+            let roots = tokio::task::spawn_blocking(|| {
+                static CACHE: std::sync::OnceLock<Arc<rustls::RootCertStore>> =
+                    std::sync::OnceLock::new();
+                CACHE
+                    .get_or_init(|| {
+                        let mut roots = rustls::RootCertStore::empty();
+                        roots.add_parsable_certificates(
+                            rustls_native_certs::load_native_certs().certs,
+                        );
+                        Arc::new(roots)
+                    })
+                    .clone()
+            })
+            .await?;
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                roots,
+                Arc::new(rustls::crypto::ring::default_provider()),
+            )
+            .build()?;
+            verifier.verify_server_cert(edge, intermediates, &name, &[], UnixTime::now())?;
+        }
+        Ok::<_, anyhow::Error>(inner)
+    })
+    .await
+    .map_err(|_| ConnectError::Network("WSS 握手超时".into()))?;
+    let fingerprint = observed.lock().unwrap().take();
+    match (pin, fingerprint, result) {
+        (Some(expected), Some(received), Err(_)) if !expected.eq_ignore_ascii_case(&received) => {
+            Err(ConnectError::PinMismatch {
+                expected: expected.into(),
+                received,
+            })
+        }
+        (None, Some(fingerprint), Ok(_)) => Err(ConnectError::TrustRequired { fingerprint }),
+        (Some(_), _, Ok(s)) => Ok(s),
+        (_, _, Err(e)) => Err(ConnectError::Network(e.to_string())),
+        _ => Err(ConnectError::Network("无法读取 WSS 源站指纹".into())),
+    }
+}
+
 async fn dial(
     remote: SocketAddr,
     pin: Option<&str>,
@@ -210,7 +371,7 @@ async fn dial(
     }
 }
 
-pub(crate) fn classify(connection: &quinn::Connection, error: anyhow::Error) -> ConnectError {
+pub(crate) fn classify(connection: &SessionConnection, error: anyhow::Error) -> ConnectError {
     if let Some(ConnectError::Rejected(reason)) = error.downcast_ref::<ConnectError>() {
         return ConnectError::Rejected(reason.clone());
     }
@@ -233,14 +394,16 @@ pub(crate) async fn timed<T, E: Into<anyhow::Error>>(
         .map_err(Into::into)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authenticate(
-    connection: &quinn::Connection,
-    out: &mut quinn::SendStream,
-    input: &mut quinn::RecvStream,
+    connection: &SessionConnection,
+    out: &mut ControlWriter,
+    input: &mut ControlReader,
     identity: &Identity,
     name: &str,
     password: Option<&str>,
     initial_channel: Option<ChannelId>,
+    invite: Option<&str>,
 ) -> Result<(ServerBuild, Snapshot)> {
     send(
         out,
@@ -260,7 +423,7 @@ async fn authenticate(
         anyhow::bail!("服务器未发送身份挑战")
     };
     let server = require_matching_server(server)?;
-    let signature = identity.sign(&auth_payload(connection, &nonce)?);
+    let signature = identity.sign(&connection.auth_payload(&nonce)?);
     send(
         out,
         &ClientFrame::Authenticate {
@@ -268,11 +431,12 @@ async fn authenticate(
             signature,
             name: name.into(),
             password: password.map(str::to_owned),
+            invite: invite.map(str::to_owned),
             initial_channel,
         },
     )
     .await?;
-    let ServerFrame::Snapshot { state } = receive(input).await? else {
+    let ServerFrame::Snapshot { state } = receive_server(input).await? else {
         anyhow::bail!("服务器未返回频道状态")
     };
     Ok((server, state))

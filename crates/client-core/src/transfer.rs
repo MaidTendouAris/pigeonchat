@@ -35,7 +35,9 @@ struct FilePipe {
     stopped: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 impl FilePipe {
-    fn tcp(socket: Socket) -> Self {
+    fn tcp(
+        socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
         let (input, out) = tokio::io::split(socket);
         Self {
             input: Box::new(input),
@@ -186,7 +188,7 @@ impl Drop for Job {
 pub(crate) struct Engine {
     pub commands: mpsc::Receiver<(Uuid, FileRequest)>,
     control: Transfers,
-    server: quinn::Connection,
+    server: pigeon_protocol::SessionConnection,
     identity: Identity,
     pin: String,
     events: mpsc::Sender<LinkEvent>,
@@ -375,6 +377,7 @@ impl Engine {
             me,
             identity: self.identity.clone(),
             server_addr: self.server.remote_address(),
+            wss: self.server.wss_address(),
             pin: self.pin.clone(),
             events: self.events.clone(),
             control: self.control.clone(),
@@ -528,6 +531,7 @@ struct Transfer {
     me: String,
     identity: Identity,
     server_addr: SocketAddr,
+    wss: Option<String>,
     pin: String,
     events: mpsc::Sender<LinkEvent>,
     control: Transfers,
@@ -701,6 +705,16 @@ impl Transfer {
 
     async fn connect_server(&self) -> Result<FilePipe> {
         let addr = self.server_addr;
+        if let Some(address) = &self.wss {
+            let mut tls = crate::peer::web_tls(addr, address, Some(&self.pin), FILE_ALPN).await?;
+            let proof = tls.get_ref().1.export_keying_material(
+                [0; 32],
+                FILE_EXPORTER,
+                Some(self.g.ticket.as_bytes()),
+            )?;
+            self.identify(&mut tls, &proof).await?;
+            return Ok(FilePipe::tcp(tls));
+        }
         if !self.g.quic_only
             && let Some(mut conn) = try_tcp(addr, &self.pin, FILE_ALPN).await?
         {
@@ -735,6 +749,10 @@ impl Transfer {
                 self.cloud_put(url).await?;
             }
         }
+        ensure!(
+            self.wss.is_none() || self.g.route != Route::Direct,
+            "WSS 模式不允许文件直连"
+        );
         let mut pipe = if self.g.route == Route::Direct {
             tokio::time::timeout(Duration::from_secs(12), self.direct(wait))
                 .await

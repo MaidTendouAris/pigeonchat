@@ -13,6 +13,7 @@ struct Sample {
 }
 
 pub(super) struct Budget {
+    pub guard: Option<Arc<crate::protection::Protection>>,
     pub meter: Meter,
     day: i64,
     usage: [u64; 2],
@@ -57,6 +58,7 @@ impl Budget {
         // An interrupted checkpoint can only consume the remaining prepaid block.
         let usage = [incoming, out.max(paid)];
         Ok(Self {
+            guard: None,
             meter: Default::default(),
             day,
             usage,
@@ -206,6 +208,11 @@ impl Budget {
         if protect && self.congested && reason.is_empty() {
             rates = rates.map(|n| (n / 2).max(1));
         }
+        if self.guard.as_ref().is_some_and(|g| g.egress.congested()) {
+            self.blocked = Some(Instant::now());
+            rates = [0, 0];
+            reason = "语音保护暂停，网络稳定后恢复";
+        }
         if p.paused {
             rates = [0, 0];
             reason = "服主已暂停，等待恢复";
@@ -259,8 +266,19 @@ impl Budget {
             if n == 0 {
                 continue;
             }
-            let (requested, reply) = t.credit.take().unwrap();
-            let n = requested.min(n).min(CHUNK);
+            let n = t.credit.as_ref().unwrap().0.min(n).min(CHUNK);
+            let n = if t.down_id().is_some()
+                && let Some(guard) = &self.guard
+            {
+                let n = n.min((guard.config.egress_kbps as usize * 125 / 40).clamp(512, CHUNK));
+                if !guard.egress.reliable(n, true) {
+                    continue;
+                }
+                n
+            } else {
+                n
+            };
+            let (_, reply) = t.credit.take().unwrap();
             if t.down_id().is_some() {
                 if (n as u64) > self.remaining(p) {
                     return Err(t.ticket);

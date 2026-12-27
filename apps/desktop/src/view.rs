@@ -1,3 +1,5 @@
+mod join;
+
 use crate::community::{ChannelDropZone, TreeDrag};
 use crate::menus;
 use crate::motion::{ContentPage, Hover, Posts, ease};
@@ -202,6 +204,7 @@ pub fn configure_theme(cx: &mut App) {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_subwindow_closes(cx);
+        self.sync_mentions(window, cx);
         let width = f32::from(window.viewport_size().width);
         let sidebar_max = (width - RAIL_WIDTH - CONTENT_MIN_WIDTH - 1.).clamp(218., 420.);
         let sidebar_width = f32::from(self.profile.preferences.sidebar_width).min(sidebar_max);
@@ -244,14 +247,15 @@ impl Render for Workspace {
         } else {
             self.connection_navigation(scale, cx).into_any_element()
         };
+        let compact_join = width - sidebar_width - RAIL_WIDTH < 536.;
         let body = if self.panel == Panel::Center {
             self.center_view(cx).into_any_element()
         } else if settings {
             self.settings_content(cx).into_any_element()
         } else if let Panel::ServerPreview(address) = &self.panel {
-            self.server_preview_screen(address, scale, cx)
+            self.server_preview_screen(address, compact_join, cx)
         } else if !community {
-            self.connection_screen(scale, cx).into_any_element()
+            self.connection_screen(compact_join, cx).into_any_element()
         } else {
             match &self.panel {
                 Panel::Directs => self.direct_view(cx).into_any_element(),
@@ -687,10 +691,7 @@ impl Workspace {
                         false,
                         hover,
                         cx,
-                        |this, w, cx| {
-                            this.open_connections();
-                            this.fields.address.read(cx).focus_handle(cx).focus(w, cx);
-                        },
+                        |this, w, cx| this.focus_join_form(w, cx),
                     )),
             )
             .child(div().w(px(29.)).h(px(1.)).bg(rgb(0x425775)))
@@ -1098,49 +1099,12 @@ impl Workspace {
         )
     }
 
-    fn connection_navigation(&self, scale: f32, cx: &Context<Self>) -> Div {
-        let on_home = !matches!(self.panel, Panel::ServerPreview(_));
-        column()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .px_3()
-            .pb_3()
-            .child(sidebar_title("PigeonChat", app_icon(22., scale)))
-            .child(list_choice(
-                "home-connection",
-                crate::i18n::tr("服务器连接"),
-                IconName::Network,
-                on_home,
-                cx,
-                |this, w, cx| {
-                    this.open_connections();
-                    this.fields.address.read(cx).focus_handle(cx).focus(w, cx);
-                },
-            ))
-            .child(list_choice(
-                "manage-bookmarks",
-                crate::i18n::tr("管理服务器书签"),
-                IconName::Bookmark,
-                false,
-                cx,
-                |this, _, _| {
-                    this.open_settings(SettingsPage::Connections);
-                },
-            ))
-            .children(self.snapshot.as_ref().map(|state| {
-                list_choice(
-                    "home-return-server",
-                    state.server.clone(),
-                    IconName::ArrowLeft,
-                    false,
-                    cx,
-                    |this, _, _| this.open_community(),
-                )
-            }))
-    }
-
-    fn server_preview_screen(&self, address: &str, scale: f32, cx: &Context<Self>) -> AnyElement {
+    fn server_preview_screen(
+        &self,
+        address: &str,
+        compact_join: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let Some(bookmark) = self
             .profile
             .bookmarks
@@ -1148,7 +1112,7 @@ impl Workspace {
             .find(|entry| entry.address == address)
             .cloned()
         else {
-            return self.connection_screen(scale, cx).into_any_element();
+            return self.connection_screen(compact_join, cx).into_any_element();
         };
 
         let same_target = self.profile.address == bookmark.address;
@@ -1335,7 +1299,11 @@ impl Workspace {
                                     ))
                                 }),
                         )
-                        .child(Input::new(&self.fields.preview_password).disabled(self.backup_busy))
+                        .child(Input::new(&self.fields.preview_password).mask_toggle().disabled(self.backup_busy))
+                        .child(field_view(
+                            crate::i18n::tr("邀请码（可选）"),
+                            Input::new(&self.fields.preview_invite).mask_toggle().disabled(self.backup_busy),
+                        ))
                         .children(has_saved_pw.then(|| {
                             secondary(
                                 crate::i18n::tr("留空将自动使用已保存密码；若服务器已更换密码，直接输入新密码连接即可更新。"),
@@ -1607,365 +1575,6 @@ impl Workspace {
                     .child(info_card),
             )
             .into_any_element()
-    }
-
-    fn connection_screen(&self, scale: f32, cx: &Context<Self>) -> impl IntoElement {
-        let online = self.snapshot.is_some();
-        let locked = self.backup_busy || online;
-        let current_addr =
-            pigeon_client::normalize_address(&self.fields.address.read(cx).value()).ok();
-        let has_saved_pw = current_addr
-            .as_deref()
-            .is_some_and(|addr| self.has_saved_password(addr));
-        let clear_addr = current_addr.clone();
-        let (title, description) = match &self.connection {
-            Connection::Online => (
-                crate::i18n::tr("通话进行中"),
-                crate::i18n::tr("返回当前服务器，或断开后切换到另一个服务器。"),
-            ),
-            Connection::Retry(_) => (
-                crate::i18n::tr("正在尝试重新连接"),
-                crate::i18n::tr(
-                    "连接恢复后会尝试回到之前的频道。直接连接其他服务器会立即打断本次重试。",
-                ),
-            ),
-            Connection::Connecting => (
-                crate::i18n::tr("正在连接"),
-                crate::i18n::tr("正在与服务器建立加密连接。也可直接连接其他服务器以打断当前尝试。"),
-            ),
-            Connection::Trust(_) | Connection::Changed { .. } => (
-                crate::i18n::tr("确认服务器身份"),
-                crate::i18n::tr("请和服主核对下方的服务器指纹。"),
-            ),
-            _ => (
-                crate::i18n::tr("连接服务器"),
-                crate::i18n::tr("输入服务器地址，选择队友看到的昵称。"),
-            ),
-        };
-        column()
-            .id("connection")
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .smooth_list(self,"connection",cx)
-            .test_support()
-            .bg(rgb(WASH))
-            .items_center()
-            .p_5()
-            .child(
-                column()
-                    .w_full()
-                    .max_w(px(610.))
-                    .min_w_0()
-                    .gap_4()
-                    .child(
-                        row()
-                            .gap_3()
-                            .pt_4()
-                            .pb_2()
-                            .child(app_icon(48., scale))
-                            .child(
-                                column()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(24.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(title),
-                                    )
-                                    .child(secondary(description)),
-                            ),
-                    )
-                    .child(
-                        card()
-                            .child(field_view(
-                                crate::i18n::tr("服务器地址"),
-                                Input::new(&self.fields.address).disabled(locked),
-                            ))
-                            .child(field_view(
-                                crate::i18n::tr("昵称"),
-                                Input::new(&self.fields.name).disabled(locked),
-                            ))
-                            .child(
-                                column()
-                                    .gap_1()
-                                    .child(
-                                        row()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::i18n::tr("服务器密码（可选）")),
-                                            )
-                                            .child(if has_saved_pw {
-                                                row()
-                                                    .gap_1p5()
-                                                    .child(badge(
-                                                        crate::i18n::tr("已保存密码 · 留空自动使用"),
-                                                        GREEN,
-                                                        GREEN_BG,
-                                                    ))
-                                                    .children(clear_addr.map(|addr| {
-                                                        action(
-                                                            "clear-connect-saved-password",
-                                                            crate::i18n::tr("清除"),
-                                                            Look::Ghost,
-                                                            cx,
-                                                            move |this, _, _| {
-                                                                if this.remove_saved_password(&addr)
-                                                                {
-                                                                    this.inform(
-                                                                        crate::i18n::tr("已清除该服务器的已保存密码")
-                                                                            .into(),
-                                                                    );
-                                                                }
-                                                            },
-                                                        )
-                                                        .small()
-                                                        .disabled(locked)
-                                                    }))
-                                            } else {
-                                                row().child(secondary(
-                                                    if self
-                                                        .profile
-                                                        .preferences
-                                                        .save_server_passwords
-                                                    {
-                                                        crate::i18n::tr("连接成功后自动保存")
-                                                    } else {
-                                                        crate::i18n::tr("自动保存已关闭")
-                                                    },
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        Input::new(&self.fields.connect_password).disabled(locked),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(
-                                        action(
-                                            "connect",
-                                            crate::i18n::tr("连接"),
-                                            Look::Primary,
-                                            cx,
-                                            |this, w, cx| this.connect_fields(w, cx),
-                                        )
-                                        .icon(IconName::LogIn)
-                                        .disabled(locked),
-                                    )
-                                    .children(self.is_attempting_connection().then(|| {
-                                        action(
-                                            "cancel-connection",
-                                            crate::i18n::tr("取消连接"),
-                                            Look::Outline,
-                                            cx,
-                                            |this, w, cx| this.disconnect(w, cx),
-                                        )
-                                    }))
-                                    .children(online.then(|| {
-                                        action(
-                                            "return-connection",
-                                            crate::i18n::tr("返回服务器"),
-                                            Look::Soft,
-                                            cx,
-                                            |this, _, _| this.open_community(),
-                                        )
-                                    })),
-                            )
-                            .children(
-                                (!matches!(self.connection, Connection::Idle | Connection::Online))
-                                    .then(|| self.connection_detail(cx)),
-                            ),
-                    )
-                    .child(self.device_check(cx))
-                    .children((!self.profile.bookmarks.is_empty()).then(|| {
-                        card()
-                            .gap_2()
-                            .child(section_title(IconName::Bookmark, crate::i18n::tr("服务器书签")))
-                            .children(self.profile.bookmarks.iter().enumerate().map(
-                                |(index, bookmark)| {
-                                    let shortcut = bookmark.clone();
-                                    let current =
-                                        online && self.profile.address == bookmark.address;
-                                    let attempting_this = self.is_attempting_connection()
-                                        && self.profile.address == bookmark.address;
-                                    let saved_pw = self.has_saved_password(&bookmark.address);
-                                    let subtitle = if saved_pw {
-                                        localized!("{} · 已保存密码","{} · Password saved", bookmark.address)
-                                    } else {
-                                        bookmark.address.clone()
-                                    };
-                                    row()
-                                        .gap_2()
-                                        .justify_between()
-                                        .p_2()
-                                        .bg(rgb(WASH))
-                                        .rounded_md()
-                                        .child(
-                                            column()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(bookmark.name.clone()),
-                                                )
-                                                .child(secondary(subtitle).truncate()),
-                                        )
-                                        .child(if current {
-                                            action(
-                                                ("book", index),
-                                                crate::i18n::tr("返回"),
-                                                Look::Soft,
-                                                cx,
-                                                |this, _, _| this.open_community(),
-                                            )
-                                            .small()
-                                        } else if attempting_this {
-                                            action(
-                                                ("book", index),
-                                                crate::i18n::tr("取消"),
-                                                Look::Outline,
-                                                cx,
-                                                |this, w, cx| this.disconnect(w, cx),
-                                            )
-                                            .small()
-                                        } else if !online {
-                                            action(
-                                                ("book", index),
-                                                crate::i18n::tr("连接"),
-                                                Look::Ghost,
-                                                cx,
-                                                move |this, w, cx| {
-                                                    this.connect_bookmark(&shortcut, w, cx)
-                                                },
-                                            )
-                                            .small()
-                                            .disabled(self.backup_busy)
-                                        } else {
-                                            action(
-                                                ("book", index),
-                                                crate::i18n::tr("查看"),
-                                                Look::Ghost,
-                                                cx,
-                                                move |this, w, cx| {
-                                                    this.open_server_preview(&shortcut, w, cx)
-                                                },
-                                            )
-                                            .small()
-                                        })
-                                },
-                            ))
-                    })),
-            )
-    }
-
-    fn device_check(&self, cx: &Context<Self>) -> Div {
-        let input = self.status.input_error.is_none();
-        let output = self.status.output_error.is_none();
-        let mode = match self.profile.preferences.voice_mode {
-            VoiceMode::PushToTalk => {
-                localized!("按住 {} 说话", "Hold {} to talk", key_name(self.key()))
-            }
-            VoiceMode::VoiceActivation => crate::i18n::tr("语音激活").into(),
-            VoiceMode::Continuous => crate::i18n::tr("持续传输").into(),
-        };
-        card()
-            .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .child(section_title(
-                        IconName::AudioLines,
-                        crate::i18n::tr("通话设备"),
-                    ))
-                    .child(
-                        action(
-                            "connection-test-tone",
-                            crate::i18n::tr("播放测试音"),
-                            Look::Soft,
-                            cx,
-                            |this, _, _| this.audio.test_output(),
-                        )
-                        .icon(IconName::Play)
-                        .small()
-                        .disabled(!output || self.profile.preferences.output_volume == 0),
-                    ),
-            )
-            .children(
-                [
-                    (
-                        "input-check",
-                        crate::i18n::tr("麦克风"),
-                        IconName::Mic,
-                        SettingsPage::Input,
-                        input,
-                        if self.mic_muted {
-                            crate::i18n::tr("已静音").into()
-                        } else {
-                            mode
-                        },
-                    ),
-                    (
-                        "output-check",
-                        crate::i18n::tr("耳机与扬声器"),
-                        IconName::Headphones,
-                        SettingsPage::Output,
-                        output,
-                        if self.deafened {
-                            crate::i18n::tr("已静音").into()
-                        } else {
-                            localized!(
-                                "音量 {}%",
-                                "Volume {}%",
-                                self.profile.preferences.output_volume
-                            )
-                        },
-                    ),
-                ]
-                .into_iter()
-                .map(|(id, label, glyph, page, ok, detail)| {
-                    row()
-                        .gap_2()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .child(icon(glyph, if ok { GREEN } else { RED }, 16.))
-                        .child(div().min_w_0().truncate().flex_1().child(label))
-                        .child(
-                            secondary(if ok {
-                                detail
-                            } else {
-                                crate::i18n::tr("设备不可用").into()
-                            })
-                            .text_color(rgb(if ok {
-                                MUTED
-                            } else {
-                                RED
-                            })),
-                        )
-                        .child(
-                            action(
-                                id,
-                                crate::i18n::tr("设置"),
-                                Look::Ghost,
-                                cx,
-                                move |this, _, _| this.open_settings(page),
-                            )
-                            .small(),
-                        )
-                }),
-            )
     }
 
     fn connection_detail(&self, cx: &Context<Self>) -> AnyElement {
@@ -4053,7 +3662,7 @@ impl Workspace {
             )
     }
 
-    fn discord_avatar(&self, sender: &str, name: &str, size: f32) -> AnyElement {
+    pub(crate) fn discord_avatar(&self, sender: &str, name: &str, size: f32) -> AnyElement {
         self.member(sender)
             .map(|m| self.avatars.member(m, size))
             .unwrap_or_else(|| avatar(name, BLUE_BG, BLUE, size).into_any_element())
@@ -4242,13 +3851,11 @@ impl Workspace {
                             .text_size(px(15.))
                             .text_color(rgb(INK))
                             .cursor_text()
-                            .child(
-                                gpui_kit::base::SelectableText::new(
-                                    ("channel-text-sel", msg_id as usize),
-                                    message.text.clone(),
-                                )
-                                .selection_color(rgba(0x235fce38).into()),
-                            ),
+                            .child(crate::chat_text::channel_text(
+                                &message.text,
+                                ("channel-text-sel", msg_id as usize).into(),
+                                self.snapshot.as_ref().unwrap(),
+                            )),
                     ),
             );
         div().w_full().min_w_0().child(
@@ -4791,6 +4398,7 @@ impl Workspace {
                         .child(Textarea::new(&self.fields.compose)),
                 )
                 .child(send_btn);
+            view = self.mention_composer(view, cx);
         } else {
             view = view.child(secondary(disabled_label).py_2());
         }

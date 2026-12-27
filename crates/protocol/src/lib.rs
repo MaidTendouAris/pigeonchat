@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+pub mod wire;
 use uuid::Uuid;
+pub use wire::{ControlReader, ControlWriter, SessionConnection};
 
 pub mod files;
 
@@ -153,12 +155,17 @@ pub const AVATAR_EDGE: u32 = 32;
 const AVATAR_RGB: usize = (AVATAR_EDGE * AVATAR_EDGE * 3) as usize;
 pub const MAX_TOPIC: usize = 160;
 pub const MAX_CHANNELS: usize = 128;
-pub const MAX_SESSIONS: usize = 64;
+pub const DEFAULT_MAX_SESSIONS: u32 = 64;
+pub const MAX_SESSIONS: u32 = i32::MAX as u32;
+pub const fn default_max_sessions() -> u32 {
+    DEFAULT_MAX_SESSIONS
+}
 pub const HISTORY_PAGE: usize = 20;
 /// Maximum retention window for offline member last-seen timestamps (7 days).
 pub const LAST_SEEN_MAX_DAYS: i64 = 7;
 pub const LAST_SEEN_MAX_SECS: i64 = LAST_SEEN_MAX_DAYS * 86_400;
 const MAX_CONTROL: usize = 1024 * 1024;
+const MAX_SNAPSHOT: usize = 8 * MAX_CONTROL;
 const MAX_OPUS: usize = 480;
 /// Reserved speaker bit. A client sends only this bit for directed speech.
 /// The server stamps the real speaker ID and preserves the bit for recipients.
@@ -289,7 +296,7 @@ pub struct Channel {
     pub parent: Option<ChannelId>,
     pub name: String,
     pub topic: String,
-    pub capacity: u16,
+    pub capacity: u32,
     pub access: Access,
     #[serde(default)]
     pub lifetime: ChannelLifetime,
@@ -355,8 +362,43 @@ impl Avatar {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransport {
+    #[default]
+    Quic,
+    Wss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessSettings {
+    pub text_transport: TextTransport,
+    pub voice_enabled: bool,
+    pub invite_only: bool,
+}
+
+impl Default for AccessSettings {
+    fn default() -> Self {
+        Self {
+            text_transport: TextTransport::Quic,
+            voice_enabled: true,
+            invite_only: false,
+        }
+    }
+}
+
+pub const MAX_INVITES: u16 = 500;
+pub const MAX_INVITE_MINUTES: u32 = 365 * 24 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub access: AccessSettings,
+    #[serde(default)]
+    pub active_transport: TextTransport,
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: u32,
     pub chat: ChatPolicy,
     pub history_days: u16,
     pub unread: Vec<TextState>,
@@ -594,6 +636,8 @@ pub enum ClientFrame {
         password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_channel: Option<ChannelId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite: Option<String>,
     },
     Request {
         id: Uuid,
@@ -604,6 +648,19 @@ pub enum ClientFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
+    SetTextTransport {
+        transport: TextTransport,
+    },
+    SetVoiceEnabled {
+        enabled: bool,
+    },
+    SetInviteOnly {
+        enabled: bool,
+    },
+    CreateInvites {
+        count: u16,
+        valid_minutes: u32,
+    },
     ConfigureChat {
         policy: ChatPolicy,
     },
@@ -717,7 +774,7 @@ pub enum Command {
         parent: Option<ChannelId>,
         name: String,
         topic: String,
-        capacity: u16,
+        capacity: u32,
         access: Access,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lifetime: Option<ChannelLifetime>,
@@ -742,6 +799,9 @@ pub enum Command {
     },
     SetServerPassword {
         password: Option<String>,
+    },
+    SetMaxSessions {
+        max_sessions: u32,
     },
     Move {
         member: MemberId,
@@ -810,6 +870,11 @@ pub enum ChannelOrder {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    InvitesCreated {
+        request: Uuid,
+        codes: Vec<String>,
+        expires_at: i64,
+    },
     TextState {
         state: TextState,
     },
@@ -911,36 +976,95 @@ pub fn transport() -> quinn::TransportConfig {
 
 /// Serialize once so large responses can be paced without changing the wire format.
 pub fn encode_control<T: Serialize>(frame: &T) -> Result<Vec<u8>> {
+    encode_bounded(frame, MAX_CONTROL)
+}
+
+pub fn encode_snapshot(state: Snapshot) -> Result<Vec<u8>> {
+    let mut frame = ServerFrame::Snapshot { state };
+    // Keep the normal control budget for small groups. Large rosters can
+    // omit profile pictures, never the visibility-filtered membership list.
+    if let Ok(bytes) = encode_control(&frame) {
+        return Ok(bytes);
+    }
+    if let ServerFrame::Snapshot { state } = &mut frame {
+        for member in &mut state.members {
+            member.avatar = None;
+        }
+    }
+    encode_bounded(&frame, MAX_SNAPSHOT)
+}
+
+fn encode_bounded<T: Serialize>(frame: &T, limit: usize) -> Result<Vec<u8>> {
+    // Do not allocate an entire oversized roster before enforcing its limit.
+    struct Limited<'a>(&'a mut Vec<u8>, usize);
+    impl std::io::Write for Limited<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + buf.len() > self.1 {
+                return Err(std::io::Error::other("Control message too large"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     let mut bytes = vec![0; 4];
-    serde_json::to_writer(&mut bytes, frame)?;
+    serde_json::to_writer(Limited(&mut bytes, limit + 4), frame)?;
     let size = bytes.len() - 4;
-    ensure!(size <= MAX_CONTROL, "Control message too large");
+    ensure!(size <= limit, "Control message too large");
     bytes[..4].copy_from_slice(&(size as u32).to_be_bytes());
     Ok(bytes)
 }
 
-pub async fn send<T: Serialize>(stream: &mut quinn::SendStream, frame: &T) -> Result<()> {
+pub async fn send<T: Serialize>(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &T,
+) -> Result<()> {
     send_sized(stream, frame).await?;
     Ok(())
 }
 
-pub async fn send_sized<T: Serialize>(stream: &mut quinn::SendStream, frame: &T) -> Result<usize> {
+pub async fn send_sized<T: Serialize>(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &T,
+) -> Result<usize> {
     let encoded = encode_control(frame)?;
     let len = encoded.len();
     stream.write_all(&encoded).await?;
     Ok(len)
 }
 
-pub async fn receive<T: DeserializeOwned>(stream: &mut quinn::RecvStream) -> Result<T> {
+pub async fn receive<T: DeserializeOwned>(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<T> {
     Ok(receive_sized(stream).await?.0)
 }
 
 pub async fn receive_sized<T: DeserializeOwned>(
-    stream: &mut quinn::RecvStream,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<(T, usize)> {
+    receive_limited(stream, MAX_CONTROL).await
+}
+
+pub async fn receive_server(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<ServerFrame> {
+    let (frame, bytes) = receive_limited(stream, MAX_SNAPSHOT).await?;
+    ensure!(
+        bytes <= MAX_CONTROL + 4 || matches!(frame, ServerFrame::Snapshot { .. }),
+        "Control message too large"
+    );
+    Ok(frame)
+}
+
+pub async fn receive_limited<T: DeserializeOwned>(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
 ) -> Result<(T, usize)> {
     let size = stream.read_u32().await? as usize;
     ensure!(
-        (1..=MAX_CONTROL).contains(&size),
+        (1..=limit.min(MAX_SNAPSHOT)).contains(&size),
         "Invalid control message size"
     );
     let mut payload = vec![0; size];

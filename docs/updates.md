@@ -33,6 +33,12 @@ PigeonChat 启动时会检查是否到期，首次运行立即检查。之后只
 .\target\debug\pigeon-update.exe sign --server .\pigeon-server-windows-x64.exe --actions-sha256 $windowsHash --key $privateKey --out .\windows-signed
 ```
 
+### 复用编译缓存
+
+Release 工作流按运行器系统、架构和 Rust 工具链区分缓存。首次 `build` 在各平台成功后保存 Cargo 注册表和已编译的第三方依赖。后续发布可复用这些依赖，工作区程序仍从指定提交重新编译并核对版本。缓存失效或被回收时，常规发布会重新编译。产物、发布凭据和签名密钥不放入依赖缓存。
+
+需要核对提速效果时，在同一提交和版本上选择 `check-cache`。它要求两个平台精确命中缓存，重新编译、打包并检查版本，不写缓存、不上传产物，也不创建或修改发布草稿。每个构建任务的摘要都会列出 Cargo 编译耗时和是否精确命中缓存。
+
 ### 手动打包
 
 1. 在项目根目录修改 `Cargo.toml` 的 `[workspace.package].version`，例如从 `0.1.1` 升到 `0.1.2`。运行 `cargo check -p pigeon-desktop` 同步锁文件，核对版本差异并执行[回归测试](development.md#构建与回归)。

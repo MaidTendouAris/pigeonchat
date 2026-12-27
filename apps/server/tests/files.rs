@@ -984,6 +984,7 @@ async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
             public_key: key.public_key().as_ref().to_vec(),
             signature: key.sign(&auth_payload(&c, &nonce)?).as_ref().to_vec(),
             name: "Old".into(),
+            invite: None,
             password: None,
             initial_channel: Some(DEFAULT_VOICE),
         },

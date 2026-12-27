@@ -4,6 +4,8 @@ use pigeon_protocol::{
     Access, Avatar, Ban, Channel, ChannelId, ChannelLifetime, ChatPolicy, HISTORY_PAGE, Message,
     MessageReply, Role,
 };
+use pigeon_protocol::{AccessSettings, MAX_INVITE_MINUTES, MAX_INVITES};
+use ring::rand::SecureRandom;
 use ring::{digest, rand};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -14,11 +16,21 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Debug)]
+pub(crate) struct InvalidInvite;
+impl std::fmt::Display for InvalidInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("邀请码无效、已使用或已过期")
+    }
+}
+impl std::error::Error for InvalidInvite {}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub name: String,
     pub history_days: u16,
+    pub security: crate::Security,
 }
 
 impl Default for Settings {
@@ -26,6 +38,7 @@ impl Default for Settings {
         Self {
             name: "PigeonChat 社区".into(),
             history_days: 7,
+            security: Default::default(),
         }
     }
 }
@@ -46,6 +59,7 @@ impl Settings {
             (1..=80).contains(&settings.name.trim().chars().count()),
             "服务器名称须为 1–80 字"
         );
+        settings.security.validate()?;
         Ok(settings)
     }
 }
@@ -76,7 +90,8 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
              PRAGMA secure_delete=ON;
-             PRAGMA busy_timeout=5000;
+             PRAGMA busy_timeout=300;
+             PRAGMA journal_size_limit=16777216;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS users(
                  id TEXT PRIMARY KEY, key BLOB NOT NULL, name TEXT NOT NULL,
@@ -166,6 +181,19 @@ impl Store {
         db.execute(
             "CREATE INDEX IF NOT EXISTS recent_members ON users(last_seen DESC,id)",
             [],
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS invitations(
+                digest BLOB PRIMARY KEY, expires INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS invitation_expiry ON invitations(expires);
+            CREATE TABLE IF NOT EXISTS invited_members(
+                id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS guest_expiry(
+            id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, since INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS guest_return AFTER UPDATE OF last_seen ON users
+            WHEN new.last_seen>0 BEGIN DELETE FROM guest_expiry WHERE id=new.id; END;",
         )?;
         for (column, ddl) in [
             (
@@ -500,6 +528,101 @@ impl Store {
         Ok(())
     }
 
+    pub fn access(&self) -> Result<AccessSettings> {
+        let value: Option<String> = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='access_v1'", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(value
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_access(&self, actor: &str, settings: AccessSettings) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let json = serde_json::to_string(&settings)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('access_v1',?1)",
+            [&json],
+        )?;
+        audit(&tx, actor, "access_changed", &json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn create_invites(
+        &self,
+        actor: &str,
+        count: u16,
+        valid_minutes: u32,
+    ) -> Result<(Vec<String>, i64)> {
+        ensure!(
+            (1..=MAX_INVITES).contains(&count),
+            "每批可生成 1–500 个邀请码"
+        );
+        ensure!(
+            (1..=MAX_INVITE_MINUTES).contains(&valid_minutes),
+            "有效期须为 1 分钟至 365 天"
+        );
+        let now = now();
+        let expires = now + i64::from(valid_minutes) * 60;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM invitations WHERE expires<=?1", [now])?;
+        let live: u32 = tx.query_row("SELECT COUNT(*) FROM invitations", [], |r| r.get(0))?;
+        ensure!(
+            live + u32::from(count) <= 50_000,
+            "未使用的邀请码数量已达上限"
+        );
+        let mut codes = Vec::with_capacity(usize::from(count));
+        let rng = rand::SystemRandom::new();
+        let mut insert = tx.prepare("INSERT INTO invitations(digest,expires) VALUES(?1,?2)")?;
+        for _ in 0..count {
+            let code = random_invite(&rng)?;
+            insert.execute(params![
+                digest::digest(&digest::SHA256, code.as_bytes()).as_ref(),
+                expires
+            ])?;
+            codes.push(code);
+        }
+        drop(insert);
+        audit(&tx, actor, "invites_created", &format!("{count}/{expires}"))?;
+        tx.commit()?;
+        Ok((codes, expires))
+    }
+
+    pub fn max_sessions(&self) -> Result<u32> {
+        let limit = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='max_sessions'", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(pigeon_protocol::DEFAULT_MAX_SESSIONS);
+        ensure!(
+            (1..=pigeon_protocol::MAX_SESSIONS).contains(&limit),
+            "服务器人数上限配置无效"
+        );
+        Ok(limit)
+    }
+
+    pub fn set_max_sessions(&self, actor: &str, limit: u32) -> Result<()> {
+        ensure!(
+            (1..=pigeon_protocol::MAX_SESSIONS).contains(&limit),
+            "服务器人数上限须为 1–2147483647"
+        );
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('max_sessions',?1)",
+            [limit],
+        )?;
+        audit(&tx, actor, "set_max_sessions", &limit.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn server_password(&self) -> Result<Option<ServerPassword>> {
         self.db
             .query_row(
@@ -593,7 +716,33 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn known(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn enter(&self, id: &str, key: &[u8], name: &str) -> Result<StoredMember> {
+        self.admit_identity(id, key, name, None, self.access()?.invite_only, || Ok(()))
+    }
+
+    pub(crate) fn admit_identity(
+        &self,
+        id: &str,
+        key: &[u8],
+        name: &str,
+        invite: Option<&str>,
+        invite_only: bool,
+        register: impl FnOnce() -> Result<()>,
+    ) -> Result<StoredMember> {
+        // Take the writer reservation before checking membership. Another
+        // connection may be updating the file ledger or pruning old records.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let banned = self
             .db
             .query_row("SELECT reason FROM bans WHERE id=?1", [id], |row| {
@@ -603,7 +752,29 @@ impl Store {
         if let Some(reason) = banned {
             bail!("此身份已被封禁。{reason}");
         }
-        self.db.execute(
+        let first = !self.known(id)?;
+        let mut redeemed = false;
+        if first {
+            if let Some(code) = invite.map(str::trim).filter(|c| !c.is_empty()) {
+                ensure!(
+                    code.len() == 16 && code.bytes().all(|b| b.is_ascii_alphanumeric()),
+                    InvalidInvite
+                );
+                let hash = digest::digest(&digest::SHA256, code.as_bytes());
+                ensure!(
+                    tx.execute(
+                        "DELETE FROM invitations WHERE digest=?1 AND expires>?2",
+                        params![hash.as_ref(), now()]
+                    )? == 1,
+                    InvalidInvite
+                );
+                redeemed = true;
+            } else {
+                ensure!(!invite_only, "本服务器仅限邀请加入，请输入邀请码");
+            }
+            register()?;
+        }
+        tx.execute(
             "INSERT INTO users(id,key,name,role,last_seen) VALUES(?1,?2,?3,0,?4)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,last_seen=excluded.last_seen",
             params![id, key, name, now()],
@@ -624,8 +795,14 @@ impl Store {
         let avatar = avatar
             .map(|encoded| serde_json::from_str(&encoded))
             .transpose()?;
+        let role = Role::from_level(role)?;
+        if redeemed {
+            tx.execute("INSERT INTO invited_members(id) VALUES(?1)", [id])?;
+            audit(&tx, id, "invite_redeemed", "")?;
+        }
+        tx.commit()?;
         Ok(StoredMember {
-            role: Role::from_level(role)?,
+            role,
             muted,
             description,
             avatar,
@@ -1096,6 +1273,66 @@ impl Store {
         Ok((items, more))
     }
 
+    pub(crate) fn maintenance_store(path: &Path, history_days: u16) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=500;
+                          PRAGMA secure_delete=ON; PRAGMA journal_size_limit=16777216;",
+        )?;
+        Ok(Self { db, history_days })
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.db.total_changes()
+    }
+
+    pub(crate) fn trim_security(&self, config: &crate::Security) -> Result<()> {
+        self.db
+            .execute("DELETE FROM invitations WHERE expires<=?1", [now()])?;
+        if config.audit_rows != 0 {
+            self.db.execute("DELETE FROM audit WHERE id IN (
+                SELECT id FROM audit WHERE id < (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)
+                ORDER BY id LIMIT 4096)", [config.audit_rows - 1])?;
+        }
+        if config.guest_days == 0 {
+            self.db.execute("DELETE FROM guest_expiry", [])?;
+            return Ok(());
+        }
+        // The public last_seen value expires at seven days. Only start an
+        // opt-in, private grace period after that point, including legacy rows.
+        self.db.execute(
+            "INSERT OR IGNORE INTO guest_expiry(id,since)
+            SELECT id,?1 FROM users WHERE last_seen=0 AND role=0 AND muted=0
+            AND id NOT IN (SELECT id FROM guest_expiry) LIMIT 4096",
+            [now()],
+        )?;
+        // A failed/unavailable attachment service must not make data disappear.
+        if !self.db.query_row(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='table'
+            AND name IN ('attachments', 'file_cursor')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        self.db.execute(
+            "DELETE FROM users WHERE id IN (
+            SELECT u.id FROM users u JOIN guest_expiry e ON e.id=u.id
+            WHERE e.since < ?1 AND u.last_seen=0 AND u.role=0 AND u.muted=0
+            AND NOT EXISTS (SELECT 1 FROM invited_members WHERE id=u.id)
+            AND NOT EXISTS (SELECT 1 FROM bans WHERE id=u.id)
+            AND NOT EXISTS (SELECT 1 FROM user_profiles WHERE id=u.id)
+            AND NOT EXISTS (SELECT 1 FROM read_text WHERE member=u.id)
+            AND NOT EXISTS (SELECT 1 FROM file_cursor WHERE member=u.id)
+            AND NOT EXISTS (SELECT 1 FROM mailbox WHERE sender=u.id OR recipient=u.id)
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE sender=u.id)
+            AND NOT EXISTS (SELECT 1 FROM attachments WHERE instr(card,u.id)>0)
+            LIMIT 256)",
+            [now() - i64::from(config.guest_days) * 86400],
+        )?;
+        Ok(())
+    }
+
     pub fn prune(&self) -> Result<()> {
         self.db.execute(
             "DELETE FROM mailbox WHERE sent_at<?1 OR ?2=0",
@@ -1148,6 +1385,29 @@ fn truncate_excerpt(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn random_invite(rng: &rand::SystemRandom) -> Result<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    loop {
+        let mut bytes = [0u8; 32];
+        rng.fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("无法生成邀请码"))?;
+        // 248 is an exact multiple of 62. Reject the tail instead of biasing characters.
+        let code: String = bytes
+            .into_iter()
+            .filter(|&b| b < 248)
+            .take(16)
+            .map(|b| ALPHABET[b as usize % 62] as char)
+            .collect();
+        if code.len() == 16
+            && code.bytes().any(|b| b.is_ascii_uppercase())
+            && code.bytes().any(|b| b.is_ascii_lowercase())
+            && code.bytes().any(|b| b.is_ascii_digit())
+        {
+            return Ok(code);
+        }
+    }
+}
+
 fn audit(db: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
     db.execute(
         "INSERT INTO audit(at,actor,action,target) VALUES (?1,?2,?3,?4)",
@@ -1160,6 +1420,85 @@ fn audit(db: &Connection, actor: &str, action: &str, target: &str) -> Result<()>
 mod tests {
     use super::*;
     use pigeon_protocol::{DEFAULT_TEXT, DEFAULT_VOICE};
+
+    #[test]
+    fn housekeeping_keeps_referenced_guests_and_recent_audit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("community.sqlite3");
+        let s = Store::open(&path, 7)?;
+        s.db.execute_batch(
+            "CREATE TABLE attachments(card TEXT);
+            CREATE TABLE file_cursor(member TEXT);
+            INSERT INTO attachments VALUES('with_file');
+            INSERT INTO file_cursor VALUES('reader');",
+        )?;
+        for id in [
+            "old",
+            "returned",
+            "banned",
+            "reader",
+            "profile",
+            "with_file",
+            "member",
+        ] {
+            s.enter(id, &[0; 32], id)?;
+        }
+        s.describe("profile", "Keep me")?;
+        s.set_role("owner", "member", Role::Member)?;
+        s.ban("owner", "banned", "banned", "reason")?;
+        s.db.execute("UPDATE users SET last_seen=0", [])?;
+        let settings = crate::Security {
+            guest_days: 5,
+            audit_rows: 1_000,
+            ..Default::default()
+        };
+        let worker = Store::maintenance_store(&path, 7)?;
+        worker.trim_security(&settings)?;
+        assert!(s.known("old")?);
+        s.db.execute("UPDATE guest_expiry SET since=1", [])?;
+        s.enter("returned", &[0; 32], "returned")?;
+        s.db.execute_batch(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<1010)
+           INSERT INTO audit(at,actor,action,target) SELECT n,'owner','test','' FROM rows;",
+        )?;
+        worker.trim_security(&settings)?;
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM audit", [], |r| r.get::<_, u32>(0))?,
+            1000
+        );
+        assert!(!s.known("old")?);
+        for id in [
+            "returned",
+            "banned",
+            "reader",
+            "profile",
+            "with_file",
+            "member",
+        ] {
+            assert!(s.known(id)?, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn security_settings_upgrade_and_validation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("server.json");
+        fs::write(&path, r#"{"name":"old","history_days":2}"#)?;
+        let s = Settings::load(root.path())?;
+        assert!(s.security.file_tcp && !s.security.proxied());
+        for value in [
+            r#"{"handshakes":0}"#,
+            r#"{"retry":"typo"}"#,
+            r#"{"trusted_proxies":["0.0.0.0"]}"#,
+            r#"{"egress_kbps":0}"#,
+            r#"{"max_sessions":100}"#,
+        ] {
+            fs::write(&path, format!(r#"{{"security":{value}}}"#))?;
+            assert!(Settings::load(root.path()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn chat_policy_bounds_and_retention() -> Result<()> {

@@ -31,8 +31,8 @@ pub(crate) struct User {
     pub chat: HashSet<ChannelId>,
     pub read: HashSet<ChannelId>,
     pub visible: HashSet<ChannelId>,
-    pub connection: quinn::Connection,
-    pub tx: tokio::sync::mpsc::Sender<ServerFrame>,
+    pub connection: pigeon_protocol::SessionConnection,
+    pub tx: crate::outbound::Outbound,
 }
 impl User {
     fn send(&self, e: FileEvent) {
@@ -110,11 +110,14 @@ impl Service {
             eprintln!("附件数据库或策略不可用，文件服务已关闭");
             return Self(tx);
         };
-        let Ok(budget) = Budget::new(&vault) else {
+        let Ok(mut budget) = Budget::new(&vault) else {
             eprintln!("无法读取文件流量账本，文件服务已关闭");
             return Self(tx);
         };
+        let guard = community.lock().unwrap().guard.clone();
+        budget.guard = Some(guard.clone());
         let mut state = Manager {
+            guard,
             community: Arc::downgrade(community),
             tx: tx.clone(),
             runtime: handle,
@@ -162,7 +165,14 @@ impl Service {
         socket: tokio::net::TcpStream,
     ) -> Result<()> {
         socket.set_nodelay(true)?;
-        let mut connection = tls.accept(socket).await?;
+        self.accept_tls(tls.accept(socket).await?).await
+    }
+    pub async fn accept_tls<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    >(
+        &self,
+        mut connection: tokio_rustls::server::TlsStream<S>,
+    ) -> Result<()> {
         ensure!(
             connection.get_ref().1.alpn_protocol() == Some(FILE_ALPN),
             "文件协议不匹配"
@@ -318,6 +328,7 @@ struct FileUnread {
     marker: std::cell::Cell<Uuid>,
 }
 struct Manager {
+    guard: Arc<crate::protection::Protection>,
     community: Weak<Mutex<Community>>,
     runtime: Handle,
     cloud: r2::Cloud,
@@ -469,7 +480,10 @@ impl Manager {
                 "留存需要开启历史和留存权限"
             ),
             Route::Relay => ensure!(p.relay && ok(Right::Relay), "未授权中转"),
-            Route::Direct => ensure!(p.public || p.lan, "直连已关闭"),
+            Route::Direct => ensure!(
+                !self.guard.config.proxied() && !u.connection.is_wss() && (p.public || p.lan),
+                "直连已关闭"
+            ),
             _ => bail!("无效发送方式"),
         }
         Ok(())
@@ -580,6 +594,7 @@ impl Manager {
         if matches!(t.route, Route::Direct | Route::Relay) {
             let lan = self.view.address(&t.card.sender, &t.receiver)?;
             if t.route == Route::Direct {
+                ensure!(!self.guard.config.proxied(), "代理模式下直连已关闭");
                 ensure!(
                     t.lan == lan
                         && if lan {
@@ -734,6 +749,10 @@ impl Manager {
     fn status(&self, actor: &str, inspect: bool) {
         let u = &self.view.users[actor];
         let mut p = self.policy.clone();
+        if self.guard.config.proxied() || u.connection.is_wss() {
+            p.lan = false;
+            p.public = false;
+        }
         // Older v2 clients use deny_unknown_fields on Policy.
         if !u.channel_media && p.channel_media.take().is_some() {
             p.channel = false;
@@ -1585,6 +1604,9 @@ impl Manager {
                     continue;
                 }
                 t.started = Some(Instant::now());
+                self.guard
+                    .file_grants
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 t.renew = Instant::now();
                 t.rate = kbps;
                 for id in t.participants() {
@@ -1648,5 +1670,11 @@ impl Manager {
         for ticket in overflow {
             self.end(ticket, "当日额度用尽或账本不可写，请稍后重试", false);
         }
+        self.guard.file_grants.store(
+            self.tasks
+                .iter()
+                .any(|t| t.started.is_some() && t.job.is_none()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }

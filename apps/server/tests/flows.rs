@@ -5,6 +5,8 @@ use pigeon_server::{Server, Store};
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+#[path = "flows/access.rs"]
+mod access_tests;
 
 async fn start(directory: &Path, bind: SocketAddr) -> Result<(Arc<Server>, JoinHandle<()>)> {
     let server = Arc::new(Server::open(directory, bind)?);
@@ -46,6 +48,229 @@ async fn maintenance_keeps_existing_sessions_then_blocks_restart() -> Result<()>
     assert!(Server::open(root, bind).is_err());
     std::fs::remove_file(marker)?;
     Server::open(root, bind)?.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_capacity_is_live_persistent_and_does_not_evict() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let bind = "127.0.0.1:0".parse()?;
+    let root = temp.path();
+    std::fs::write(
+        root.join("server.json"),
+        r#"{"security":{"file_tcp":false,"retry":"always"}}"#,
+    )?;
+    let (server, task) = start(root, bind).await?;
+    assert!(!server.file_tcp_enabled());
+    assert!(Server::set_max_sessions(root, 5).is_err());
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let identity = Identity::generate()?;
+    let guest_id = Identity::generate()?;
+    let mut owner = Client::open(&addr, "owner", &identity, &pin).await?;
+    assert_eq!(owner.state.max_sessions, 64);
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    let mut guest = Client::open(&addr, "guest", &guest_id, &pin).await?;
+    let set = |max_sessions| Command::SetMaxSessions { max_sessions };
+    assert!(
+        guest
+            .result(Uuid::new_v4(), set(10))
+            .await?
+            .unwrap()
+            .contains("服主")
+    );
+    for invalid in [0, 2_147_483_648, u32::MAX] {
+        assert!(owner.result(Uuid::new_v4(), set(invalid)).await?.is_some());
+    }
+    owner.command(set(1)).await?;
+    guest
+        .update(|s| s.max_sessions == 1 && s.members.len() == 2)
+        .await?;
+    let full = Client::open(&addr, "other", &Identity::generate()?, &pin).await;
+    assert!(full.err().unwrap().to_string().contains("人数已满"));
+    let mut replacement = Client::open(&addr, "guest", &guest_id, &pin).await?;
+    replacement
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    owner.command(set(2_147_483_647)).await?;
+    let mut room = new_room("large", ChannelLifetime::Permanent, None);
+    if let Command::SaveChannel { capacity, .. } = &mut room {
+        *capacity = MAX_SESSIONS;
+    }
+    owner.command(room).await?;
+    let other = Client::open(&addr, "other", &Identity::generate()?, &pin).await?;
+    assert_eq!(other.state.max_sessions, 2_147_483_647);
+    assert!(
+        other
+            .state
+            .channels
+            .iter()
+            .any(|view| view.channel.capacity == MAX_SESSIONS)
+    );
+    let mut roster = other.state.clone();
+    let mut member = roster.members[0].clone();
+    member.avatar = Avatar::from_rgb(&[0; (AVATAR_EDGE * AVATAR_EDGE * 3) as usize]);
+    assert!(member.avatar.is_some());
+    roster.members = vec![member; 300];
+    let bytes = encode_snapshot(roster)?;
+    assert_eq!(
+        u32::from_be_bytes(bytes[..4].try_into()?) as usize,
+        bytes.len() - 4
+    );
+    let ServerFrame::Snapshot { state } = serde_json::from_slice(&bytes[4..])? else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(state.members.len(), 300);
+    assert!(state.members.iter().all(|member| member.avatar.is_none()));
+    drop((owner, guest, replacement, other));
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    let (server, task) = start(root, bind).await?;
+    let owner = Client::open(&server.local_addr()?.to_string(), "owner", &identity, &pin).await?;
+    assert_eq!(owner.state.max_sessions, 2_147_483_647);
+    assert!(
+        owner
+            .state
+            .channels
+            .iter()
+            .any(|view| view.channel.capacity == MAX_SESSIONS)
+    );
+    assert!(!server.file_tcp_enabled());
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    assert!(Server::set_max_sessions(root, 0).is_err());
+    let maintenance = std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("update.lock"))?;
+    maintenance.try_lock()?;
+    assert!(Server::set_max_sessions(root, 5).is_err());
+    drop(maintenance);
+    Server::set_max_sessions(root, DEFAULT_MAX_SESSIONS)?;
+    let recovered = Server::open(root, bind)?;
+    assert_eq!(recovered.startup_limits().0, DEFAULT_MAX_SESSIONS);
+    recovered.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disk_reserve_blocks_registration_but_keeps_existing_voice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let bind = "127.0.0.1:0".parse()?;
+    let id = Identity::generate()?;
+    let (server, task) = start(root, bind).await?;
+    let pin = server.fingerprint.clone();
+    let first = Client::open(&server.local_addr()?.to_string(), "existing", &id, &pin).await?;
+    drop(first);
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    std::fs::write(
+        root.join("server.json"),
+        r#"{"security":{"disk_reserve_mib":4294967295}}"#,
+    )?;
+    let (server, task) = start(root, bind).await?;
+    let addr = server.local_addr()?.to_string();
+    let error = Client::open(&addr, "new", &Identity::generate()?, &pin)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("磁盘空间不足"));
+    let mut existing = Client::open(&addr, "existing", &id, &pin).await?;
+    existing
+        .command(Command::Join {
+            channel: DEFAULT_VOICE,
+        })
+        .await?;
+    existing
+        .update(|state| state.room == Some(DEFAULT_VOICE))
+        .await?;
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_hides_transport_address_and_registered_users_can_return() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("server.json"),
+        r#"{"security":{"trusted_proxies":["127.0.0.1"],"new_guests_per_minute":1}}"#,
+    )?;
+    let (server, task) = start(root.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let id = Identity::generate()?;
+    let mut first = Client::open(&addr, "first", &id, &server.fingerprint).await?;
+    first
+        .command(Command::GetMemberConnectionInfo {
+            member: id.fingerprint(),
+        })
+        .await?;
+    assert!(first.frames.iter().any(|frame| matches!(frame,
+        ServerFrame::MemberConnectionInfo {info} if info.client_address.is_none())));
+    let err = Client::open(&addr, "next", &Identity::generate()?, &server.fingerprint)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("注册繁忙"));
+    let _back = Client::open(&addr, "returning", &id, &server.fingerprint).await?;
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit loopback capacity test above the former 80-permit ceiling"]
+async fn capacity_above_80_live_sessions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("server.json"),
+        r#"{"security":{"egress_kbps":1000000}}"#,
+    )?;
+    let (server, task) = start(root.path(), "127.0.0.1:0".parse()?).await?;
+    let addr = server.local_addr()?.to_string();
+    let mut owner =
+        Client::open(&addr, "owner", &Identity::generate()?, &server.fingerprint).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    owner
+        .command(Command::SetMaxSessions { max_sessions: 82 })
+        .await?;
+    let mut readers = tokio::task::JoinSet::new();
+    for n in 1..82 {
+        let mut client = Client::open(
+            &addr,
+            &format!("user{n}"),
+            &Identity::generate()?,
+            &server.fingerprint,
+        )
+        .await?;
+        readers.spawn(async move { while client.peer.receive().await.is_ok() {} });
+    }
+    owner.update(|s| s.members.len() == 82).await?;
+    assert!(readers.try_join_next().is_none());
+    assert!(
+        Client::open(&addr, "extra", &Identity::generate()?, &server.fingerprint)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("人数已满")
+    );
+    println!("82 simultaneous loopback identities verified");
+    server.shutdown().await;
+    task.await?;
     Ok(())
 }
 
@@ -1388,6 +1613,7 @@ async fn channels_are_grouped_sorted_deleted_and_selected_on_admission() -> Resu
         false,
         SessionOptions {
             initial_channel: Some(a),
+            invite: None,
             password: None,
         },
     );
@@ -1437,6 +1663,7 @@ async fn channels_are_grouped_sorted_deleted_and_selected_on_admission() -> Resu
         false,
         SessionOptions {
             initial_channel: Some(a),
+            invite: None,
             password: None,
         },
     );

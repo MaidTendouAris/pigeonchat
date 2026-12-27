@@ -20,6 +20,7 @@ pigeon-audio.workspace = true
 pigeon-client.workspace = true
 pigeon-protocol.workspace = true
 tokio.workspace = true
+url = "2.5"
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]

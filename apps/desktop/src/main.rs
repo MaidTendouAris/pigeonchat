@@ -4,9 +4,12 @@
 mod i18n;
 mod avatars;
 mod cache;
+mod chat_text;
 mod community;
 mod details;
 mod files;
+mod join;
+mod mentions;
 mod menus;
 mod messaging;
 mod motion;

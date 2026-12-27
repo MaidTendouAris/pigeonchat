@@ -989,11 +989,12 @@ pub fn message_menu(
         }
         if !mine {
             let mention_name = message.name.clone();
+            let mention_id = message.sender.clone();
             menu = menu.item(item(
                 model,
                 localized!("@提及 {}", "@Mention {}", message.name),
                 IconName::UserRound,
-                move |this, w, cx| this.mention_member(&mention_name, w, cx),
+                move |this, w, cx| this.mention_member(&mention_id, &mention_name, w, cx),
             ));
         }
     }

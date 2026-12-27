@@ -139,7 +139,10 @@ pub struct ChannelForm {
 
 pub struct Fields {
     pub address: Entity<InputState>,
+    pub port: Entity<InputState>,
     pub connect_password: Entity<InputState>,
+    pub connect_invite: Entity<InputState>,
+    pub preview_invite: Entity<InputState>,
     pub preview_password: Entity<InputState>,
     pub new_server_password: Entity<InputState>,
     pub name: Entity<InputState>,
@@ -252,6 +255,8 @@ pub struct Workspace {
     pub(crate) store: ProfileStore,
     pub profile: Profile,
     pub server_passwords: BTreeMap<String, String>,
+    pub(crate) invite_batch: Option<(Vec<String>, i64)>,
+    pub(crate) invite_request: Option<Uuid>,
     nickname: String,
     bookmark_nickname: bool,
     pub identity: Identity,
@@ -270,6 +275,7 @@ pub struct Workspace {
     pub collapsed: HashSet<ChannelId>,
     pub filter: String,
     pub fields: Fields,
+    pub(crate) join_advanced: bool,
     pub panel: Panel,
     settings_return: Panel,
     pub settings_page: SettingsPage,
@@ -291,6 +297,7 @@ pub struct Workspace {
     pub notice: Option<String>,
     pub(crate) center: crate::messaging::Center,
     pub(crate) emoji: bool,
+    pub(crate) mentions: crate::mentions::Picker,
     pub(crate) chat_edit: Option<ChatPolicy>,
     pub(crate) read_pending: Option<(i64, i64, std::time::Instant)>,
     pub(crate) text_ready: Option<i64>,
@@ -359,14 +366,36 @@ impl Workspace {
         audio: Audio,
     ) -> Self {
         cx.set_reduce_motion(!profile.preferences.page_animations);
-        let default_addr = format!("127.0.0.1:{}", pigeon_protocol::DEFAULT_PORT);
-        let addr = if profile.address.is_empty() {
-            &default_addr
-        } else {
-            &profile.address
-        };
+        let (host, port) = crate::join::split_address(&profile.address);
         let fields = Fields {
-            address: field(window, cx, crate::i18n::tr("域名或 IP:端口"), addr, false),
+            address: field(
+                window,
+                cx,
+                crate::i18n::tr("域名或 IP，例如 chat.example.com"),
+                &host,
+                false,
+            ),
+            port: field(
+                window,
+                cx,
+                &crate::join::default_port(&host).to_string(),
+                &port,
+                false,
+            ),
+            connect_invite: field(
+                window,
+                cx,
+                crate::i18n::tr("首次加入时填写 16 位码"),
+                "",
+                true,
+            ),
+            preview_invite: field(
+                window,
+                cx,
+                crate::i18n::tr("首次加入时填写 16 位邀请码（可选）"),
+                "",
+                true,
+            ),
             connect_password: field(
                 window,
                 cx,
@@ -524,7 +553,18 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_in(&fields.compose, window, |this, _, w, cx| {
+            if this.sync_mentions(w, cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&fields.compose, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Focus | InputEvent::Blur)
+                && this.sync_mentions(window, cx)
+            {
+                cx.notify();
+            }
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.send_text(window, cx);
                 cx.notify();
@@ -532,16 +572,43 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&fields.address, window, |this, _, event, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    // Do not carry a hidden custom port over to a different server.
+                    if !this.join_advanced || this.fields.address.read(cx).value().trim().is_empty()
+                    {
+                        set(&this.fields.port, "", window, cx);
+                    }
+                    this.refresh_port_hint(window, cx);
+                    if matches!(this.connection, Connection::Failed(_)) {
+                        this.connection = Connection::Idle;
+                    }
+                    this.clear_join_secrets(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.finish_address(window, cx);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        cx.subscribe_in(&fields.port, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                set(&this.fields.connect_password, "", window, cx);
+                this.clear_join_secrets(window, cx);
                 cx.notify();
             }
         })
         .detach();
-        cx.subscribe_in(
-            &fields.preview_password,
-            window,
-            |this, _, event, window, cx| {
+        cx.subscribe(&fields.connect_password, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        for preview in [&fields.preview_password, &fields.preview_invite] {
+            cx.subscribe_in(preview, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
                     && let Panel::ServerPreview(address) = &this.panel
                     && let Some(bookmark) = this
@@ -555,10 +622,16 @@ impl Workspace {
                     this.connect_or_enter_bookmark_with_password(&bookmark, password, window, cx);
                     cx.notify();
                 }
-            },
-        )
-        .detach();
-        for input in [&fields.address, &fields.name, &fields.connect_password] {
+            })
+            .detach();
+        }
+        for input in [
+            &fields.address,
+            &fields.port,
+            &fields.name,
+            &fields.connect_password,
+            &fields.connect_invite,
+        ] {
             cx.subscribe_in(input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
                     && this.snapshot.is_none()
@@ -573,7 +646,11 @@ impl Workspace {
         }
         let executor = cx.background_executor().clone();
         let root_focus = cx.focus_handle();
-        root_focus.focus(window, cx);
+        if profile.address.is_empty() {
+            fields.address.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            root_focus.focus(window, cx);
+        }
         // Page changes can unmount the focused composer or settings field.
         // Keep shortcuts on the nearest surviving workspace ancestor. Dialogs
         // and popups outside this tree manage their own focus transitions.
@@ -727,6 +804,8 @@ impl Workspace {
             bookmark_nickname: false,
             profile,
             server_passwords,
+            invite_batch: None,
+            invite_request: None,
             identity,
             audio,
             status: Status::default(),
@@ -743,6 +822,7 @@ impl Workspace {
             collapsed: HashSet::default(),
             filter: String::new(),
             fields,
+            join_advanced: false,
             panel: Panel::Chat,
             settings_return: Panel::Chat,
             settings_page: SettingsPage::Input,
@@ -764,6 +844,7 @@ impl Workspace {
             center: crate::messaging::Center::new(password_load_notice.clone()),
             notice: password_load_notice,
             emoji: false,
+            mentions: Default::default(),
             chat_edit: None,
             read_pending: None,
             text_ready: None,
@@ -1023,10 +1104,12 @@ impl Workspace {
             LinkEvent::PinMismatch { expected, received } => {
                 self.connection = Connection::Changed { expected, received };
                 self.dial.password = None;
+                self.dial.invite = None;
                 self.dial_used_saved_password = false;
                 self.link = None;
             }
             LinkEvent::Closed(reason) => {
+                self.dial.invite = None;
                 if self.snapshot.is_some() {
                     self.play_presence(Presence::ServerLeft, true);
                 }
@@ -1063,6 +1146,7 @@ impl Workspace {
                 self.updates.server_login(build);
                 self.center
                     .push(localized!("已连接 · {}", "Connected · {}", state.server));
+                self.dial.invite = None;
                 let was_offline = self.snapshot.is_none();
                 if was_offline {
                     self.play_presence(Presence::ServerJoined, true);
@@ -1281,7 +1365,19 @@ impl Workspace {
         self.member_info
             .retain(|id, _| state.members.iter().any(|m| m.id == *id));
         self.avatars.update(&state.members);
+        if !state.access.voice_enabled {
+            self.voice_requests.clear();
+        }
+        if !state
+            .members
+            .iter()
+            .any(|m| m.id == state.me && m.role >= Role::Admin)
+        {
+            self.invite_batch = None;
+            self.invite_request = None;
+        }
         self.snapshot = Some(state);
+        self.mentions.invalidate();
         if room_changed {
             if !was_offline
                 && let Some(old_room) = previous_room
@@ -1392,6 +1488,23 @@ impl Workspace {
 
     pub(crate) fn control(&mut self, frame: ServerFrame) {
         match frame {
+            ServerFrame::InvitesCreated {
+                request,
+                codes,
+                expires_at,
+            } => {
+                if self.invite_request == Some(request)
+                    && self.me().is_some_and(|m| m.role >= Role::Admin)
+                    && !codes.is_empty()
+                    && codes.len() <= usize::from(pigeon_protocol::MAX_INVITES)
+                    && codes
+                        .iter()
+                        .all(|c| c.len() == 16 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+                {
+                    self.invite_batch = Some((codes, expires_at));
+                    self.invite_request = None;
+                }
+            }
             ServerFrame::TextState { state } => {
                 let mut new_unread = false;
                 let mut trim = false;
@@ -1499,11 +1612,6 @@ impl Workspace {
                 let client_id = message.client_id;
                 let in_voice_room = Some(room) == state.room;
                 let me_id = state.me.clone();
-                let my_name_for_mention = state
-                    .members
-                    .iter()
-                    .find(|m| m.id == state.me)
-                    .map(|m| m.name.clone());
                 let server_message_id = message.id;
                 let sender_is_other = me_id != message.sender;
                 let message_name = message.name.clone();
@@ -1547,9 +1655,15 @@ impl Workspace {
                 }
                 let mention = incoming
                     && self.profile.preferences.notifications.mentions
-                    && my_name_for_mention
-                        .as_deref()
-                        .is_some_and(|name| message_text.contains(&format!("@{name}")));
+                    && crate::chat_text::tags(&message_text, state).any(|(_, id)| id == me_id);
+                if fresh && is_text_channel && !sender_is_other {
+                    self.mentions.remember(
+                        room,
+                        crate::chat_text::tags(&message_text, state)
+                            .filter(|(_, id)| *id != me_id)
+                            .map(|(_, id)| id.to_owned()),
+                    );
+                }
                 let voice_to_cache = (!is_text_channel && fresh).then(|| message.clone());
                 if is_text_channel || fresh {
                     log.insert(message_id, message);
@@ -1691,6 +1805,9 @@ impl Workspace {
                 self.private_delivered.insert(id);
             }
             ServerFrame::Result { id, error } => {
+                if self.invite_request == Some(id) {
+                    self.invite_request = None;
+                }
                 self.release_page(id);
                 if let Some(file) = self.files.requests.remove(&id) {
                     if let Some(error) = error {
@@ -2258,6 +2375,9 @@ impl Workspace {
         self.recalled_drafts.clear();
         self.highlight_message = None;
         self.snapshot = None;
+        self.invite_batch = None;
+        self.invite_request = None;
+        self.mentions.clear();
         self.network = None;
         self.member_info.clear();
         self.letters.clear();
@@ -2281,32 +2401,47 @@ impl Workspace {
     }
 
     pub fn connect_fields(&mut self, window: &mut Window, cx: &mut App) {
-        let address = self.fields.address.read(cx).value().to_string();
-        let name = self.fields.name.read(cx).value().to_string();
-        let normalized = normalize_address(&address).ok();
-        let default_channel = normalized.as_deref().and_then(|address| {
-            self.profile
-                .bookmarks
-                .iter()
-                .find(|bookmark| bookmark.address == address)
-                .and_then(|bookmark| bookmark.default_channel)
-        });
-        let (password, used_saved) = match normalized.as_deref() {
-            Some(addr) => self.resolve_connect_password(addr, self.entered_server_password(cx)),
-            None => (self.entered_server_password(cx), false),
+        let address = match self.join_address(cx) {
+            Ok(address) => address,
+            Err(message) => {
+                let field = if normalize_address(&self.fields.address.read(cx).value()).is_ok() {
+                    self.join_advanced = true;
+                    &self.fields.port
+                } else {
+                    &self.fields.address
+                };
+                field.read(cx).focus_handle(cx).focus(window, cx);
+                self.inform(message.into());
+                return;
+            }
         };
+        let name = self.fields.name.read(cx).value().to_string();
+        if name.trim().is_empty() {
+            self.fields.name.read(cx).focus_handle(cx).focus(window, cx);
+            self.inform(crate::i18n::tr("填写你的昵称").into());
+            return;
+        }
+        let default_channel = self
+            .profile
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.address == address)
+            .and_then(|bookmark| bookmark.default_channel);
+        let (password, used_saved) =
+            self.resolve_connect_password(&address, self.entered_server_password(cx));
         if self.connect(
             &address,
             &name,
             true,
             SessionOptions {
                 initial_channel: None,
+                invite: Self::invite_value(&self.fields.connect_invite, cx),
                 password,
             },
             used_saved,
         ) {
             self.preferred_text_channel = default_channel;
-            set(&self.fields.connect_password, "", window, cx);
+            self.set_join_address(&address, window, cx);
             self.reset_connection_fields(window, cx);
         }
     }
@@ -2327,7 +2462,8 @@ impl Workspace {
         }
         let default_name = self.fields.name.read(cx).value();
         let name = bookmark.nickname.as_deref().unwrap_or(&default_name);
-        let same_address = normalize_address(&self.fields.address.read(cx).value())
+        let same_address = self
+            .join_address(cx)
             .is_ok_and(|address| address == bookmark.address);
         let typed_password = explicit_password.or_else(|| {
             same_address
@@ -2337,7 +2473,9 @@ impl Workspace {
         let (password, used_saved) =
             self.resolve_connect_password(&bookmark.address, typed_password);
         if !same_address {
-            set(&self.fields.address, &bookmark.address, window, cx);
+            self.clear_join_secrets(window, cx);
+            self.set_join_address(&bookmark.address, window, cx);
+            self.join_advanced = false;
         }
         if name.trim().is_empty() {
             self.abort_pending_link();
@@ -2349,6 +2487,13 @@ impl Workspace {
             false,
             SessionOptions {
                 initial_channel: None,
+                invite: if matches!(&self.panel, Panel::ServerPreview(addr) if addr == &bookmark.address) {
+                    Self::invite_value(&self.fields.preview_invite, cx)
+                } else if same_address {
+                    Self::invite_value(&self.fields.connect_invite, cx)
+                } else {
+                    None
+                },
                 password,
             },
             used_saved,
@@ -2356,10 +2501,6 @@ impl Workspace {
             self.preferred_text_channel = bookmark.default_channel;
             self.bookmark_nickname = bookmark.nickname.is_some();
             self.panel = Panel::ServerPreview(bookmark.address.clone());
-            set(&self.fields.preview_password, "", window, cx);
-            if same_address {
-                set(&self.fields.connect_password, "", window, cx);
-            }
             self.reset_connection_fields(window, cx);
         }
     }
@@ -2379,7 +2520,15 @@ impl Workspace {
             return;
         }
         if self.snapshot.is_some() || self.has_link() {
+            let invite =
+                matches!(&self.panel,Panel::ServerPreview(addr) if addr==&bookmark.address)
+                    .then(|| Self::invite_value(&self.fields.preview_invite, cx))
+                    .flatten();
             self.disconnect(window, cx);
+            if let Some(value) = invite {
+                self.panel = Panel::ServerPreview(bookmark.address.clone());
+                set(&self.fields.preview_invite, &value, window, cx);
+            }
         }
         self.connect_bookmark_with_password(bookmark, explicit_password, window, cx);
     }
@@ -2388,7 +2537,7 @@ impl Workspace {
         let changed =
             !matches!(&self.panel, Panel::ServerPreview(addr) if addr == &bookmark.address);
         if changed {
-            set(&self.fields.preview_password, "", window, cx);
+            self.clear_preview_secrets(window, cx);
         }
         self.audio.monitor_input(false);
         self.settings.close_form();
@@ -2537,7 +2686,15 @@ impl Workspace {
         &self.nickname
     }
 
+    fn invite_value(input: &Entity<InputState>, cx: &App) -> Option<String> {
+        let code = input.read(cx).value().trim().to_owned();
+        (!code.is_empty()).then_some(code)
+    }
+
     fn reset_connection_fields(&mut self, window: &mut Window, cx: &mut App) {
+        self.join_advanced = false;
+        self.clear_join_secrets(window, cx);
+        self.clear_preview_secrets(window, cx);
         self.set_compose("", window, cx);
         set(&self.fields.filter, "", window, cx);
         self.filter.clear();
@@ -2562,6 +2719,14 @@ impl Workspace {
         let name = name.trim();
         if !(1..=MAX_NAME).contains(&name.chars().count()) || name.chars().any(char::is_control) {
             self.inform(crate::i18n::tr("昵称长度须为 1–32 字").into());
+            return false;
+        }
+        if options
+            .invite
+            .as_ref()
+            .is_some_and(|c| c.len() != 16 || !c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            self.inform(crate::i18n::tr("邀请码须为 16 位大小写字母和数字").into());
             return false;
         }
         let address = match normalize_address(address) {
@@ -2599,6 +2764,7 @@ impl Workspace {
         self.pokes.clear();
         self.actions.clear();
         self.drafts.clear();
+        self.mentions.clear();
         self.collapsed.clear();
         self.bans.clear();
         self.private_active = None;
@@ -2649,8 +2815,8 @@ impl Workspace {
         self.link = None;
         self.dial = SessionOptions::default();
         self.dial_used_saved_password = false;
-        set(&self.fields.connect_password, "", window, cx);
-        set(&self.fields.preview_password, "", window, cx);
+        self.clear_join_secrets(window, cx);
+        self.clear_preview_secrets(window, cx);
         set(&self.fields.new_server_password, "", window, cx);
         set(&self.fields.channel_password, "", window, cx);
         set(&self.fields.unlock, "", window, cx);
@@ -3226,6 +3392,14 @@ impl Workspace {
         if self.channel(id).is_some_and(|v| v.channel.text_only) {
             return;
         }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.access.voice_enabled)
+        {
+            self.inform(crate::i18n::tr("语音服务已关闭").into());
+            return;
+        }
         if self.current_room() == Some(id) || self.voice_change_pending() {
             return;
         }
@@ -3677,18 +3851,6 @@ impl Workspace {
             .focus(window, cx);
     }
 
-    pub fn mention_member(&mut self, name: &str, window: &mut Window, cx: &mut App) {
-        let tag = format!("@{name} ");
-        self.fields
-            .compose
-            .update(cx, |input, cx| input.insert(&tag, window, cx));
-        self.fields
-            .compose
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
-    }
-
     pub fn can_recall_message(&self, channel: ChannelId, message: &Message) -> bool {
         if message.recalled || self.text_room() != Some(channel) || self.text_ready != Some(channel)
         {
@@ -4086,7 +4248,7 @@ impl Workspace {
         let capacity = if raw_capacity.trim().is_empty() {
             0
         } else {
-            let Ok(value) = raw_capacity.trim().parse::<u16>() else {
+            let Ok(value) = raw_capacity.trim().parse::<u32>() else {
                 self.form_error(crate::i18n::tr("人数上限须为整数").into());
                 return;
             };

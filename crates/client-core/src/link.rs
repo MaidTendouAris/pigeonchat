@@ -52,6 +52,7 @@ pub struct Link {
 #[derive(Clone, Default)]
 pub struct SessionOptions {
     pub password: Option<String>,
+    pub invite: Option<String>,
     pub initial_channel: Option<ChannelId>,
 }
 
@@ -83,6 +84,7 @@ impl Link {
                 events: events_tx,
                 room: options.initial_channel,
                 password: options.password,
+                invite: options.invite,
                 pending_password: None,
                 room_unavailable: false,
                 mic_muted: false,
@@ -193,6 +195,7 @@ struct Worker {
     events: mpsc::Sender<LinkEvent>,
     room: Option<ChannelId>,
     password: Option<String>,
+    invite: Option<String>,
     pending_password: Option<(Uuid, Option<String>)>,
     room_unavailable: bool,
     mic_muted: bool,
@@ -207,17 +210,19 @@ impl Worker {
         let mut delay = 1;
         let mut retrying = false;
         loop {
-            let failure = match Peer::connect_with_session(
+            let failure = match Peer::connect_with_invite(
                 &self.address,
                 &self.name,
                 &self.identity,
                 self.pin.as_deref(),
                 self.password.as_deref(),
                 self.room,
+                self.invite.as_deref(),
             )
             .await
             {
                 Ok((mut peer, mut state)) => {
+                    self.invite = None;
                     delay = 1;
                     match self.restore(&mut peer, &mut state).await {
                         Ok(()) => {
@@ -277,7 +282,7 @@ impl Worker {
                 .await?;
             timed(async {
                 loop {
-                    match receive(&mut peer.recv_stream).await? {
+                    match receive_server(&mut peer.recv_stream).await? {
                         ServerFrame::Snapshot { state: updated } => *state = updated,
                         ServerFrame::Result { id, .. } if id == request => break,
                         _ => {}
@@ -376,7 +381,7 @@ impl Worker {
         let mut last_telemetry_at: Option<Instant> = None;
         let mut telemetry_ids: VecDeque<Uuid> = VecDeque::with_capacity(16);
         loop {
-            let mut incoming = std::pin::pin!(receive::<ServerFrame>(&mut peer.recv_stream));
+            let mut incoming = std::pin::pin!(receive_server(&mut peer.recv_stream));
             let frame = loop {
                 tokio::select! {
                     frame = &mut incoming => break frame?,
@@ -541,7 +546,7 @@ struct MediaRoute {
 }
 
 async fn media(
-    connection: &quinn::Connection,
+    connection: &SessionConnection,
     outgoing: &mut mpsc::Receiver<Voice>,
     player: mpsc::Sender<Voice>,
     route: tokio::sync::watch::Receiver<MediaRoute>,

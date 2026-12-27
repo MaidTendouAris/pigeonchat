@@ -328,6 +328,22 @@
 事件提示音	Event sounds
 快捷键	Shortcuts
 游戏内覆盖	Game overlay
+域名或 IP，例如 chat.example.com	Host or IP, e.g. chat.example.com
+请填写服务器地址	Enter a server address
+请输入有效的服务器地址，如 chat.example.com	Enter a valid server address, e.g. chat.example.com
+首次加入时填写 16 位码	16 characters on first join
+与好友一起聊天、畅玩游戏	Chat and play with friends
+已连接服务器	Connected
+加入服务器	Join a server
+返回修改	Back to edit
+邀请码（可选）	Invite code (optional)
+连接成功后自动保存服务器密码	The server password will be saved once connected
+高级设置	Advanced settings
+端口	Port
+将常用服务器加入书签，下次就能在这里快速连接。	Bookmark your favorite servers to connect quickly next time.
+没有匹配的频道成员	No matching channel members
+最近提及	Recently mentioned
+离线	Offline
 检测本机传感器	Check local sensors
 正在读取…	Reading…
 设置窗口化与全屏游戏中的性能监视、语音和消息。	Configure performance, voice and messages in windowed and full-screen games.
@@ -1946,3 +1962,42 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 请先在下方选择一个播放应用。	Choose a playing application below first.
 找不到该成员或已被封禁	Member not found or already banned
 桌面已锁定，应用声音共享已停止	Screen locked. App audio sharing stopped.
+服务器在线人数上限	Server session limit
+默认 64 人，可设为 1–2147483647。调低后不会断开现有连接，实际容量取决于带宽和硬件。	Default 64, range 1–2147483647. Lowering the limit keeps current connections. Actual capacity depends on bandwidth and hardware.
+保存人数上限	Save limit
+服务器人数上限须为 1–2147483647	Server session limit must be between 1 and 2147483647
+只有服主可以修改服务器人数上限	Only the owner can change the server session limit
+首次加入时填写 16 位邀请码（可选）	16-character invitation for first login (optional)
+邀请码须为 16 位大小写字母和数字	Use a 16-character alphanumeric code. Case matters.
+语音服务已关闭	Voice service is disabled
+QUIC 使用域名或 IP 加端口，WSS 使用 wss://域名:端口。	Use a hostname or IP and port for QUIC, or wss://host:port for WSS.
+传输与邀请	Transport & invites
+传输方式重启后切换，语音和加入限制即时生效。	Restart to switch transports. Voice and access changes take effect immediately.
+文字传输	Text transport
+QUIC 使用 UDP，适合实时语音。WSS 仅用 TCP，文件直连关闭，语音可能受网络阻塞影响。	QUIC uses UDP for real-time audio. WSS uses TCP only and disables direct files. Congestion may delay audio.
+WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使用启动参数指定的端口。	Use wss://host:port. The client defaults to 443. The server keeps its configured port.
+语音服务	Voice service
+仅限邀请码加入	Invite-only registration
+关闭语音	Disable voice
+开启语音	Enable voice
+允许自由加入	Allow open registration
+开启邀请限制	Require invitations
+关闭会让所有成员退出语音频道，空置的临时频道会按原规则清理。文字聊天保持连接。	Disabling voice removes everyone from voice channels and cleans up empty temporary channels. Text chat stays connected.
+只对首次加入的新身份生效。原有成员可直接回访，服务器密码仍需单独验证。	Only new identities need an invitation. Returning members can sign in as usual. A server password still applies.
+一次性邀请码	Single-use invitations
+每个码含 16 位大小写字母和数字。请在断开连接前复制或导出，服务端无法找回原码。	Codes have 16 case-sensitive letters and digits. Copy or export them before disconnecting. The server cannot recover them.
+生成数量（1–500）	Quantity (1–500)
+有效分钟数（最长 365 天）	Valid for minutes (up to 365 days)
+仅预览前 4 个，复制和导出包含整批。	Previewing four codes. Copy and export include the entire batch.
+复制全部	Copy all
+邀请码已复制	Invitations copied
+导出 CSV	Export CSV
+清空本批显示	Clear preview
+清空显示后可生成下一批，已发出的邀请码仍然有效。	Clear this preview to create another batch. Existing codes remain valid.
+生成邀请码	Generate invitations
+数量须为 1–500，有效期须为 1–525600 分钟。	Enter 1–500 codes and a lifetime of 1–525600 minutes.
+本服务器仅限邀请加入，请输入邀请码	This server requires an invitation to register
+邀请码无效、已使用或已过期	The invitation is invalid, redeemed or expired
+只有服主和管理员可以生成邀请码	Only the owner and admins can create invitations
+仅服主可调整服务器接入设置	Only the owner can change access settings
+未使用的邀请码数量已达上限	The server has reached its limit of outstanding invitations

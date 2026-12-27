@@ -1,5 +1,7 @@
 mod community;
+mod outbound;
 mod password;
+mod protection;
 mod store;
 mod transfer;
 
@@ -7,6 +9,8 @@ use anyhow::{Context, Result, bail, ensure};
 use community::{Community, name_value};
 use password::ServerPassword;
 use pigeon_protocol::*;
+use protection::{Admission, Bucket, Decision, Protection};
+pub use protection::{Retry, Security};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -14,6 +18,7 @@ use ring::{
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     fs,
     io::Write,
@@ -23,7 +28,10 @@ use std::{
     time::{Duration, Instant},
 };
 pub use store::{Settings, Store};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+};
 
 #[derive(Serialize, Deserialize)]
 struct TlsIdentity {
@@ -32,7 +40,12 @@ struct TlsIdentity {
 }
 
 pub struct Server {
-    endpoint: quinn::Endpoint,
+    guard: Arc<Protection>,
+    directory: std::path::PathBuf,
+    endpoint: Option<quinn::Endpoint>,
+    web_tls: tokio_rustls::TlsAcceptor,
+    origin_tls: tokio_rustls::TlsAcceptor,
+    stopped: tokio::sync::watch::Sender<bool>,
     file_listener: Option<tokio::net::TcpListener>,
     file_tls: tokio_rustls::TlsAcceptor,
     maintenance: std::path::PathBuf,
@@ -47,12 +60,16 @@ pub struct Server {
 fn bind_transports(
     bind: SocketAddr,
     config: quinn::ServerConfig,
+    file_tcp: bool,
 ) -> Result<(quinn::Endpoint, Option<tokio::net::TcpListener>)> {
     // Prefer a matching pair of ephemeral ports. A TCP port reservation
     // must never prevent the voice service from starting.
     for attempt in 1..=8 {
         let udp =
             quinn::Endpoint::server(config.clone(), bind).context("无法绑定 QUIC UDP 监听端口")?;
+        if !file_tcp {
+            return Ok((udp, None));
+        }
         match std::net::TcpListener::bind(udp.local_addr()?).and_then(|tcp| {
             tcp.set_nonblocking(true)?;
             tokio::net::TcpListener::from_std(tcp)
@@ -90,12 +107,7 @@ impl Server {
 
     fn open_instance(directory: &Path, bind: SocketAddr, check_backup: bool) -> Result<Self> {
         fs::create_dir_all(directory)?;
-        let update_lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join("update.lock"))?;
-        update_lock.try_lock().context("服务端正在运行或升级中")?;
+        let update_lock = lock_updates(directory)?;
         let maintenance = directory.join("maintenance.request");
         ensure!(
             !maintenance.try_exists()?,
@@ -107,6 +119,7 @@ impl Server {
             Self::verify_storage(directory)?;
         }
         let settings = Settings::load(directory)?;
+        let guard = Protection::new(settings.security);
         let tls = TlsIdentity::load(directory)?;
         let fingerprint = hex::encode(digest::digest(&digest::SHA256, &tls.certificate));
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -119,21 +132,42 @@ impl Server {
             )?;
         crypto.alpn_protocols = vec![files::FILE_ALPN.to_vec()];
         let file_tls = tokio_rustls::TlsAcceptor::from(Arc::new(crypto.clone()));
+        crypto.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let web_tls = tokio_rustls::TlsAcceptor::from(Arc::new(crypto.clone()));
+        crypto.alpn_protocols = vec![wire::CONTROL_ALPN.to_vec(), files::FILE_ALPN.to_vec()];
+        let origin_tls = tokio_rustls::TlsAcceptor::from(Arc::new(crypto.clone()));
         crypto.alpn_protocols = vec![ALPN.to_vec(), files::FILE_QUIC.to_vec()];
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?,
         ));
-        config.transport_config(Arc::new(transport()));
+        config
+            .transport_config(Arc::new(transport()))
+            .max_incoming(guard.config.handshakes as usize * 4)
+            .incoming_buffer_size(32 * 1024)
+            .incoming_buffer_size_total(4 * 1024 * 1024)
+            .migration(!guard.config.proxied());
         // An ephemeral bind must also choose the same number for UDP and TCP.
-        let (endpoint, file_listener) = bind_transports(bind, config)?;
         let store = Store::open(&directory.join("community.sqlite3"), settings.history_days)?;
+        let (endpoint, file_listener) = if store.access()?.text_transport == TextTransport::Wss {
+            let tcp = std::net::TcpListener::bind(bind).context("无法绑定 WSS 端口")?;
+            tcp.set_nonblocking(true)?;
+            (None, Some(tokio::net::TcpListener::from_std(tcp)?))
+        } else {
+            let (udp, tcp) = bind_transports(bind, config, guard.config.file_tcp)?;
+            (Some(udp), tcp)
+        };
         let owner_token = store.bootstrap()?;
         let file_summary = Arc::new(Mutex::new(transfer::FileSummary::default()));
         let community = Arc::new(Mutex::new(Community::new(
             store,
             settings.name,
             file_summary.clone(),
+            guard.clone(),
         )?));
+        // Sample before the first login, even if the accept loop is busy.
+        if let Ok(free) = files::free_space(directory) {
+            community.lock().unwrap().disk_low = free < files::mib(guard.config.disk_reserve_mib);
+        }
         let files = transfer::Service::open(
             directory,
             settings.history_days,
@@ -142,10 +176,15 @@ impl Server {
             file_summary,
         );
         Ok(Self {
+            guard,
+            directory: directory.to_owned(),
             maintenance,
             _update_lock: update_lock,
             files,
             endpoint,
+            web_tls,
+            origin_tls,
+            stopped: tokio::sync::watch::channel(false).0,
             file_listener,
             file_tls,
             community,
@@ -158,17 +197,65 @@ impl Server {
     pub fn clear_password(directory: &Path) -> Result<()> {
         let database = directory.join("community.sqlite3");
         ensure!(database.is_file(), "找不到服务器数据库");
+        let _update_lock = lock_updates(directory)?;
         let _directory_lock = lock_data_directory(directory)?;
         let settings = Settings::load(directory)?;
         Store::open(&database, settings.history_days)?.set_server_password("local-console", None)
     }
 
+    pub fn set_max_sessions(directory: &Path, limit: u32) -> Result<()> {
+        ensure!(
+            (1..=MAX_SESSIONS).contains(&limit),
+            "服务器人数上限须为 1–2147483647"
+        );
+        let database = directory.join("community.sqlite3");
+        ensure!(database.is_file(), "找不到服务器数据库");
+        let _update_lock = lock_updates(directory)?;
+        let _directory_lock = lock_data_directory(directory)?;
+        // Change only the selected metadata, without running startup retention.
+        Store::maintenance_store(&database, 0)?.set_max_sessions("local-console", limit)
+    }
+
+    pub fn set_text_transport(directory: &Path, transport: TextTransport) -> Result<()> {
+        let _update = lock_updates(directory)?;
+        let _lock = lock_data_directory(directory)?;
+        let store = Store::maintenance_store(&directory.join("community.sqlite3"), 0)?;
+        let mut access = store.access()?;
+        access.text_transport = transport;
+        store.save_access("local-console", access)
+    }
+
+    pub fn is_wss(&self) -> bool {
+        self.endpoint.is_none()
+    }
+
+    async fn accept_quic(&self) -> Option<quinn::Incoming> {
+        match &self.endpoint {
+            Some(ep) => ep.accept().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn startup_limits(&self) -> (u32, &Security) {
+        (
+            self.community.lock().unwrap().max_sessions(),
+            &self.guard.config,
+        )
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.endpoint.local_addr()?)
+        Ok(match &self.endpoint {
+            Some(ep) => ep.local_addr()?,
+            None => self
+                .file_listener
+                .as_ref()
+                .context("未监听 WSS")?
+                .local_addr()?,
+        })
     }
 
     pub fn file_tcp_enabled(&self) -> bool {
-        self.file_listener.is_some()
+        self.endpoint.is_some() && self.file_listener.is_some()
     }
 
     async fn accept_tcp(&self) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
@@ -179,57 +266,108 @@ impl Server {
     }
 
     pub async fn serve(&self) {
-        let limit = Arc::new(Semaphore::new(MAX_SESSIONS + 16));
-        let handshakes = Arc::new(Semaphore::new(32));
-        let password_checks = Arc::new(Semaphore::new(4));
         let history = Arc::new(HistoryPacer::default());
-        let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
+        let mut jobs = tokio::task::JoinSet::new();
         let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut maintenance_ticks: u64 = 0;
+        let mut stop = self.stopped.subscribe();
+        let mut web = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                Ok((socket, _)) = self.accept_tcp() => {
-                    let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                _=async {let _=stop.wait_for(|v| *v).await;}=>break,
+                Some(_)=web.join_next(),if !web.is_empty()=>{},
+                Ok((socket, addr)) = self.accept_tcp() => {
+                    if self.is_wss(){
+                        let Decision::Allow(permit)=self.guard.begin(addr.ip(),true,true) else {continue};
+                        let tls=self.web_tls.clone();
+                        let inner=self.origin_tls.clone();
+                        let community=self.community.clone();
+                        let files=self.files.clone();
+                        let history=history.clone();
+                        web.spawn(async move {
+                            let guard=permit.guard.clone();
+                            let expires=tokio::time::Instant::now()+Duration::from_secs(12);
+                            let result=async {
+                                socket.set_nodelay(true)?;
+                                let stream=tokio::time::timeout_at(expires,async {
+                                    let ws=wire::accept_ws(tls.accept(socket).await?).await?;
+                                    Ok::<_,anyhow::Error>(inner.accept(ws).await?)
+                                }).await??;
+                                let crypto=stream.get_ref().1;
+                                if crypto.alpn_protocol()==Some(files::FILE_ALPN) {
+                                    ensure!(guard.file_grants.load(Relaxed),"未授权文件连接");
+                                    return tokio::time::timeout_at(expires,files.accept_tls(stream)).await?;
+                                }
+                                ensure!(crypto.alpn_protocol()==Some(wire::CONTROL_ALPN),"WSS 协议不匹配");
+                                let binding=crypto.export_keying_material([0;32],b"pigeonchat/1 identity",Some(AUTH_CONTEXT))?;
+                                let wire=wire::web_session(stream,addr,binding,None);
+                                serve_control(wire,community,permit,files,history,expires).await
+                            }.await;
+                            if result.is_err(){guard.counters.rejected.fetch_add(1,Relaxed);}
+                        });
+                        continue;
+                    }
+                    if !self.guard.file_grants.load(Relaxed) {
+                        self.guard.counters.rejected.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    let Decision::Allow(permit) = self.guard.begin(addr.ip(), true, true) else { continue };
                     let tls = self.file_tls.clone();
                     let files = self.files.clone();
                     let Ok(runtime) = files::file_runtime() else { continue };
                     runtime.spawn(async move {
-                        let _permit = permit;
-                        let _ = tokio::time::timeout(Duration::from_secs(6), files.accept_tcp(tls, socket)).await;
+                        if !matches!(tokio::time::timeout(Duration::from_secs(6), files.accept_tcp(tls, socket)).await, Ok(Ok(()))) {
+                            permit.guard.counters.tcp_errors.fetch_add(1, Relaxed);
+                        }
                     });
                 }
-                incoming = self.endpoint.accept() => {
+                incoming = self.accept_quic() => {
                     let Some(incoming) = incoming else { break };
-                    let Ok(permit) = limit.clone().try_acquire_owned() else {
-                        incoming.refuse();
-                        continue;
+                    let permit = match self.guard.begin(incoming.remote_address().ip(), false, incoming.remote_address_validated()) {
+                        Decision::Allow(p) => p,
+                        Decision::Retry => { let _ = incoming.retry(); continue; }
+                        Decision::Drop => { incoming.ignore(); continue; }
                     };
                     let community = self.community.clone();
                     let files=self.files.clone();
-                    let password_checks = password_checks.clone();
                     let history = history.clone();
                     tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = session(incoming, community, password_checks, files, history).await {
-                            eprintln!("connection closed: {error}");
+                        let guard = permit.guard.clone();
+                        if session(incoming, community, permit, files, history).await.is_err() {
+                            guard.counters.rejected.fetch_add(1, Relaxed);
                         }
                     });
                 }
                 _ = maintenance.tick() => {
                     maintenance_ticks = maintenance_ticks.wrapping_add(1);
-                    let mut c = self.community.lock().expect("community lock");
-                    c.sample_telemetry();
+                    let disk_low = if maintenance_ticks.is_multiple_of(10) && self.guard.config.disk_reserve_mib > 0 {
+                        let path = self.directory.clone();
+                        let min = files::mib(self.guard.config.disk_reserve_mib);
+                        tokio::task::spawn_blocking(move || files::free_space(&path).map(|n| n < min)).await.ok().and_then(Result::ok)
+                    } else { None };
+                    let (online, low, drained) = {
+                        let mut c = self.community.lock().expect("community lock");
+                        if let Some(low) = disk_low { c.disk_low = low; }
+                        c.sample_telemetry();
+                        (c.online_count(), c.disk_low, self.maintenance.try_exists().is_ok_and(|enabled| c.drain(enabled)))
+                    };
                     if maintenance_ticks.is_multiple_of(60) {
-                        c.touch_online_last_seen();
+                        self.guard.report(online, low);
+                        if jobs.is_empty() {
+                            let c = self.community.clone();
+                            let path = self.directory.clone();
+                            jobs.spawn_blocking(move || Community::housekeeping(c, path, maintenance_ticks.is_multiple_of(3600)));
+                        }
                     }
-                    if let Ok(enabled) = self.maintenance.try_exists() && c.drain(enabled) {
+                    if drained {
                         println!("维护模式已清空在线会话，正在停服");
                         break;
                     }
                 }
-                _ = cleanup.tick() => {
-                    if let Err(error) = self.community.lock().expect("community lock").prune() {
-                        eprintln!("history cleanup failed: {error}");
+                Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        eprintln!("后台数据库维护失败，请检查磁盘与数据库状态");
                     }
                 }
             }
@@ -242,9 +380,22 @@ impl Server {
             .expect("community lock")
             .touch_online_last_seen();
         self.files.shutdown().await;
-        self.endpoint.close(1u8.into(), "服务器已停止".as_bytes());
-        self.endpoint.wait_idle().await;
+        self.stopped.send_replace(true);
+        if let Some(ep) = &self.endpoint {
+            ep.close(1u8.into(), "服务器已停止".as_bytes());
+            ep.wait_idle().await;
+        }
     }
+}
+
+fn lock_updates(directory: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("update.lock"))?;
+    lock.try_lock().context("服务端正在运行或升级中")?;
+    Ok(lock)
 }
 
 fn lock_data_directory(directory: &Path) -> Result<fs::File> {
@@ -304,15 +455,16 @@ struct Credentials {
     channel_media: bool,
     r2_sha256: bool,
     password: Option<String>,
+    invite: Option<String>,
     initial_channel: Option<ChannelId>,
     handshake_in_bytes: usize,
     handshake_out_bytes: usize,
 }
 
 async fn authenticate(
-    connection: &quinn::Connection,
-    out: &mut quinn::SendStream,
-    input: &mut quinn::RecvStream,
+    connection: &SessionConnection,
+    out: &mut ControlWriter,
+    input: &mut ControlReader,
 ) -> Result<Credentials> {
     let (
         ClientFrame::Hello {
@@ -326,7 +478,7 @@ async fn authenticate(
             r2_sha256,
         },
         hello_bytes,
-    ) = receive_sized(input).await?
+    ) = receive_limited(input, 4096).await?
     else {
         bail!("缺少协议版本")
     };
@@ -338,7 +490,7 @@ async fn authenticate(
         build.protocol
     );
     ensure!(
-        connection.max_datagram_size().is_some(),
+        !matches!(connection,SessionConnection::Quic(q) if q.max_datagram_size().is_none()),
         "连接不支持语音数据报"
     );
     let mut nonce = [0u8; 32];
@@ -359,10 +511,11 @@ async fn authenticate(
             signature,
             name,
             password,
+            invite,
             initial_channel,
         },
         auth_bytes,
-    ) = receive_sized(input).await?
+    ) = receive_limited(input, 8192).await?
     else {
         bail!("缺少身份认证");
     };
@@ -371,7 +524,7 @@ async fn authenticate(
         "身份签名格式无效"
     );
     signature::UnparsedPublicKey::new(&signature::ED25519, &public_key)
-        .verify(&auth_payload(connection, &nonce)?, &signature)
+        .verify(&connection.auth_payload(&nonce)?, &signature)
         .map_err(|_| anyhow::anyhow!("身份签名无法验证"))?;
     let id = hex::encode(digest::digest(&digest::SHA256, &public_key));
     Ok(Credentials {
@@ -381,6 +534,7 @@ async fn authenticate(
         member_tools,
         activity,
         password,
+        invite,
         tools,
         files,
         channel_media,
@@ -397,16 +551,22 @@ async fn authenticate(
 #[derive(Default)]
 struct HistoryPacer {
     next: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    control: tokio::sync::Mutex<()>,
 }
 
 impl HistoryPacer {
-    async fn write(&self, stream: &mut quinn::SendStream, frame: &ServerFrame) -> Result<usize> {
+    async fn write(
+        &self,
+        stream: &mut ControlWriter,
+        bytes: &[u8],
+        pace: bool,
+        guard: &Protection,
+    ) -> Result<usize> {
         const CHUNK: usize = 3072;
         const BYTES_PER_SEC: u64 = 192_000;
-        let bytes = encode_control(frame)?;
         let total = bytes.len();
         for part in bytes.chunks(CHUNK) {
-            {
+            if pace {
                 let mut next = self.next.lock().await;
                 if let Some(at) = *next
                     && at > tokio::time::Instant::now()
@@ -418,40 +578,116 @@ impl HistoryPacer {
                         + Duration::from_micros(part.len() as u64 * 1_000_000 / BYTES_PER_SEC),
                 );
             }
-            stream.write_all(part).await?;
+            {
+                let _turn = if pace {
+                    None
+                } else {
+                    Some(self.control.lock().await)
+                };
+                while !guard.egress.reliable(part.len(), pace) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(8), stream.write_all(part)).await??;
+            guard
+                .counters
+                .control_tx
+                .fetch_add(part.len() as u64, Relaxed);
         }
         Ok(total)
     }
 }
 
+async fn read_request(
+    input: &mut ControlReader,
+    bytes: &mut Bucket,
+    guard: &Protection,
+) -> Result<(ClientFrame, usize)> {
+    // Keep idle users connected. Start a progress deadline once a frame begins.
+    let mut header = [0u8; 4];
+    input.read_exact(&mut header[..1]).await?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        input.read_exact(&mut header[1..]).await?;
+        let size = u32::from_be_bytes(header) as usize;
+        if !(1..=64 * 1024).contains(&size)
+            || !bytes.take(Instant::now(), 64. * 1024., 128. * 1024., (size + 4) as f64)
+        {
+            guard.counters.control_limited.fetch_add(1, Relaxed);
+            bail!("控制消息超出限制");
+        }
+        let mut payload = vec![0; size];
+        input.read_exact(&mut payload).await?;
+        guard
+            .counters
+            .control_rx
+            .fetch_add((size + 4) as u64, Relaxed);
+        Ok((
+            serde_json::from_slice(&payload).context("控制消息格式无效")?,
+            size + 4,
+        ))
+    })
+    .await?
+}
+
 async fn session(
     incoming: quinn::Incoming,
     community: Arc<Mutex<Community>>,
-    password_checks: Arc<Semaphore>,
+    permit: Admission,
     files: transfer::Service,
     history: Arc<HistoryPacer>,
 ) -> Result<()> {
+    let guard = permit.guard.clone();
     let deadline = Duration::from_secs(8);
-    let connection = tokio::time::timeout(deadline, incoming.into_future()).await??;
-    let (mut out, mut input) = tokio::time::timeout(deadline, connection.accept_bi()).await??;
+    let expires = tokio::time::Instant::now() + deadline;
+    let connection = tokio::time::timeout_at(expires, incoming.into_future()).await??;
+    let (out, input) = tokio::time::timeout_at(expires, connection.accept_bi()).await??;
     let protocol = connection
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|data| data.protocol);
     if protocol.as_deref() == Some(files::FILE_QUIC) {
+        ensure!(guard.file_grants.load(Relaxed), "没有可用的文件任务");
         // The file connection gets its own congestion controller and flow
         // control. It never enters the voice session or the community queue.
         return files::file_runtime()?
             .spawn(async move {
-                tokio::time::timeout(deadline, files.accept_quic(connection, out, input)).await?
+                tokio::time::timeout_at(expires, files.accept_quic(connection, out, input)).await?
             })
             .await?;
     }
+    let _ = out.set_priority(10);
+    serve_control(
+        (
+            SessionConnection::Quic(connection),
+            Box::new(out),
+            Box::new(input),
+        ),
+        community,
+        permit,
+        files,
+        history,
+        expires,
+    )
+    .await
+}
+
+async fn serve_control(
+    (connection, mut out, mut input): (SessionConnection, ControlWriter, ControlReader),
+    community: Arc<Mutex<Community>>,
+    permit: Admission,
+    files: transfer::Service,
+    history: Arc<HistoryPacer>,
+    expires: tokio::time::Instant,
+) -> Result<()> {
+    let guard = permit.guard.clone();
+    let deadline = Duration::from_secs(8);
     let mut credentials =
-        match tokio::time::timeout(deadline, authenticate(&connection, &mut out, &mut input)).await
+        match tokio::time::timeout_at(expires, authenticate(&connection, &mut out, &mut input))
+            .await
         {
             Ok(Ok(credentials)) => credentials,
             Ok(Err(error)) => {
+                guard.counters.rejected.fetch_add(1, Relaxed);
                 connection.close(3u8.into(), error.to_string().as_bytes());
                 return Ok(());
             }
@@ -463,31 +699,38 @@ async fn session(
     let checked = community.lock().expect("community lock").password.clone();
     if let Some(hash) = checked.clone() {
         let Some(password) = credentials.password.take() else {
+            guard.counters.rejected.fetch_add(1, Relaxed);
             connection.close(3u8.into(), "此服务器需要密码".as_bytes());
             return Ok(());
         };
-        let accepted = password_operation(password_checks.clone(), deadline, move || {
-            hash.matches(&password)
-        })
+        let accepted = password_operation(
+            guard.passwords.clone(),
+            expires.saturating_duration_since(tokio::time::Instant::now()),
+            move || hash.matches(&password),
+        )
         .await;
         match accepted {
             Ok(true) => {}
             Ok(false) => {
+                permit.failed();
                 connection.close(3u8.into(), "服务器密码不正确".as_bytes());
                 return Ok(());
             }
             _ => {
+                guard.counters.rejected.fetch_add(1, Relaxed);
                 connection.close(3u8.into(), "服务器密码校验繁忙，请稍后重试".as_bytes());
                 return Ok(());
             }
         }
     }
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, mut rx) = outbound::channel(guard.clone());
     let id = credentials.id.clone();
     let negotiated = credentials.files;
     let admitted = {
         let mut community = community.lock().expect("community lock");
-        if community.password == checked {
+        if tokio::time::Instant::now() >= expires {
+            Err(anyhow::anyhow!("身份认证超时"))
+        } else if community.password == checked {
             community.admit(credentials, connection.clone(), tx)
         } else {
             Err(anyhow::anyhow!("服务器密码已更改，请重试"))
@@ -496,6 +739,10 @@ async fn session(
     let (voice_id, counters) = match admitted {
         Ok(pair) => pair,
         Err(error) => {
+            if error.is::<store::InvalidInvite>() {
+                permit.failed();
+            }
+            guard.counters.rejected.fetch_add(1, Relaxed);
             let reason = if error.downcast_ref::<rusqlite::Error>().is_some() {
                 eprintln!("admission database failure: {error}");
                 "服务器暂时无法验证身份".into()
@@ -506,9 +753,12 @@ async fn session(
             return Ok(());
         }
     };
-    let _ = out.set_priority(10);
+    drop(permit);
+    guard.counters.accepted.fetch_add(1, Relaxed);
+
     let control_counters = counters.clone();
     let control = async {
+        let mut bytes = Bucket::default();
         let mut last = Instant::now();
         let mut count = 0;
         loop {
@@ -518,7 +768,7 @@ async fn session(
                     mut command,
                 },
                 wire_bytes,
-            ) = receive_sized(&mut input).await?
+            ) = read_request(&mut input, &mut bytes, &guard).await?
             else {
                 bail!("认证后仅接受请求");
             };
@@ -542,7 +792,18 @@ async fn session(
                 count = 0;
             }
             count += 1;
-            ensure!(count <= 40, "控制请求过于频繁");
+            if count > 40 {
+                guard.counters.control_limited.fetch_add(1, Relaxed);
+                bail!("控制请求过于频繁");
+            }
+            if !is_keepalive
+                && !community
+                    .lock()
+                    .unwrap()
+                    .allow_work(&id, voice_id, request, &command)
+            {
+                continue;
+            }
             if let Command::Files { request: op } = command {
                 let active_file_op = matches!(
                     *op,
@@ -575,7 +836,7 @@ async fn session(
                 };
                 let hash = match (owner, password) {
                     (true, Some(password)) => {
-                        password_operation(password_checks.clone(), deadline, move || {
+                        password_operation(guard.changes.clone(), deadline, move || {
                             ServerPassword::hash(&password)
                         })
                         .await
@@ -595,14 +856,19 @@ async fn session(
             } = command
             {
                 let query = query.trim().to_owned();
+                let slot = guard.searches.clone().try_acquire_owned();
                 let reader = {
                     let mut c = community.lock().expect("community lock");
                     c.touch_activity(&id, voice_id);
-                    c.search_reader(&id, voice_id, channel, &query)
+                    slot.context("检索繁忙，请稍后重试").and_then(|slot| {
+                        c.search_reader(&id, voice_id, channel, &query)
+                            .map(|(reader, epoch)| (reader, epoch, slot))
+                    })
                 };
                 let result = match reader {
-                    Ok((reader, epoch)) => {
+                    Ok((reader, epoch, slot)) => {
                         tokio::task::spawn_blocking(move || {
+                            let _slot = slot;
                             let (messages, more) = reader.search(channel, before, &query)?;
                             Ok((
                                 ServerFrame::SearchResults {
@@ -631,7 +897,7 @@ async fn session(
                 );
                 let proof = match job {
                     Ok(Some(job)) => {
-                        password_operation(password_checks.clone(), deadline, move || job.run())
+                        password_operation(guard.changes.clone(), deadline, move || job.run())
                             .await
                             .and_then(|value| value)
                     }
@@ -647,26 +913,48 @@ async fn session(
     };
     let writer_counters = counters.clone();
     let writer = async {
-        while let Some(frame) = rx.recv().await {
-            let is_keepalive = matches!(&frame, ServerFrame::Result { id, .. } if writer_counters.take_keepalive_reply(*id));
-            let pace = matches!(
-                frame,
-                ServerFrame::History { .. }
-                    | ServerFrame::HistoryDelta { .. }
-                    | ServerFrame::SearchResults { .. }
-            ) && community.lock().expect("community lock").voice_active();
-            let written = if pace {
-                history.write(&mut out, &frame).await?
-            } else {
-                send_sized(&mut out, &frame).await?
+        while let Some(item) = rx.recv().await {
+            let (written, is_keepalive) = match item {
+                outbound::Item::Snapshot(dirty) => {
+                    let slot = guard.snapshots.acquire().await?;
+                    let state = {
+                        let c = community.lock().unwrap();
+                        dirty.store(false, std::sync::atomic::Ordering::Release);
+                        c.current_snapshot(&id, voice_id)?
+                    };
+                    let bytes = encode_snapshot(state)?;
+                    // A separate pool avoids waiting for data queued behind this
+                    // snapshot. Bound the number of encoders waiting for space.
+                    let _bytes = guard
+                        .snapshot_bytes
+                        .acquire_many(bytes.len() as u32)
+                        .await?;
+                    drop(slot);
+                    (history.write(&mut out, &bytes, false, &guard).await?, false)
+                }
+                outbound::Item::Data {
+                    bytes,
+                    history: bulk,
+                    result,
+                    _permits,
+                } => {
+                    let keep = result.is_some_and(|id| writer_counters.take_keepalive_reply(id));
+                    let pace = bulk && community.lock().unwrap().voice_active();
+                    (history.write(&mut out, &bytes, pace, &guard).await?, keep)
+                }
             };
             writer_counters.record_control_in(written, is_keepalive);
         }
         Ok(())
     };
     let media = async {
+        let mut packets = Bucket::default();
         loop {
             let datagram = connection.read_datagram().await?;
+            if !packets.take(Instant::now(), 100., 100., 1.) {
+                guard.counters.media_limited.fetch_add(1, Relaxed);
+                bail!("语音数据报过于频繁");
+            }
             if let Some(frame) = Voice::decode(datagram) {
                 community
                     .lock()

@@ -25,7 +25,19 @@ fn render_svg_png(
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/pigeonchat.svg");
+    println!("cargo:rerun-if-changed=assets/join.svg");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Rasterize the welcome illustration once at build time for HiDPI displays.
+    let banner = usvg::Tree::from_data(include_bytes!("assets/join.svg"), &Default::default())?;
+    let size = banner.size().to_int_size();
+    let mut pixels =
+        tiny_skia::Pixmap::new(size.width() * 2, size.height() * 2).ok_or("invalid banner size")?;
+    resvg::render(
+        &banner,
+        tiny_skia::Transform::from_scale(2., 2.),
+        &mut pixels.as_mut(),
+    );
+    fs::write(out.join("join.png"), pixels.encode_png()?)?;
     let svg = usvg::Tree::from_data(include_bytes!("assets/pigeonchat.svg"), &Default::default())?;
 
     // Pre-render DPI-matched anti-aliased PNGs with the 4px SVG outer margin cropped

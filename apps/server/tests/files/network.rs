@@ -56,6 +56,86 @@ async fn udp_only(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_disables_direct_addresses_and_keeps_quic_relay() -> Result<()> {
+    relay_only(false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wss_file_relay_uses_independent_websocket() -> Result<()> {
+    relay_only(true).await
+}
+async fn relay_only(wss: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("server.json"),
+        r#"{"security":{"trusted_proxies":["127.0.0.1"],"file_tcp":false}}"#,
+    )?;
+    let mut first_token = None;
+    if wss {
+        let s = Server::open(dir.path(), "127.0.0.1:0".parse()?)?;
+        first_token = s.owner_token.clone();
+        s.shutdown().await;
+        drop(s);
+        Server::set_text_transport(dir.path(), TextTransport::Wss)?;
+    }
+    let (s, task) = start(dir.path(), "127.0.0.1:0").await?;
+    let (mut a, mut b) = if wss {
+        let addr = format!("wss://{}", s.local_addr()?);
+        let mut a = Client::connect(&addr, &s.fingerprint, &Identity::generate()?).await?;
+        a.cmd(Command::ClaimOwner {
+            token: first_token.unwrap(),
+        })
+        .await?;
+        let mut b = Client::connect(&addr, &s.fingerprint, &Identity::generate()?).await?;
+        seed_text(&mut a).await?;
+        a.cmd(text(3)).await?;
+        b.cmd(text(3)).await?;
+        (a, b)
+    } else {
+        pair(&s, &Identity::generate()?, &Identity::generate()?).await?
+    };
+    let mut p = Policy {
+        enabled: true,
+        documents: true,
+        lan: true,
+        public: true,
+        relay: true,
+        ..Default::default()
+    };
+    a.policy(&mut p).await?;
+    let FileEvent::Status { policy, .. } = b
+        .event(
+            |event| matches!(event, FileEvent::Status {policy,..} if policy.revision == p.revision),
+        )
+        .await?
+    else {
+        unreachable!()
+    };
+    assert!(!policy.public && !policy.lan && policy.relay);
+    let source = dir.path().join("source.bin");
+    let data = vec![0x2a; CHUNK + 1];
+    std::fs::write(&source, &data)?;
+    let direct = describe(&source, Target::Room(3), Route::Direct, "".into()).await?;
+    let error = a.cmd(FileRequest::Publish(direct)).await.unwrap_err();
+    assert!(error.to_string().contains("直连已关闭"));
+    let f = describe(&source, Target::User(b.id.clone()), Route::Relay, "".into()).await?;
+    let r = a.control.publish(f.clone(), source)?;
+    a.result(r).await?;
+    let card = b.card(f.id).await?;
+    let target = dir.path().join("download.bin");
+    let r = b.control.receive(&card, target.clone())?;
+    b.result(r).await?;
+    let FileEvent::Start(grant) = b.event(|e| matches!(e, FileEvent::Start(_))).await? else {
+        unreachable!()
+    };
+    assert!(grant.quic_only != wss && grant.peer.is_none());
+    b.finish(f.id).await?;
+    assert_eq!(std::fs::read(target)?, data);
+    s.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn occupied_tcp_port_keeps_voice_and_file_service_available() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let occupied = loop {
@@ -470,6 +550,11 @@ async fn shaped_matrix() -> Result<()> {
     for n in [10, 16, 24] {
         let line = Line::new(false);
         let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("server"))?;
+        std::fs::write(
+            dir.path().join("server/server.json"),
+            r#"{"security":{"egress_kbps":3000}}"#,
+        )?;
         let (s, task) = start(&dir.path().join("server"), "127.0.0.1:0").await?;
         let mut a = Client::connect(
             &line.route(s.local_addr()?).await?,
@@ -522,6 +607,32 @@ async fn shaped_matrix() -> Result<()> {
         std::fs::write(&src, vec![52; 96 * 1024])?;
         let mut stored = None;
         for mode in ["baseline", "upload", "download", "relay", "overload"] {
+            if mode == "overload" {
+                // A sustained 400-byte frame exceeds the default 28 kbps sender
+                // budget. Exercise that gate separately before loading the link.
+                let limited = voices(&peers, 400, 2).await?;
+                assert!(
+                    limited.0 < 130 * (n - 3),
+                    "sustained excess input was not limited"
+                );
+                println!("n={n} per-speaker limit: {} delivered", limited.0);
+                // 400 bytes / 20ms is within the VBR envelope for 128 kbps.
+                a.cmd(Command::SaveChannel {
+                    channel: Some(DEFAULT_VOICE),
+                    parent: None,
+                    name: "Voice".into(),
+                    topic: String::new(),
+                    capacity: 0,
+                    access: Access::default(),
+                    lifetime: None,
+                    description: None,
+                    category: None,
+                    text_only: None,
+                    voice_kbps: Some(128),
+                    password: None,
+                })
+                .await?;
+            }
             if mode == "upload" {
                 a.policy(&mut p).await?;
             }

@@ -1,3 +1,4 @@
+mod access;
 use super::{SubWindow, sub_input, win_action};
 use crate::{
     files::size as fmt_bytes,
@@ -26,6 +27,9 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct NumericInputs {
+    session_limit: Option<(u32, Entity<InputState>)>,
+    invite_fields: Option<(Entity<InputState>, Entity<InputState>)>,
+    invite_notice: Option<String>,
     pub(super) chat_fields: HashMap<&'static str, Entity<InputState>>,
     pub(super) file_fields: HashMap<&'static str, Entity<InputState>>,
     pub(super) chat_errors: HashMap<&'static str, String>,
@@ -43,6 +47,7 @@ pub(crate) enum ServerSection {
     Overview,
     Messaging,
     Files,
+    Access,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -553,6 +558,26 @@ impl SubWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let live = self
+            .workspace
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .map(|s| s.max_sessions);
+        if live != self.numeric.session_limit.as_ref().map(|(limit, _)| *limit) {
+            self.numeric.session_limit = live.map(|limit| {
+                (
+                    limit,
+                    sub_input(window, cx, "1–2147483647", &limit.to_string(), false),
+                )
+            });
+        }
+        if self.numeric.invite_fields.is_none() {
+            self.numeric.invite_fields = Some((
+                sub_input(window, cx, "1–500", "1", false),
+                sub_input(window, cx, "1–525600", "1440", false),
+            ));
+        }
         let (live_chat, edit_chat, live_file, edit_file) = {
             let ws = self.workspace.read(cx);
             (
@@ -1003,6 +1028,12 @@ impl SubWindow {
                     None
                 },
             ),
+            (
+                ServerSection::Access,
+                crate::i18n::tr("传输与邀请"),
+                IconName::KeyRound,
+                None,
+            ),
         ];
 
         let sidebar = column()
@@ -1117,6 +1148,7 @@ impl SubWindow {
 
         let content = match self.server_section {
             ServerSection::Overview => self.render_server_overview(ws, owner, cx),
+            ServerSection::Access => self.render_server_access(ws, owner, cx),
             ServerSection::Messaging => self.render_server_messaging(ws, owner, cx),
             ServerSection::Files => self.render_server_files(ws, owner, cx),
         };
@@ -1588,6 +1620,22 @@ impl SubWindow {
                 )));
             }
             page = page.child(pw_card);
+        }
+
+        if owner && let Some((_, input)) = &self.numeric.session_limit {
+            let edit = input.clone();
+            page = page.child(card().gap_3()
+                .child(section_title(IconName::UsersRound, crate::i18n::tr("服务器在线人数上限")))
+                .child(secondary(crate::i18n::tr(
+                    "默认 64 人，可设为 1–2147483647。调低后不会断开现有连接，实际容量取决于带宽和硬件。"
+                )))
+                .child(row().gap_2()
+                    .child(div().flex_1().child(Input::new(input).id("server-max-sessions")))
+                    .child(win_action("save-max-sessions", crate::i18n::tr("保存人数上限"),
+                        Look::Primary, cx, move |this, _, cx| {
+                            let raw = edit.read(cx).value().to_string();
+                            this.update_ws(cx, |ws, _| ws.save_max_sessions(&raw));
+                        }))));
         }
 
         page

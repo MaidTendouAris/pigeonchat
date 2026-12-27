@@ -2305,7 +2305,13 @@ fn metric(title: &'static str, value: String) -> Div {
 impl Workspace {
     fn relabel_inputs(&mut self, w: &mut Window, cx: &mut App) {
         self.fields.address.update(cx, |input, cx| {
-            input.set_placeholder(crate::i18n::tr("域名或 IP:端口"), w, cx)
+            input.set_placeholder(crate::i18n::tr("域名或 IP，例如 chat.example.com"), w, cx)
+        });
+        self.fields.connect_invite.update(cx, |input, cx| {
+            input.set_placeholder(crate::i18n::tr("首次加入时填写 16 位码"), w, cx)
+        });
+        self.fields.preview_invite.update(cx, |input, cx| {
+            input.set_placeholder(crate::i18n::tr("首次加入时填写 16 位邀请码（可选）"), w, cx)
         });
         self.fields.connect_password.update(cx, |input, cx| {
             input.set_placeholder(crate::i18n::tr("服务器要求密码时填写"), w, cx)

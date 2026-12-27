@@ -9,9 +9,9 @@ on:
         required: true
         type: string
       phase:
-        description: Build a draft or verify and publish a signed draft
+        description: Build a draft, check a warm rebuild without uploading, or publish a signed draft
         type: choice
-        options: [build, publish]
+        options: [build, check-cache, publish]
         default: build
 
 permissions:
@@ -24,7 +24,7 @@ env:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' && inputs.phase == 'build'
+    if: github.ref == 'refs/heads/main' && (inputs.phase == 'build' || inputs.phase == 'check-cache')
     strategy:
       fail-fast: false
       matrix:
@@ -41,16 +41,39 @@ jobs:
           git fetch --no-tags --depth=1 origin "$GITHUB_REF"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Activate pinned Rust toolchain
+        shell: pwsh
+        run: rustc -Vv
+      # Keep compiled third-party crates across releases. The action adds the
+      # compiler, build environment and dependency hashes to this stable key.
+      - name: Restore Cargo registry and compiled dependencies
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.os }}-${{ runner.arch }}
+          cache-bin: "false"
+          cache-targets: "true"
+          cache-workspace-crates: "false"
+          save-if: ${{ inputs.phase == 'build' }}
+      - name: Require a cache hit for the warm rebuild
+        if: inputs.phase == 'check-cache' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "::error::Run build on main first to populate the release dependency cache."
+          exit 1
       - name: Build and check native binaries
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustc -Vv
           $packages = @('-p', 'pigeon-server', '-p', 'pigeon-update')
           if ($IsWindows) { $packages += @('-p', 'pigeon-desktop') }
+          $timer = [Diagnostics.Stopwatch]::StartNew()
           cargo build --locked --release @packages
+          $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
+          "Cargo release build took $seconds s. Exact cache hit = ${{ steps.rust-cache.outputs.cache-hit == 'true' }}" >> $env:GITHUB_STEP_SUMMARY
           python scripts/release.py package
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - if: inputs.phase == 'build'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ runner.os }}
           path: dist/*

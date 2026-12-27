@@ -1,3 +1,7 @@
+use crate::{
+    outbound::Outbound,
+    protection::{Bucket, Protection},
+};
 use anyhow::{Context, Result, ensure};
 use pigeon_protocol::*;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -10,7 +14,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
@@ -333,6 +336,13 @@ impl SessionTelemetry {
 }
 
 pub struct Community {
+    access: AccessSettings,
+    active_transport: TextTransport,
+    max_sessions: u32,
+    pub(super) guard: Arc<Protection>,
+    pub(super) disk_low: bool,
+    registrations: Bucket,
+    work: Bucket,
     budget: ChatBudget,
     chat: ChatPolicy,
     index: TextIndex,
@@ -345,12 +355,15 @@ pub struct Community {
     locks: HashMap<ChannelId, ServerPassword>,
     channels: BTreeMap<ChannelId, Channel>,
     online: HashMap<MemberId, Session>,
+    voice_rooms: HashMap<ChannelId, HashSet<MemberId>>,
     draining: bool,
     directory: Vec<OfflineMember>,
     next_epoch: u64,
     file_revision: u64,
     pub(crate) voice_bytes: [u64; 2],
     last_voice: Option<Instant>,
+    speakers: usize,
+    last_speaker_count: Instant,
     file_summary: Arc<Mutex<FileSummary>>,
 }
 
@@ -363,8 +376,13 @@ struct Session {
     voice_sequence: i64,
     user: Member,
     epoch: RoomEpoch,
-    connection: quinn::Connection,
-    outbound: mpsc::Sender<ServerFrame>,
+    connection: SessionConnection,
+    outbound: Outbound,
+    voice_budget: Bucket,
+    voice_cursor: usize,
+    voice_share: Bucket,
+    last_spoke: Option<Instant>,
+    work: Bucket,
     direct: VecDeque<(MemberId, Uuid)>,
     contacts: HashSet<MemberId>,
     voice_window: Instant,
@@ -408,6 +426,11 @@ impl PasswordJob {
 }
 
 impl Session {
+    fn invalidate(&self) {
+        if self.outbound.invalidate().is_err() {
+            self.connection.close(4u8.into(), "控制消息积压".as_bytes());
+        }
+    }
     fn send(&self, event: ServerFrame) {
         if self.outbound.try_send(event).is_err() {
             self.connection.close(4u8.into(), "控制消息积压".as_bytes());
@@ -424,7 +447,12 @@ enum Action {
 }
 
 impl Community {
-    pub fn new(store: Store, name: String, file_summary: Arc<Mutex<FileSummary>>) -> Result<Self> {
+    pub fn new(
+        store: Store,
+        name: String,
+        file_summary: Arc<Mutex<FileSummary>>,
+        guard: Arc<Protection>,
+    ) -> Result<Self> {
         let stored = store.channels()?;
         let expired: Vec<_> = stored
             .iter()
@@ -455,6 +483,13 @@ impl Community {
             Vec::new()
         };
         Ok(Self {
+            access: store.access()?,
+            active_transport: store.access()?.text_transport,
+            max_sessions: store.max_sessions()?,
+            guard,
+            disk_low: false,
+            registrations: Bucket::default(),
+            work: Bucket::default(),
             budget: ChatBudget::new(),
             chat,
             index: store.text_index()?,
@@ -467,11 +502,14 @@ impl Community {
             name,
             channels,
             online: HashMap::new(),
+            voice_rooms: HashMap::new(),
             draining: false,
             directory,
             file_revision: 0,
             voice_bytes: [0; 2],
             last_voice: None,
+            speakers: 1,
+            last_speaker_count: Instant::now(),
             next_epoch: u64::from_be_bytes(base) >> 2,
             file_summary,
         })
@@ -520,8 +558,8 @@ impl Community {
     pub(super) fn admit(
         &mut self,
         credentials: Credentials,
-        connection: quinn::Connection,
-        outbound: mpsc::Sender<ServerFrame>,
+        connection: SessionConnection,
+        outbound: Outbound,
     ) -> Result<(u64, Arc<SessionCounters>)> {
         ensure!(!self.draining, "服务器正在维护，请稍后再连接");
         let Credentials {
@@ -536,14 +574,36 @@ impl Community {
             channel_media,
             r2_sha256,
             password: _,
+            invite,
             handshake_in_bytes,
             handshake_out_bytes,
         } = credentials;
         ensure!(
-            self.online.len() < MAX_SESSIONS || self.online.contains_key(&id),
+            self.online.len() < self.max_sessions as usize || self.online.contains_key(&id),
             "服务器人数已满"
         );
-        let profile = self.store.enter(&id, &key, &name)?;
+        let profile = self.store.admit_identity(
+            &id,
+            &key,
+            &name,
+            invite.as_deref(),
+            self.access.invite_only,
+            || {
+                ensure!(!self.disk_low, "磁盘空间不足，已暂停新身份注册");
+                let quota = f64::from(self.guard.config.new_guests_per_minute);
+                if !self
+                    .registrations
+                    .take(Instant::now(), quota / 60., quota, 1.)
+                {
+                    self.guard
+                        .counters
+                        .guest_limited
+                        .fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("服务器新身份注册繁忙，请稍后重试");
+                }
+                Ok(())
+            },
+        )?;
         if self.chat.mail {
             self.directory = self.store.recent_members()?;
         }
@@ -600,6 +660,11 @@ impl Community {
                 epoch: voice_id,
                 connection,
                 outbound,
+                voice_budget: Bucket::default(),
+                voice_cursor: 0,
+                voice_share: Bucket::default(),
+                last_spoke: None,
+                work: Bucket::default(),
                 direct: VecDeque::new(),
                 contacts: HashSet::new(),
                 voice_window: Instant::now(),
@@ -619,6 +684,7 @@ impl Community {
                 telemetry,
             },
         );
+        self.index_room(&id, previous.as_ref().and_then(|s| s.user.room), room);
         self.broadcast_snapshot();
         if !letters.is_empty() {
             self.send_to(&id, ServerFrame::Mailbox { letters });
@@ -634,6 +700,7 @@ impl Community {
         if self.is_current(id, voice_id)
             && let Some(session) = self.online.remove(id)
         {
+            self.index_room(id, session.user.room, None);
             self.record_last_seen(id);
             self.server_presence(&session.user, Presence::ServerLeft);
             self.broadcast_snapshot();
@@ -675,7 +742,7 @@ impl Community {
     }
 
     fn permitted(&self, role: Role, channel: ChannelId, action: Action) -> bool {
-        if self.channels.get(&channel).is_some_and(|c| c.text_only)
+        if (!self.access.voice_enabled || self.channels.get(&channel).is_some_and(|c| c.text_only))
             && matches!(action, Action::Join | Action::Speak)
         {
             return false;
@@ -731,25 +798,70 @@ impl Community {
         }
         state
     }
-    pub(super) fn prune(&mut self) -> Result<()> {
-        self.store.prune()?;
-        let index = self.store.text_index()?;
+    pub(super) fn housekeeping(
+        shared: Arc<Mutex<Self>>,
+        root: std::path::PathBuf,
+        hourly: bool,
+    ) -> Result<()> {
+        let (days, guard, online) = {
+            let c = shared.lock().unwrap();
+            (
+                c.store.retention(),
+                c.guard.clone(),
+                c.online.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let db = Store::maintenance_store(&root.join("community.sqlite3"), days)?;
+        for chunk in online.chunks(128) {
+            db.touch_last_seen_many(chunk.iter().map(String::as_str))?;
+        }
+        if !hourly {
+            return Ok(());
+        }
+        db.prune()?;
+        db.trim_security(&guard.config)?;
+        // Ordinary writes may run while a fresh index is being built. Never
+        // install a stale index over a post or a policy change.
+        for _ in 0..3 {
+            let (revision, mail) = {
+                let c = shared.lock().unwrap();
+                (c.store.revision(), c.chat.mail)
+            };
+            let index = db.text_index()?;
+            let directory = if mail {
+                db.recent_members()?
+            } else {
+                Vec::new()
+            };
+            let mut c = shared.lock().unwrap();
+            if revision == c.store.revision() {
+                c.install_index(index, directory);
+                return Ok(());
+            }
+        }
+        let mut c = shared.lock().unwrap();
+        let index = db.text_index()?;
+        let directory = if c.chat.mail {
+            db.recent_members()?
+        } else {
+            Vec::new()
+        };
+        c.install_index(index, directory);
+        Ok(())
+    }
+    fn install_index(&mut self, index: TextIndex, directory: Vec<OfflineMember>) {
         let mut changed = false;
         if self.index != index {
             self.index = index;
             changed = true;
         }
-        if self.chat.mail {
-            let directory = self.store.recent_members()?;
-            if self.directory != directory {
-                self.directory = directory;
-                changed = true;
-            }
+        if self.chat.mail && self.directory != directory {
+            self.directory = directory;
+            changed = true;
         }
         if changed {
             self.broadcast_snapshot();
         }
-        Ok(())
     }
     fn offline(&self, role: Role) -> impl Iterator<Item = &OfflineMember> {
         self.directory
@@ -758,6 +870,18 @@ impl Community {
                 self.chat.mail && role >= Role::Member && !self.online.contains_key(&u.id)
             })
             .take(128)
+    }
+
+    pub(super) fn online_count(&self) -> usize {
+        self.online.len()
+    }
+    pub(super) fn max_sessions(&self) -> u32 {
+        self.max_sessions
+    }
+
+    pub(super) fn current_snapshot(&self, id: &str, voice: u64) -> Result<Snapshot> {
+        ensure!(self.is_current(id, voice), "会话已结束");
+        Ok(self.snapshot(&self.online[id]))
     }
 
     fn snapshot(&self, session: &Session) -> Snapshot {
@@ -849,7 +973,7 @@ impl Community {
             tools
                 .targets
                 .voices
-                .retain(|id| tools.receivers.contains(id));
+                .retain(|id| tools.receivers.binary_search(id).is_ok());
             tools
         });
         let files = session.files.then(|| {
@@ -860,6 +984,9 @@ impl Community {
                 .collect()
         });
         Snapshot {
+            access: self.access,
+            active_transport: self.active_transport,
+            max_sessions: self.max_sessions,
             chat: self.chat,
             history_days: self.store.retention(),
             unread: channels
@@ -896,6 +1023,11 @@ impl Community {
         for id in lost {
             self.online.get_mut(&id).unwrap().reading = None;
         }
+        let by_voice: HashMap<_, _> = self
+            .online
+            .values()
+            .map(|s| (s.user.voice_id, &s.user))
+            .collect();
         let stale: Vec<_> = self
             .online
             .iter()
@@ -903,10 +1035,9 @@ impl Community {
             .filter_map(|(actor, session)| {
                 let mut active = session.targets.voices.clone();
                 active.retain(|voice| {
-                    self.online.values().any(|other| {
-                        other.user.voice_id == *voice
-                            && self.can_see_member(session.user.role, other.user.room)
-                            && self.can_see_member(other.user.role, session.user.room)
+                    by_voice.get(voice).is_some_and(|other| {
+                        self.can_see_member(session.user.role, other.room)
+                            && self.can_see_member(other.role, session.user.room)
                     })
                 });
                 (active.len() != session.targets.voices.len()).then(|| (actor.clone(), active))
@@ -919,9 +1050,7 @@ impl Community {
             session.epoch = next;
         }
         for session in self.online.values() {
-            session.send(ServerFrame::Snapshot {
-                state: self.snapshot(session),
-            });
+            session.invalidate();
         }
     }
 
@@ -975,6 +1104,7 @@ impl Community {
     }
 
     fn move_to(&mut self, id: &str, room: ChannelId) -> Result<bool> {
+        ensure!(self.access.voice_enabled, "语音服务已关闭");
         let user = &self.online.get(id).context("成员已离线")?.user;
         if user.room == Some(room) {
             return Ok(false);
@@ -1002,14 +1132,32 @@ impl Community {
     }
 
     fn room_has_space(&self, room: ChannelId, moving: &str) -> bool {
-        let limit = usize::from(self.channels[&room].capacity);
+        let limit = self.channels[&room].capacity as usize;
         limit == 0
             || self
-                .online
-                .values()
-                .filter(|session| session.user.room == Some(room) && session.user.id != moving)
-                .count()
-                < limit
+                .voice_rooms
+                .get(&room)
+                .is_none_or(|members| members.len() - usize::from(members.contains(moving)) < limit)
+    }
+
+    fn index_room(&mut self, id: &str, from: Option<ChannelId>, to: Option<ChannelId>) {
+        if from == to {
+            return;
+        }
+        if let Some(old) = from
+            && let Some(members) = self.voice_rooms.get_mut(&old)
+        {
+            members.remove(id);
+            if members.is_empty() {
+                self.voice_rooms.remove(&old);
+            }
+        }
+        if let Some(new) = to {
+            self.voice_rooms
+                .entry(new)
+                .or_default()
+                .insert(id.to_owned());
+        }
     }
 
     fn sibling_ids(&self, parent: Option<ChannelId>) -> Vec<ChannelId> {
@@ -1175,6 +1323,7 @@ impl Community {
             session.user.room = room;
             session.user.voice_granted = false;
             session.epoch = epoch;
+            self.index_room(id, old_room, room);
             self.channel_presence(id, old_room, room);
         }
     }
@@ -1356,6 +1505,89 @@ impl Community {
         }
     }
 
+    pub(super) fn allow_work(
+        &mut self,
+        actor: &str,
+        voice: u64,
+        request: Uuid,
+        command: &Command,
+    ) -> bool {
+        if !self.is_current(actor, voice) {
+            return false;
+        }
+        let cost = match command {
+            Command::CreateInvites { .. } => 32.,
+            Command::SetTextTransport { .. }
+            | Command::SetVoiceEnabled { .. }
+            | Command::SetInviteOnly { .. } => 8.,
+            Command::JoinLocked { .. } | Command::SetServerPassword { .. } => 12.,
+            Command::SaveChannel { .. }
+            | Command::ConfigureChat { .. }
+            | Command::SetMaxSessions { .. }
+            | Command::SetAvatar { .. }
+            | Command::SetDescription { .. }
+            | Command::SetAway { .. }
+            | Command::Rename { .. }
+            | Command::Join { .. }
+            | Command::LeaveVoice
+            | Command::SetAudio { .. }
+            | Command::SetCommander { .. }
+            | Command::SetWhisperTargets { .. }
+            | Command::SearchHistory { .. }
+            | Command::ClaimOwner { .. } => 4.,
+            Command::Files { request }
+                if matches!(
+                    request.as_ref(),
+                    files::FileRequest::Configure { .. }
+                        | files::FileRequest::R2(_)
+                        | files::FileRequest::Clean { .. }
+                ) =>
+            {
+                6.
+            }
+            Command::Files { .. } | Command::GetMemberConnectionInfo { .. } => 2.,
+            _ => 1.,
+        };
+        let now = Instant::now();
+        let rate = 400. + self.online.len().min(500) as f64 * 4.;
+        if !self
+            .online
+            .get_mut(actor)
+            .unwrap()
+            .work
+            .take(now, 32., 96., cost)
+            || !self.work.take(now, rate, rate * 2., cost)
+        {
+            self.guard
+                .counters
+                .control_limited
+                .fetch_add(1, Ordering::Relaxed);
+            self.complete_request(
+                actor,
+                request,
+                Err(anyhow::anyhow!("操作过于频繁，请稍后重试")),
+            );
+            return false;
+        }
+        if self.disk_low
+            && matches!(
+                command,
+                Command::Say { .. }
+                    | Command::SendMail { .. }
+                    | Command::SetAvatar { .. }
+                    | Command::CreateInvites { .. }
+            )
+        {
+            self.complete_request(
+                actor,
+                request,
+                Err(anyhow::anyhow!("磁盘空间不足，暂时无法写入")),
+            );
+            return false;
+        }
+        true
+    }
+
     pub(super) fn request(
         &mut self,
         actor: &str,
@@ -1448,6 +1680,64 @@ impl Community {
             self.chat_load.take(150)?;
         }
         match command {
+            Command::CreateInvites {
+                count,
+                valid_minutes,
+            } => {
+                ensure!(role >= Role::Admin, "只有服主和管理员可以生成邀请码");
+                let (codes, expires_at) = self.store.create_invites(actor, count, valid_minutes)?;
+                self.send_to(
+                    actor,
+                    ServerFrame::InvitesCreated {
+                        request,
+                        codes,
+                        expires_at,
+                    },
+                );
+            }
+            change @ (Command::SetVoiceEnabled { .. }
+            | Command::SetTextTransport { .. }
+            | Command::SetInviteOnly { .. }) => {
+                ensure!(role == Role::Owner, "仅服主可调整服务器接入设置");
+                let mut next = self.access;
+                match change {
+                    Command::SetVoiceEnabled { enabled } => next.voice_enabled = enabled,
+                    Command::SetTextTransport { transport } => next.text_transport = transport,
+                    Command::SetInviteOnly { enabled } => next.invite_only = enabled,
+                    _ => unreachable!(),
+                }
+                if next != self.access {
+                    self.store.save_access(actor, next)?;
+                    let disable = self.access.voice_enabled && !next.voice_enabled;
+                    self.access = next;
+                    if disable {
+                        self.voice_rooms.clear();
+                        self.last_voice = None;
+                        // One broadcast for the entire server, no quadratic presence storm.
+                        let mut epoch = self.next_epoch;
+                        for s in self.online.values_mut() {
+                            epoch = epoch.wrapping_add(1);
+                            s.epoch = epoch;
+                            s.user.room = None;
+                            s.user.voice_granted = false;
+                            s.targets = WhisperTargets::default();
+                            s.commander = false;
+                            s.priority = false;
+                            s.last_spoke = None;
+                        }
+                        self.next_epoch = epoch;
+                    }
+                    self.broadcast_snapshot();
+                }
+            }
+            Command::SetMaxSessions { max_sessions } => {
+                ensure!(role == Role::Owner, "只有服主可以修改服务器人数上限");
+                if self.max_sessions != max_sessions {
+                    self.store.set_max_sessions(actor, max_sessions)?;
+                    self.max_sessions = max_sessions;
+                    self.broadcast_snapshot();
+                }
+            }
             Command::ConfigureChat { mut policy } => {
                 ensure!(role == Role::Owner, "只有服主可以修改消息策略");
                 ensure!(
@@ -1568,20 +1858,22 @@ impl Community {
                     role >= Role::Member && self.online[actor].tools,
                     "需要成员权限和新版客户端"
                 );
-                ensure!(targets.voices.len() <= MAX_SESSIONS, "喊话名单过长");
+                ensure!(targets.voices.len() <= self.online.len(), "喊话名单过长");
                 targets.voices.sort_unstable();
                 targets.voices.dedup();
+                let reachable: HashSet<_> = self
+                    .online
+                    .values()
+                    .filter(|other| {
+                        other.tools
+                            && other.user.id != actor
+                            && self.can_see_member(role, other.user.room)
+                            && self.can_see_member(other.user.role, who.room)
+                    })
+                    .map(|other| other.user.voice_id)
+                    .collect();
                 ensure!(
-                    targets
-                        .voices
-                        .iter()
-                        .all(|voice| self.online.values().any(|other| {
-                            other.user.voice_id == *voice
-                                && other.tools
-                                && other.user.id != actor
-                                && self.can_see_member(role, other.user.room)
-                                && self.can_see_member(other.user.role, who.room)
-                        })),
+                    targets.voices.iter().all(|voice| reachable.contains(voice)),
                     "喊话对象不可达"
                 );
                 // Rotate only the media epoch. A target edit must not revoke temporary speech.
@@ -1589,10 +1881,7 @@ impl Community {
                 let session = self.online.get_mut(actor).expect("authenticated");
                 session.targets = targets;
                 session.epoch = epoch;
-                let session = &self.online[actor];
-                session.send(ServerFrame::Snapshot {
-                    state: self.snapshot(session),
-                });
+                session.invalidate();
             }
             Command::SearchHistory { .. } => anyhow::bail!("检索须由当前连接会话处理"),
             Command::Rename { name } => {
@@ -2041,10 +2330,7 @@ impl Community {
                         .all(|minimum| minimum <= role),
                     "不可设置高于自身的频道角色要求"
                 );
-                ensure!(
-                    usize::from(capacity) <= MAX_SESSIONS,
-                    "人数上限不能超过 {MAX_SESSIONS}"
-                );
+                ensure!(capacity <= MAX_SESSIONS, "人数上限不能超过 {MAX_SESSIONS}");
                 let name = name_value(&name, MAX_NAME)?.to_owned();
                 let topic = text_value(&topic, 0, MAX_TOPIC)?.to_owned();
                 let existing = channel.and_then(|id| self.channels.get(&id));
@@ -2158,6 +2444,12 @@ impl Community {
                 ensure!(
                     !category || lock.is_none(),
                     "频道分组不能设置密码，请先移除密码"
+                );
+                ensure!(
+                    self.access.voice_enabled
+                        || channel.is_some()
+                        || lifetime != ChannelLifetime::Temporary,
+                    "语音服务已关闭"
                 );
                 saved.id =
                     self.store
@@ -2370,12 +2662,13 @@ impl Community {
         let connected_secs = now.duration_since(target.telemetry.connected_at).as_secs();
         let idle_secs = now.duration_since(target.telemetry.last_active).as_secs();
 
-        let client_address =
-            can_view_client_address(viewer_role, target.user.role, viewer_id == target.user.id)
-                .then(|| {
-                    let remote = target.connection.remote_address();
-                    SocketAddr::new(remote.ip().to_canonical(), remote.port()).to_string()
-                });
+        let client_address = (!self.guard.config.proxied()
+            && !target.connection.is_wss()
+            && can_view_client_address(viewer_role, target.user.role, viewer_id == target.user.id))
+        .then(|| {
+            let remote = target.connection.remote_address();
+            SocketAddr::new(remote.ip().to_canonical(), remote.port()).to_string()
+        });
         let identity_fingerprint =
             can_view_fingerprint(viewer_role, target.user.role).then(|| target.user.id.clone());
 
@@ -2647,6 +2940,7 @@ impl Community {
 
     fn eject(&mut self, id: &str, reason: &str) {
         if let Some(session) = self.online.remove(id) {
+            self.index_room(id, session.user.room, None);
             session.connection.close(3u8.into(), reason.as_bytes());
             self.record_last_seen(id);
             self.server_presence(&session.user, Presence::ServerLeft);
@@ -2660,6 +2954,9 @@ impl Community {
     }
 
     pub fn relay(&mut self, actor: &str, voice_id: u64, mut frame: Voice) {
+        if !self.access.voice_enabled {
+            return;
+        }
         let Some(session) = self.online.get_mut(actor) else {
             return;
         };
@@ -2678,6 +2975,10 @@ impl Community {
             session.voice_window = Instant::now();
         }
         if session.voice_count >= 65 {
+            self.guard
+                .counters
+                .media_limited
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         session.voice_count += 1;
@@ -2695,7 +2996,61 @@ impl Community {
         }
         let voice_len = frame.opus.len() as u64 + 20;
         let now = Instant::now();
+        // Approximate UDP/IP + QUIC datagram header and authentication tag.
+        let overhead = if source
+            .connection
+            .remote_address()
+            .ip()
+            .to_canonical()
+            .is_ipv4()
+        {
+            56
+        } else {
+            76
+        };
+        let wire = voice_len as usize + overhead;
+        let target = f64::from(
+            self.channels[&room]
+                .voice_kbps
+                .unwrap_or(DEFAULT_VOICE_KBPS),
+        );
+        // Allow VBR peaks, but constrain long-term payload independent of packet rate.
+        let rate = 125. * (target * 1.5).max(target + 12.);
+        if self.last_speaker_count.elapsed() >= Duration::from_millis(100) {
+            self.speakers = self
+                .online
+                .values()
+                .filter(|s| {
+                    s.last_spoke
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(300))
+                })
+                .count()
+                .max(1);
+            self.last_speaker_count = now;
+        }
+        let mut share = usize::MAX;
         if let Some(speaker_session) = self.online.get_mut(actor) {
+            if !speaker_session.voice_budget.take(
+                now,
+                rate,
+                (rate * 0.25).max(960.),
+                frame.opus.len() as f64,
+            ) {
+                self.guard
+                    .counters
+                    .media_limited
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            speaker_session.last_spoke = Some(now);
+            if self.guard.egress.congested() {
+                let rate =
+                    self.guard.config.egress_kbps as f64 * 125. * 0.94 / self.speakers as f64;
+                share = (speaker_session
+                    .voice_share
+                    .available(now, rate, (rate * 0.1).max(1024.))
+                    / wire as f64) as usize;
+            }
             speaker_session.counters.record_voice_out(voice_len);
             speaker_session
                 .telemetry
@@ -2704,29 +3059,72 @@ impl Community {
         }
         let source = &self.online[actor];
         self.voice_bytes[0] += voice_len;
+        self.guard
+            .counters
+            .voice_rx
+            .fetch_add(voice_len, Ordering::Relaxed);
         self.last_voice = Some(now);
         frame.speaker |= voice_id;
-        for target in self.online.values() {
-            if target.user.voice_id == voice_id || target.user.deafened {
-                continue;
+        let listening =
+            |target: &&Session| target.user.voice_id != voice_id && !target.user.deafened;
+        let recipients: Vec<_> = if directed {
+            self.online
+                .values()
+                .filter(listening)
+                .filter(|target| {
+                    target.tools
+                        && target.user.room.is_some()
+                        && (source
+                            .targets
+                            .voices
+                            .binary_search(&target.user.voice_id)
+                            .is_ok()
+                            || (source.targets.commanders && target.commander))
+                        && self.can_see_member(role, target.user.room)
+                        && self.permitted(target.user.role, room, Action::View)
+                })
+                .collect()
+        } else {
+            // Ordinary audio only visits the current room. Keep the live room
+            // check so a stale index can never deliver across rooms.
+            self.voice_rooms
+                .get(&room)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.online.get(id))
+                .filter(listening)
+                .filter(|target| target.user.room == Some(room))
+                .collect()
+        };
+        let count = recipients.len();
+        if count == 0 {
+            return;
+        }
+        let start = source.voice_cursor % count;
+        let allowed = self.guard.egress.media(now, wire, count.min(share));
+        self.guard
+            .counters
+            .media_limited
+            .fetch_add((count - allowed) as u64, Ordering::Relaxed);
+        // Rotate the first recipient rather than consistently dropping the same listeners.
+        let mut sent = 0;
+        for index in 0..allowed {
+            let target = recipients[(start + index) % count];
+            frame.epoch = target.epoch;
+            if target.connection.send_datagram(frame.encode()).is_ok() {
+                sent += voice_len;
+                target.counters.record_voice_in(voice_len);
             }
-            let deliver = if directed {
-                target.tools
-                    && target.user.room.is_some()
-                    && (source.targets.voices.contains(&target.user.voice_id)
-                        || (source.targets.commanders && target.commander))
-                    && self.can_see_member(role, target.user.room)
-                    && self.permitted(target.user.role, room, Action::View)
-            } else {
-                target.user.room == Some(room)
-            };
-            if deliver {
-                frame.epoch = target.epoch;
-                if target.connection.send_datagram(frame.encode()).is_ok() {
-                    self.voice_bytes[1] += voice_len;
-                    target.counters.record_voice_in(voice_len);
-                }
-            }
+        }
+        self.voice_bytes[1] += sent;
+        self.guard
+            .counters
+            .voice_tx
+            .fetch_add(sent, Ordering::Relaxed);
+        let source = self.online.get_mut(actor).unwrap();
+        source.voice_cursor = (start + allowed) % count;
+        if share != usize::MAX {
+            source.voice_share.consume(allowed * wire);
         }
     }
 }

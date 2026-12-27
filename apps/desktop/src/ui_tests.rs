@@ -211,7 +211,7 @@ fn sidebar_navigation_preserves_the_call_and_restores_the_conversation(cx: &mut 
         assert_eq!(model.read(cx).profile.address, "127.0.0.1:32579");
         assert_eq!(
             model.read(cx).fields.address.read(cx).value().as_str(),
-            "127.0.0.1:32579"
+            "127.0.0.1"
         );
         window.click("dock-settings", cx);
         window.click("settings-back", cx);
@@ -672,8 +672,11 @@ fn simplified_bottom_left_splits_whisper_volume_and_voice_controls(cx: &mut Test
     });
 }
 
-fn snapshot() -> Snapshot {
+pub(crate) fn snapshot() -> Snapshot {
     Snapshot {
+        max_sessions: pigeon_protocol::DEFAULT_MAX_SESSIONS,
+        active_transport: Default::default(),
+        access: Default::default(),
         chat: pigeon_protocol::ChatPolicy {
             voice: true,
             text: true,
@@ -1855,6 +1858,21 @@ fn server_password_auto_save_autofill_sync_and_settings_management(cx: &mut Test
 
     visual.update(|_, cx| {
         model.update(cx, |this, cx| {
+            assert_eq!(this.snapshot.as_ref().unwrap().max_sessions, 64);
+            this.save_max_sessions("2147483648");
+            assert_eq!(this.snapshot.as_ref().unwrap().max_sessions, 64);
+            this.save_max_sessions("2147483647");
+            cx.notify();
+        });
+    });
+    wait_until(&mut *visual, "owner session limit", &|w| {
+        w.snapshot
+            .as_ref()
+            .is_some_and(|s| s.max_sessions == 2_147_483_647)
+    });
+
+    visual.update(|_, cx| {
+        model.update(cx, |this, cx| {
             assert!(this.save_server_password_value(false, "alpha-pass-1".into()));
             cx.notify();
         });
@@ -1969,6 +1987,36 @@ fn server_password_auto_save_autofill_sync_and_settings_management(cx: &mut Test
         assert!(model.read(cx).has_saved_password(&addr));
         w.click("forget-current-server-password", cx);
         assert!(!model.read(cx).has_saved_password(&addr));
+        w.click(("srv-nav", 3usize), cx);
+        w.render_frame(cx);
+        w.click("voice-service", cx);
+        w.click("invite-only", cx);
+    });
+    wait_until(&mut *visual, "live access settings", &|w| {
+        w.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.access.voice_enabled && s.access.invite_only)
+    });
+    visual.update(|_, cx| {
+        model.update(cx, |ws, cx| {
+            ws.invite_request = ws.queue_request(
+                pigeon_protocol::Command::CreateInvites {
+                    count: 3,
+                    valid_minutes: 60,
+                },
+                Some(crate::workspace::FollowUp::Generic),
+            );
+            cx.notify();
+        })
+    });
+    wait_until(&mut *visual, "private invite batch", &|w| {
+        w.invite_batch
+            .as_ref()
+            .is_some_and(|(codes, _)| codes.len() == 3)
+    });
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("invite-export").is_some());
     });
 
     // Set and clear password from Bookmark Editor, then test stale-password auto-invalidation.
@@ -2293,6 +2341,13 @@ fn subwindows_open_deduplicate_and_server_settings_redesign_works(cx: &mut TestA
     with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
         // Section 0: Overview & Access.
         assert!(w.find("save-server-password").visible());
+
+        w.click(("srv-nav", 3usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("transport-wss").visible());
+        assert!(w.find("voice-service").visible());
+        assert!(w.find("invite-only").visible());
+        assert!(w.try_find("invite-create").is_some());
 
         // Section 1: Messaging & Channels.
         w.click(("srv-nav", 1usize), cx);
@@ -3535,6 +3590,112 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
             scroll.max_offset().y
         );
     });
+}
+
+#[gpui_kit::test]
+fn chat_features_completes_at_caret_with_keyboard_and_pointer(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(790.), px(510.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            ws.profile.preferences.page_animations = false;
+            let s = ws.snapshot.as_mut().unwrap();
+            let mut other = s.members[1].clone();
+            other.id = "other".into();
+            other.name = "Nora".into();
+            s.members.push(other);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let input = model.read(cx).fields.compose.clone();
+        input.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("集合 @", cx);
+        w.render_frame(cx);
+        assert!(w.find("mention-picker").visible());
+        let option = w.find(("mention-choice", 0usize)).bounds();
+        assert!(
+            option.top() > px(0.) && option.bottom() < px(480.),
+            "{option:?}"
+        );
+        w.press("down", cx);
+        w.render_frame(cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "集合 @Remote ");
+        assert!(w.try_find("mention-picker").is_none());
+        w.input("再叫 @or", cx);
+        w.render_frame(cx);
+        assert!(w.find(("mention-choice", 0usize)).visible());
+        w.press("tab", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "集合 @Remote 再叫 @Nora ");
+        w.input("@", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("mention-picker").is_none());
+        w.input("r", cx);
+        w.render_frame(cx);
+        w.click(("mention-choice", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            input.read(cx).value().as_ref(),
+            "集合 @Remote 再叫 @Nora @Remote "
+        );
+        assert!(input.read(cx).focus_handle(cx).is_focused(w));
+        input.update(cx, |i, cx| {
+            i.set_value("🕊 @re，后半句", w, cx);
+            let caret = "🕊 @re".len();
+            i.set_selected_range(caret..caret, cx);
+        });
+        w.render_frame(cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "🕊 @Remote ，后半句");
+        w.input("x", cx);
+        assert_eq!(input.read(cx).value().as_ref(), "🕊 @Remote x，后半句");
+    });
+}
+
+#[gpui_kit::test]
+fn chat_features_links_open_on_plain_click_but_keep_drag_selection(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    let bounds = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            ws.profile.preferences.page_animations = false;
+            let log = ws.messages.get_mut(&1).unwrap();
+            log.clear();
+            let mut msg = motion_post(1);
+            msg.text = "https://example.org/abc?foo=bar，试试 @Local 和 www.example.com".into();
+            log.insert(1, msg);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.find(("channel-text", 1usize)).bounds()
+    });
+    let start = point(bounds.left() + px(2.), bounds.top() + px(9.));
+    let end = point(start.x + px(140.), start.y);
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let selected = gpui_kit::base::TextSelection::selected_text(w, cx);
+        assert!(selected.contains("example"), "{selected:?} at {bounds:?}");
+    });
+    assert_eq!(visual.opened_url(), None);
+    visual.simulate_mouse_down(end, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.opened_url().as_deref(),
+        Some("https://example.org/abc?foo=bar")
+    );
 }
 
 fn motion_post(id: i64) -> pigeon_protocol::Message {
@@ -5572,4 +5733,339 @@ fn clipboard_bmp_paste_stages_directly_and_batch_limit_is_nine(cx: &mut TestAppC
         assert_eq!(ws.files.drafts.len(), 9);
         assert!(ws.notice.as_deref().is_some_and(|n| n.contains('9')));
     });
+}
+
+#[gpui_kit::test]
+fn chat_features_long_roster_search_recent_and_channel_changes(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(790.), px(510.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            let state = ws.snapshot.as_mut().unwrap();
+            state.room = Some(2);
+            for i in 0..42 {
+                let mut m = state.members[1].clone();
+                m.id = format!("member-{i:02}");
+                m.name = format!("小队{i:02}");
+                state.members.push(m);
+            }
+            let mut msg = motion_post(31);
+            msg.sender = "local".into();
+            msg.name = "Local".into();
+            msg.text = "@小队39 你好".into();
+            ws.control(pigeon_protocol::ServerFrame::Message { message: msg });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let input = model.read(cx).fields.compose.clone();
+        input.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("@", cx);
+        w.render_frame(cx);
+        w.press("tab", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "@小队39 ");
+        w.input("@", cx);
+        w.render_frame(cx);
+        w.press("up", cx);
+        w.render_frame(cx);
+        assert!(w.find(("mention-choice", 42usize)).visible());
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "@小队39 @小队41 ");
+        w.input("@队28", cx);
+        w.render_frame(cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "@小队39 @小队41 @小队28 ");
+        w.input("@", cx);
+        w.render_frame(cx);
+        w.press("shift-enter", cx);
+        w.render_frame(cx);
+        assert!(input.read(cx).value().ends_with("@\n"));
+        w.input("@", cx);
+        w.render_frame(cx);
+        model.update(cx, |ws, cx| {
+            ws.select_channel(2, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("mention-picker").is_none());
+        input.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("@", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("mention-picker").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn chat_features_voice_links_use_the_same_browser_action(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(980.), px(680.)));
+    let hit = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let mut msg = motion_post(1);
+            msg.text = "www.example.com/go，稍后见。".into();
+            ws.messages.entry(1).or_default().insert(1, msg);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let bounds = w.find(("channel-text", 1usize)).bounds();
+        point(bounds.left() + px(27.), bounds.top() + px(10.))
+    });
+    visual.simulate_mouse_down(hit, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(hit, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.opened_url().as_deref(),
+        Some("https://www.example.com/go")
+    );
+}
+
+#[gpui_kit::test]
+fn join_form_uses_default_port_and_keeps_secrets_scoped_to_endpoint(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(690.)));
+    // GPUI dispatches field blur only while the test window is active.
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    let (password, invite, port, address) = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.disconnect(w, cx);
+            ws.server_passwords
+                .insert("127.0.0.1:32579".into(), "default-only".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("connect").visible());
+        assert!(w.find("clear-connect-saved-password").visible());
+        assert!(w.try_find("join-port").is_none());
+        assert_eq!(model.read(cx).join_address(cx).unwrap(), "127.0.0.1:32579");
+        w.click("join-advanced", cx);
+        w.render_frame(cx);
+        assert!(w.find("join-port").visible());
+        let fields = &model.read(cx).fields;
+        let (password, invite, port, address) = (
+            fields.connect_password.clone(),
+            fields.connect_invite.clone(),
+            fields.port.clone(),
+            fields.address.clone(),
+        );
+        set(&password, "private", w, cx);
+        set(&invite, "A1b2C3d4E5f6G7h8", w, cx);
+        port.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("41777", cx);
+        (password, invite, port, address)
+    });
+    visual.update(|w, cx| {
+        assert_eq!(port.read(cx).value().as_str(), "41777");
+        w.render_frame(cx);
+        assert!(password.read(cx).value().is_empty() && invite.read(cx).value().is_empty());
+        assert!(w.try_find("clear-connect-saved-password").is_none());
+        assert_eq!(model.read(cx).join_address(cx).unwrap(), "127.0.0.1:41777");
+        w.click("reset-join-port", cx);
+        w.render_frame(cx);
+        assert!(port.read(cx).value().is_empty());
+        assert!(w.find("clear-connect-saved-password").visible());
+        port.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("65536", cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("connect", cx);
+        assert!(!model.read(cx).has_link());
+        assert!(model.read(cx).join_address(cx).is_err());
+        w.click("join-advanced", cx);
+        w.render_frame(cx);
+        set(&invite, "A1b2C3d4E5f6G7h8", w, cx);
+        address.read(cx).focus_handle(cx).focus(w, cx);
+        w.press("secondary-a", cx);
+        w.input("wss://chat.example.org:8443/pigeonchat", cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        invite.read(cx).focus_handle(cx).focus(w, cx);
+        w.render_frame(cx);
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(invite.read(cx).value().is_empty());
+        assert_eq!(address.read(cx).value().as_str(), "wss://chat.example.org");
+        assert_eq!(port.read(cx).value().as_str(), "8443");
+        assert_eq!(
+            model.read(cx).join_address(cx).unwrap(),
+            "wss://chat.example.org:8443"
+        );
+        address.read(cx).focus_handle(cx).focus(w, cx);
+        w.press("secondary-a", cx);
+        w.input("new.example.org", cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            model.read(cx).join_address(cx).unwrap(),
+            "new.example.org:32579"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn join_form_keeps_primary_action_visible_and_separates_trust_step(cx: &mut TestAppContext) {
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(790.), px(510.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.profile.preferences.sidebar_width = 420;
+            ws.disconnect(w, cx);
+            set(&ws.fields.connect_invite, "bad", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let action = w.find("connect").bounds();
+        assert!(action.bottom() <= w.viewport_size().height, "{action:?}");
+        assert!(action.right() <= w.viewport_size().width, "{action:?}");
+        w.click("connect", cx);
+        assert!(!model.read(cx).has_link());
+        model.update(cx, |ws, cx| {
+            ws.connection = Connection::Trust("B1".repeat(32));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("connect").is_none());
+        assert!(w.find("trust").visible());
+        w.click("cancel-connection", cx);
+        w.render_frame(cx);
+        assert!(matches!(model.read(cx).connection, Connection::Idle));
+        assert!(w.find("connect").visible());
+        assert!(
+            model
+                .read(cx)
+                .fields
+                .connect_invite
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
+    use pigeon_protocol::{Command, ServerFrame};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    let (model, visual, dir, rt) = client(cx);
+    let _entry = rt.enter();
+    let server = Arc::new(
+        pigeon_server::Server::open(
+            &dir.path().join("invite-server"),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap(),
+    );
+    let address = server.local_addr().unwrap();
+    let worker = server.clone();
+    let serve = rt.spawn(async move { worker.serve().await });
+    let code = rt
+        .block_on(tokio::time::timeout(Duration::from_secs(8), async {
+            let (mut owner, _) = pigeon_client::Peer::connect(
+                &address.to_string(),
+                "Owner",
+                &Identity::generate().unwrap(),
+                Some(&server.fingerprint),
+            )
+            .await
+            .unwrap();
+            for command in [
+                Command::ClaimOwner {
+                    token: server.owner_token.clone().unwrap(),
+                },
+                Command::SetInviteOnly { enabled: true },
+                Command::CreateInvites {
+                    count: 1,
+                    valid_minutes: 60,
+                },
+            ] {
+                owner.request(uuid::Uuid::new_v4(), command).await.unwrap();
+            }
+            loop {
+                match owner.receive().await.unwrap() {
+                    ServerFrame::InvitesCreated { mut codes, .. } => break codes.pop().unwrap(),
+                    ServerFrame::Result {
+                        error: Some(error), ..
+                    } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        }))
+        .unwrap();
+    visual.simulate_resize(size(px(1120.), px(690.)));
+    visual.update(|window, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.disconnect(window, cx);
+            ws.profile.pins.clear();
+            set(&ws.fields.address, "127.0.0.1", window, cx);
+            set(&ws.fields.port, &address.port().to_string(), window, cx);
+            set(&ws.fields.connect_invite, &code, window, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("connect", cx);
+        assert!(
+            model
+                .read(cx)
+                .fields
+                .connect_invite
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+    });
+    let until = Instant::now() + Duration::from_secs(12);
+    loop {
+        visual.executor().advance_clock(Duration::from_millis(65));
+        visual.run_until_parked();
+        let online = visual.update(|window, cx| {
+            match &model.read(cx).connection {
+                Connection::Trust(pin) => {
+                    assert_eq!(pin, &server.fingerprint);
+                    window.render_frame(cx);
+                    window.click("trust", cx);
+                }
+                Connection::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+            model.read(cx).snapshot.is_some()
+        });
+        if online {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out joining an invite-only server"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    visual.update(|_, cx| {
+        let ws = model.read(cx);
+        assert_eq!(ws.profile.address, address.to_string());
+        assert_eq!(ws.profile.pins[&ws.profile.address], server.fingerprint);
+        assert!(ws.snapshot.as_ref().unwrap().access.invite_only);
+    });
+    assert!(
+        !std::fs::read_to_string(dir.path().join("profile.json"))
+            .unwrap()
+            .contains(&code)
+    );
+    rt.block_on(server.shutdown());
+    rt.block_on(serve).unwrap();
 }

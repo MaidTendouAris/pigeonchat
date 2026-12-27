@@ -32,6 +32,13 @@ enum Command {
     OwnerToken,
     /// 停服后从本机清除忘记的连接密码
     ClearPassword,
+    /// 停服后在主机上恢复或调整人数上限
+    SetMaxSessions { limit: u32 },
+    /// 停服后恢复文字传输入口
+    SetTextTransport {
+        #[arg(value_parser=["quic","wss"])]
+        mode: String,
+    },
 }
 
 #[tokio::main]
@@ -76,6 +83,21 @@ async fn main() -> Result<()> {
             Server::clear_password(&args.data)?;
             println!("服务器连接密码已清除");
         }
+        Some(Command::SetTextTransport { mode }) => {
+            Server::set_text_transport(
+                &args.data,
+                if mode == "wss" {
+                    pigeon_protocol::TextTransport::Wss
+                } else {
+                    pigeon_protocol::TextTransport::Quic
+                },
+            )?;
+            println!("已设置文字传输入口 {mode}");
+        }
+        Some(Command::SetMaxSessions { limit }) => {
+            Server::set_max_sessions(&args.data, limit)?;
+            println!("服务器在线人数上限已更新为 {limit}");
+        }
         None => {
             let server = Server::open(&args.data, args.bind)?;
             println!(
@@ -88,11 +110,30 @@ async fn main() -> Result<()> {
             } else {
                 "独立 QUIC 文件"
             };
-            println!(
-                "PigeonChat 监听 {}（UDP 语音与控制，{transport}）",
-                server.local_addr()?
-            );
+            if server.is_wss() {
+                println!(
+                    "PigeonChat 监听 wss://{} （仅 TCP，未开启 UDP）",
+                    server.local_addr()?
+                );
+            } else {
+                println!(
+                    "PigeonChat 监听 {}（UDP 语音与控制，{transport}）",
+                    server.local_addr()?
+                );
+            }
             println!("TLS SHA-256 指纹 {}", server.fingerprint);
+            let (limit, policy) = server.startup_limits();
+            println!(
+                "在线人数上限 {limit}，应用出口预算 {} kbps，QUIC 地址验证 {:?}",
+                policy.egress_kbps, policy.retry
+            );
+            if policy.proxied() {
+                println!("已限制回源地址，代理模式下隐藏成员地址并关闭文件直连");
+            } else if !server.is_wss() && !args.bind.ip().is_loopback() {
+                eprintln!(
+                    "当前为直接接入模式。请核对防火墙和上游 UDP/TCP 防护，普通网站代理无法隐藏此服务的源站地址。"
+                );
+            }
             if let Some(token) = &server.owner_token {
                 println!("一次性服主令牌 {token}");
             }

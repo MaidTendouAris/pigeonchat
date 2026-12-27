@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="116" viewBox="0 0 270 116">
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".2">
+      <stop stop-color="#235fce" stop-opacity="0"/>
+      <stop offset="1" stop-color="#499dff"/>
+    </linearGradient>
+    <linearGradient id="wing" x2=".55" y2="1">
+      <stop stop-color="#8bf9eb"/><stop offset="1" stop-color="#1bbdbd"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0H270V116H0Z"/>
+  <circle cx="180" cy="66" r="86" fill="#fff" opacity=".07"/>
+  <circle cx="180" cy="66" r="62" fill="#fff" opacity=".09"/>
+  <path fill="#a0e2ff" opacity=".38" d="M24 116Q35 95 59 100Q80 77 105 99Q126 86 143 116M187 116Q202 80 224 86Q236 49 270 58V116"/>
+  <path fill="#d3f7ff" opacity=".58" d="M75 116Q83 103 100 107Q130 84 155 116M178 116Q187 106 205 109Q216 89 244 94Q252 78 270 80V116"/>
+  <path fill="none" stroke="#bde8ff" stroke-width="1.6" stroke-dasharray="4 5" stroke-linecap="round" d="M3 81C33 80 84 53 62 44C43 36 33 83 86 78Q105 76 122 63"/>
+  <g fill="#dcf9ff">
+    <path d="M86 16Q87 23 93 24Q87 25 86 32Q85 25 79 24Q85 23 86 16M236 16Q237 24 244 25Q237 26 236 34Q235 26 228 25Q235 24 236 16M111 77Q112 83 117 84Q112 85 111 91Q110 85 105 84Q110 83 111 77"/>
+    <circle cx="21" cy="45" r="1.8"/><circle cx="257" cy="43" r="2"/><circle cx="215" cy="13" r="1.5"/><circle cx="100" cy="49" r="2"/>
+  </g>
+  <g transform="translate(110 5) rotate(-8 60 54)">
+    <path fill="#abdaff" d="M49 54Q46 39 66 9Q71 3 73 10Q80 33 73 48Z"/>
+    <path fill="#fff" d="M8 64Q33 64 61 40Q73 29 85 32Q95 34 99 45L108 50L96 54Q89 86 54 86Q34 86 6 71Q0 65 8 64Z"/>
+    <path fill="#c8e5ff" d="M7 71Q54 87 88 66Q71 97 23 79Z"/>
+    <path fill="#ffcf6b" d="M98 44L109 50L96 54Z"/>
+    <circle cx="88" cy="44" r="3" fill="#16468f"/>
+    <path fill="#f0fdff" d="M60 41Q45 19 9 11Q0 10 5 20Q14 48 41 62C58 72 77 62 60 41Z"/>
+    <path fill="url(#wing)" d="M58 45Q39 23 12 17Q7 16 10 22Q24 53 48 60Q70 67 58 45Z"/>
+    <path fill="#1fa9b8" d="M18 36Q37 49 61 51Q66 66 48 60Q31 55 18 36Z"/>
+    <g transform="translate(87 61) rotate(19)">
+      <rect width="31" height="21" rx="3" fill="#d7f0ff"/>
+      <path fill="#add8ff" d="M1 3L15 16L30 3Z"/>
+      <path fill="#fff" d="M1 1Q2 0 4 0H28Q30 0 31 2L17 12Q15 14 13 12L0 2Z"/>
+    </g>
+  </g>
+</svg>

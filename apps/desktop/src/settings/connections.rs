@@ -1587,6 +1587,25 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn save_max_sessions(&mut self, raw: &str) {
+        if self.me().is_none_or(|me| me.role != Role::Owner) {
+            return;
+        }
+        let Some(max_sessions) = raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=pigeon_protocol::MAX_SESSIONS).contains(n))
+        else {
+            self.inform(crate::i18n::tr("服务器人数上限须为 1–2147483647").into());
+            return;
+        };
+        self.request(
+            Command::SetMaxSessions { max_sessions },
+            Some(FollowUp::Generic),
+        );
+    }
+
     pub(crate) fn save_server_password_value(&mut self, clear: bool, value: String) -> bool {
         if !self.channel_management_supported() || self.me().is_none_or(|me| me.role != Role::Owner)
         {
