@@ -240,7 +240,7 @@ fn sharing_unaffected_by_system_echo_cancellation() -> Result<()> {
                 outgoing: Some(outgoing),
                 ..Default::default()
             }))),
-            ptt: Arc::new(Mutex::new((0, false, false))),
+            ptt: Arc::new(Mutex::new((0, false, false, 0))),
             monitor_input: Arc::new(AtomicBool::new(false)),
             cues: cues.clone(),
             input: Some("synthetic-mic".into()),

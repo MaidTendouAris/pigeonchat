@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 use crate::{
     view::{BLUE, GREEN, LINE, Look, RED, card, column, local_time, row, secondary, ws_action},
     workspace::{FollowUp, PrivateChat, Workspace, set},
@@ -687,26 +688,6 @@ impl Workspace {
         self.files.listed = None;
         self.files.list_requested = None;
     }
-    pub(crate) fn pipeline_room_file_list(&mut self, room: i64) {
-        if self.text_room() == Some(room)
-            && self.files.list_requested != Some(room)
-            && self
-                .files
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.enabled && p.channel)
-        {
-            self.files.list_requested = Some(room);
-            self.request(
-                FileRequest::List {
-                    inbox: false,
-                    before: None,
-                }
-                .into(),
-                Some(FollowUp::Silent),
-            );
-        }
-    }
     #[cfg(test)]
     pub fn clear_room_cards(&mut self) {
         let room = self.text_room();
@@ -746,7 +727,9 @@ impl Workspace {
     }
     pub fn room_files_changed(&mut self) {
         self.switch_room_files();
+        // List targets the server's subscribed room. Wait for the history acknowledgement.
         if let Some(room) = self.text_room()
+            && self.text_ready == Some(room)
             && self
                 .files
                 .policy
@@ -966,6 +949,7 @@ impl Workspace {
                 if first {
                     if room.is_some() {
                         self.files.listed = room;
+                        self.files.list_requested = None;
                     }
                     let incoming: HashSet<Uuid> = cards.iter().map(|c| c.file.id).collect();
                     let active = &self.files.tickets;
@@ -1556,10 +1540,14 @@ impl Workspace {
             self.inform(e.to_string());
             return;
         }
-        self.file_request(FileRequest::Configure {
-            policy: Box::new(p),
-            finish_existing: self.files.finish_existing,
-        });
+        self.request(
+            FileRequest::Configure {
+                policy: Box::new(p),
+                finish_existing: self.files.finish_existing,
+            }
+            .into(),
+            Some(FollowUp::Done(crate::i18n::tr("文件传输策略已保存"))),
+        );
         self.files.edit = None;
         self.files.clean = None;
         self.files.limit = None;
@@ -1944,7 +1932,7 @@ impl Workspace {
                 if let Some(bytes) = png {
                     let clip = Image::from_bytes(ImageFormat::Png, bytes);
                     cx.write_to_clipboard(ClipboardItem::new_image(&clip));
-                    this.notice = Some(crate::i18n::tr("已复制图片").into());
+                    this.inform(crate::i18n::tr("已复制图片").into());
                 } else {
                     this.inform(crate::i18n::tr("无法复制图片，请检查文件内容").into());
                 }

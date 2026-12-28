@@ -1,14 +1,13 @@
 //! Owner checks belong to one authenticated session. Dropping the receiver
 //! makes a late response harmless after a disconnect, server switch or demotion.
 use super::{Problem, Release, Updates, ui::problem_text};
+use crate::appearance::rgb;
 use crate::{
     i18n::tr,
     view::{BLUE, BLUE_BG, Look, action, icon, row},
     workspace::Workspace,
 };
-use gpui_kit::{
-    Context, Div, ParentElement, Styled, assets::IconName, component::Sizable, div, rgb,
-};
+use gpui_kit::{Context, Div, ParentElement, Styled, assets::IconName, component::Sizable, div};
 use pigeon_protocol::{Role, ServerBuild, ServerTarget};
 use tokio::sync::oneshot;
 

@@ -891,7 +891,7 @@ mod loopback_tests {
                 outgoing: Some(outgoing),
                 ..Default::default()
             }))),
-            ptt: Arc::new(Mutex::new((0, false, false))),
+            ptt: Arc::new(Mutex::new((0, false, false, 0))),
             monitor_input: Arc::new(AtomicBool::new(true)),
             cues: Arc::new(CueBus::new(50)),
             input: Some("synthetic-mic".into()),

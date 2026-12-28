@@ -298,7 +298,10 @@ impl Scrolling {
         }
         track.mounted.set(true);
         list.on_scroll(move |event, w, cx| {
-            if event.delta.precise() {
+            // With assistive technology attached, keep UIA bounds and the
+            // visible scroll position in the same layout pass. An interpolated
+            // offset can otherwise outlive the tree read by the invoker.
+            if w.is_a11y_active() || event.delta.precise() {
                 track.cancel();
                 return;
             }

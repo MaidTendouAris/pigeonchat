@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 mod r2;
 mod server_settings;
 
@@ -348,7 +349,6 @@ impl SubWindow {
                 #[cfg(windows)]
                 if is_app_sharing {
                     ws.subwindows.remove(&SubWindowKey::AppSharing);
-                    ws.stop_app_sharing();
                     cx.notify();
                 }
             });
@@ -361,7 +361,6 @@ impl SubWindow {
                 #[cfg(windows)]
                 if is_app_sharing {
                     ws.subwindows.remove(&SubWindowKey::AppSharing);
-                    ws.stop_app_sharing();
                     cx.notify();
                 }
             });
@@ -484,14 +483,18 @@ impl SubWindow {
                 inputs.capacity = Some(sub_input(
                     window,
                     cx,
-                    crate::i18n::tr("0 表示不限"),
+                    crate::i18n::tr("0 表示使用服务器上限"),
                     &cap,
                     false,
                 ));
                 inputs.channel_password = Some(sub_input(
                     window,
                     cx,
-                    crate::i18n::tr("留空则保持不变"),
+                    if workspace.read(cx).channel_form.id.is_some() {
+                        crate::i18n::tr("留空则保持不变")
+                    } else {
+                        crate::i18n::tr("频道密码（可选）")
+                    },
                     "",
                     true,
                 ));
@@ -1505,6 +1508,11 @@ impl SubWindow {
 
         let settings = card()
             .gap_3()
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.kind.title(ws)),
+            )
             .children(ws.channel_management_supported().then(|| {
                 row()
                     .gap_2()
@@ -1584,6 +1592,7 @@ impl SubWindow {
                                 crate::i18n::tr("频道密码（可选）")
                             },
                             Input::new(self.inputs.channel_password.as_ref().unwrap())
+                                .mask_toggle()
                                 .disabled(form.remove_password || form.category),
                         ))
                         .children(locked.then(|| {
@@ -1631,8 +1640,10 @@ impl SubWindow {
                     .gap_2()
                     .child(field_view(
                         crate::i18n::tr("人数上限"),
-                        Input::new(self.inputs.capacity.as_ref().unwrap()),
+                        Input::new(self.inputs.capacity.as_ref().unwrap())
+                            .aria_label(crate::i18n::tr("人数上限")),
                     ))
+                    .child(secondary(crate::i18n::tr("0 表示使用服务器上限")))
                     .child(field_view(crate::i18n::tr("语音码率"), {
                         let current = form
                             .voice_kbps
@@ -1643,6 +1654,7 @@ impl SubWindow {
                             .label(format!("{current} kbps"))
                             .icon(icon(IconName::ChevronDown, INK, 15.))
                             .accessibility_label(crate::i18n::tr("语音码率"))
+                            .on_click(menus::activate_dropdown)
                             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                                 for &rate in pigeon_protocol::VOICE_KBPS {
                                     let model = model.clone();
@@ -1834,82 +1846,97 @@ impl SubWindow {
                 }),
             );
 
-        self.sub_scroll("channel-editor", cx)
+        column()
+            .id("channel-editor")
+            .flex_1()
+            .min_h_0()
             .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        win_action(
-                            "save-channel",
-                            crate::i18n::tr("保存频道"),
-                            Look::Primary,
+                self.sub_scroll("channel-editor-fields", cx)
+                    .child(settings)
+                    .child(permissions),
+            )
+            .child(
+                card().child(
+                    row()
+                        .child(win_action(
+                            "channel-cancel",
+                            crate::i18n::tr("取消"),
+                            Look::Outline,
                             cx,
-                            |this, _, cx| {
-                                let name = this
-                                    .inputs
-                                    .channel_name
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
-                                let topic = this
-                                    .inputs
-                                    .topic
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
-                                let cap = this
-                                    .inputs
-                                    .capacity
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
-                                let pw = this
-                                    .inputs
-                                    .channel_password
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
-                                let desc = this
-                                    .inputs
-                                    .channel_description
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
-                                this.update_ws(cx, |ws, _| {
-                                    ws.save_room_values(name, topic, desc, cap, pw);
-                                });
-                            },
+                            |_, w, _| w.remove_window(),
+                        ))
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            win_action(
+                                "save-channel",
+                                crate::i18n::tr("保存频道"),
+                                Look::Primary,
+                                cx,
+                                |this, _, cx| {
+                                    let name = this
+                                        .inputs
+                                        .channel_name
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_default();
+                                    let topic = this
+                                        .inputs
+                                        .topic
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_default();
+                                    let cap = this
+                                        .inputs
+                                        .capacity
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_default();
+                                    let pw = this
+                                        .inputs
+                                        .channel_password
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_default();
+                                    let desc = this
+                                        .inputs
+                                        .channel_description
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_default();
+                                    this.update_ws(cx, |ws, _| {
+                                        ws.save_room_values(name, topic, desc, cap, pw);
+                                    });
+                                },
+                            )
+                            .disabled(!ws.admin()),
                         )
-                        .disabled(!ws.admin()),
-                    )
-                    .children(form.id.map(|channel| {
-                        let blocked = (!ws.channel_management_supported()
-                            && ws.channel_branch(Some(channel)).len() > 1)
-                            || last_text_blocked;
-                        win_action(
-                            "delete-channel",
-                            crate::i18n::tr("删除频道…"),
-                            Look::Danger,
-                            cx,
-                            move |this, window, cx| {
-                                let weak = this.workspace.downgrade();
-                                this.workspace.update(cx, |ws, cx| {
-                                    ws.confirm_channel_delete_in(channel, weak, window, cx);
-                                    cx.notify();
-                                });
-                            },
-                        )
-                        .disabled(blocked)
-                    })),
+                        .children(form.id.map(|channel| {
+                            let blocked = (!ws.channel_management_supported()
+                                && ws.channel_branch(Some(channel)).len() > 1)
+                                || last_text_blocked;
+                            win_action(
+                                "delete-channel",
+                                crate::i18n::tr("删除频道…"),
+                                Look::Danger,
+                                cx,
+                                move |this, window, cx| {
+                                    let weak = this.workspace.downgrade();
+                                    this.workspace.update(cx, |ws, cx| {
+                                        ws.confirm_channel_delete_in(channel, weak, window, cx);
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                            .disabled(blocked)
+                        })),
+                ),
             )
             .children(last_text_blocked.then(|| {
                 secondary(crate::i18n::tr(
                     "这是服务器上最后一个文字频道，作为默认入口不可删除。",
                 ))
             }))
-            .child(settings)
-            .child(permissions)
     }
 
     fn render_moderate(&self, id: &str, ban: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -2111,31 +2138,44 @@ impl SubWindow {
                 )
                 .child(field_view(
                     crate::i18n::tr("频道密码"),
-                    Input::new(self.inputs.unlock.as_ref().unwrap()),
+                    Input::new(self.inputs.unlock.as_ref().unwrap())
+                        .mask_toggle()
+                        .aria_label(crate::i18n::tr("频道密码")),
                 ))
                 .child(secondary(crate::i18n::tr(
                     "密码仅用于本次加入，不写入书签。",
                 )))
-                .child(row().child(win_action(
-                    "unlock-room",
-                    crate::i18n::tr("加入频道"),
-                    Look::Primary,
-                    cx,
-                    move |this, w, cx| {
-                        let Some(input) = this.inputs.unlock.clone() else {
-                            return;
-                        };
-                        let pw = input.read(cx).value().to_string();
-                        let ok = this.workspace.update(cx, |ws, cx| {
-                            let ok = ws.unlock_channel_value(id, pw);
-                            cx.notify();
-                            ok
-                        });
-                        if ok {
-                            set(&input, "", w, cx);
-                        }
-                    },
-                ))),
+                .child(
+                    row()
+                        .gap_2()
+                        .child(win_action(
+                            "unlock-cancel",
+                            crate::i18n::tr("取消"),
+                            Look::Outline,
+                            cx,
+                            |_, w, _| w.remove_window(),
+                        ))
+                        .child(win_action(
+                            "unlock-room",
+                            crate::i18n::tr("加入频道"),
+                            Look::Primary,
+                            cx,
+                            move |this, w, cx| {
+                                let Some(input) = this.inputs.unlock.clone() else {
+                                    return;
+                                };
+                                let pw = input.read(cx).value().to_string();
+                                let ok = this.workspace.update(cx, |ws, cx| {
+                                    let ok = ws.unlock_channel_value(id, pw);
+                                    cx.notify();
+                                    ok
+                                });
+                                if ok {
+                                    set(&input, "", w, cx);
+                                }
+                            },
+                        )),
+                ),
         )
     }
 
@@ -2565,9 +2605,20 @@ impl SubWindow {
             .text_room()
             .and_then(|id| ws.channel(id))
             .map_or("", |v| v.channel.name.as_str());
+        use pigeon_protocol::SearchScope::*;
         let search = &ws.search;
+        let enabled = ws.snapshot.as_ref().is_some_and(|s| s.chat.search);
+        let name = if search.scope == Server {
+            crate::i18n::tr("全服")
+        } else {
+            name
+        };
+        let listing = matches!(search.scope, Pins | Mentions);
+
         let status = if search.busy {
             crate::i18n::tr("搜索中…").into()
+        } else if listing {
+            localized!("显示 {} 条", "Showing {} messages", search.results.len())
         } else if search.query.is_empty() {
             localized!(
                 "检索「{name}」在服务器保留期内的消息",
@@ -2586,6 +2637,46 @@ impl SubWindow {
                 card()
                     .gap_2()
                     .child(
+                        row().gap_1().flex_wrap().children(
+                            [
+                                (Channel, crate::i18n::tr("当前频道")),
+                                (Server, crate::i18n::tr("全服")),
+                                (Mentions, crate::i18n::tr("@我的消息")),
+                                (Pins, crate::i18n::tr("置顶消息")),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (scope, label))| {
+                                win_action(
+                                    ("search-scope", idx),
+                                    label,
+                                    if scope == search.scope {
+                                        Look::Soft
+                                    } else {
+                                        Look::Ghost
+                                    },
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.update_ws(cx, |ws, _| {
+                                            ws.search = crate::community::Search {
+                                                scope,
+                                                ..Default::default()
+                                            };
+                                            if matches!(scope, Pins | Mentions) {
+                                                ws.search_history_query(false, String::new());
+                                            }
+                                        })
+                                    },
+                                )
+                                .small()
+                                .disabled(
+                                    search.busy || (!enabled && matches!(scope, Channel | Server)),
+                                )
+                            }),
+                        ),
+                    )
+                    .children((!enabled).then(|| secondary(crate::i18n::tr("服主未开启搜索"))))
+                    .children((!listing).then(|| {
                         row()
                             .gap_2()
                             .child(div().min_w_0().flex_1().child(
@@ -2609,35 +2700,73 @@ impl SubWindow {
                                         });
                                     },
                                 )
-                                .disabled(search.busy),
-                            ),
-                    )
+                                .disabled(search.busy || !enabled),
+                            )
+                    }))
                     .child(secondary(status)),
             )
             .children(search.results.iter().map(|msg| {
                 let text = msg.text.clone();
-                card().id(("search-result", msg.id as usize)).p_3().child(
-                    row()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(message_line(
-                            &msg.name,
-                            &msg.text,
-                            local_time(msg.sent_at),
-                            ws.me().is_some_and(|me| me.id == msg.sender),
-                        )))
-                        .child(
+                let channel = msg.channel;
+                let mid = msg.id;
+                let title = ws.channel(channel).map_or("", |c| c.channel.name.as_str());
+                card()
+                    .id(("search-result", msg.id as usize))
+                    .p_3()
+                    .child(
+                        row().child(
                             win_action(
-                                ("copy-result", msg.id as usize),
-                                crate::i18n::tr("复制"),
+                                ("result-channel", mid as usize),
+                                format!("# {title}"),
                                 Look::Ghost,
                                 cx,
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                move |this, _, cx| {
+                                    let ws = this.workspace.clone();
+                                    let _ = this.main_window.update(cx, |_, w, cx| {
+                                        ws.update(cx, |ws, cx| {
+                                            if ws.channel(channel).is_some_and(|c| c.can_join) {
+                                                ws.select_channel(channel, w, cx);
+                                                if ws
+                                                    .messages
+                                                    .get(&channel)
+                                                    .is_some_and(|l| l.contains_key(&mid))
+                                                {
+                                                    ws.jump_to_message(channel, mid, cx);
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
+                                        w.activate_window();
+                                    });
                                 },
                             )
                             .small(),
                         ),
-                )
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(message_line(
+                                &msg.name,
+                                &msg.text,
+                                local_time(msg.sent_at),
+                                ws.me().is_some_and(|me| me.id == msg.sender),
+                            )))
+                            .child(
+                                win_action(
+                                    ("copy-result", msg.id as usize),
+                                    crate::i18n::tr("复制"),
+                                    Look::Ghost,
+                                    cx,
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            text.clone(),
+                                        ));
+                                    },
+                                )
+                                .small(),
+                            ),
+                    )
             }))
             .children(search.more.then(|| {
                 win_action(
@@ -2885,7 +3014,7 @@ impl SubWindow {
                             ),
                     )
                     .child(
-                        Switch::new("app-share-toggle")
+                        Switch::new("app-share-toggle").accessibility_label(crate::i18n::tr("应用声音共享"))
                             .checked(sharing_active)
                             .disabled(
                                 !sharing_active
@@ -2941,7 +3070,7 @@ impl SubWindow {
                 "共享的应用声音独立混音发送，开启时自动切换为持续传输模式以避免阈值限制，关闭后自动恢复原发言模式。",
             )))
             .child(secondary(crate::i18n::tr(
-                "在语音频道间切换不会停止共享；关闭此窗口、退出语音频道、断线、锁屏或应用退出时自动停止。",
+                "关闭此窗口后继续共享，可在主窗口停止。退出语音频道、断线、锁屏或应用退出时自动停止。",
             )))
             .child(
                 row()
@@ -3042,6 +3171,7 @@ impl SubWindow {
             );
             list_card = list_card.child(
                 Button::new(("share-source", app.pid as usize))
+                    .accessibility_label(label.clone())
                     .ghost()
                     .w_full()
                     .justify_start()
@@ -3079,7 +3209,7 @@ impl SubWindow {
 impl Render for SubWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_revisions(window, cx);
-        if !self.focus.contains_focused(window, cx) && !window.has_active_dialog(cx) {
+        if window.focused(cx).is_none() && !window.has_active_dialog(cx) {
             self.focus.focus(window, cx);
         }
         let body: AnyElement = match &self.kind {
@@ -3127,7 +3257,7 @@ impl Render for SubWindow {
                         #[cfg(windows)]
                         if is_app_sharing {
                             ws.subwindows.remove(&SubWindowKey::AppSharing);
-                            ws.stop_app_sharing();
+
                             cx.notify();
                         }
                     });
@@ -3602,10 +3732,6 @@ impl Workspace {
     }
 
     pub fn close_subwindow(&mut self, key: &SubWindowKey, cx: &mut App) {
-        #[cfg(windows)]
-        if matches!(key, SubWindowKey::AppSharing) {
-            self.stop_app_sharing();
-        }
         if let Some(handle) = self.subwindows.remove(key) {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| {
@@ -3746,6 +3872,13 @@ impl Workspace {
             return;
         }
         self.notice = None;
+        if self.snapshot.as_ref().is_some_and(|s| !s.chat.search) && !self.search.busy {
+            self.search = crate::community::Search {
+                scope: pigeon_protocol::SearchScope::Pins,
+                ..Default::default()
+            };
+            self.search_history_query(false, String::new());
+        }
         self.open_subwindow(SubWindowKind::Search, cx);
     }
 

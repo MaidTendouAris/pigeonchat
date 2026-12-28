@@ -391,6 +391,81 @@ impl Default for AccessSettings {
 pub const MAX_INVITES: u16 = 500;
 pub const MAX_INVITE_MINUTES: u32 = 365 * 24 * 60;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerProfile {
+    pub name: String,
+    pub icon: String,
+    pub welcome: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invitation {
+    pub id: String,
+    pub suffix: String,
+    pub expires: i64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InviteInventory {
+    pub available: u32,
+    pub redeemed: u64,
+    pub items: Vec<Invitation>,
+    pub next: Option<i64>,
+}
+// Keep email addresses, handles in URLs and repeated @ signs out of completion.
+pub fn mention_boundary(text: &str, at: usize) -> bool {
+    let left = &text[..at];
+    if left.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.%+-/@＠".contains(c)) {
+        return false;
+    }
+    let word = left
+        .rsplit(|c: char| c.is_whitespace() || "（「“，。；！、【".contains(c))
+        .next()
+        .unwrap_or("");
+    !word.contains("://")
+        && !word
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+        && !(word.contains('.') && word.contains('/'))
+}
+
+pub fn mentions_user(text: &str, name: &str, id: &str) -> bool {
+    text.match_indices(['@', '＠']).any(|(at, sign)| {
+        let Some(tail) = text[at + sign.len()..].strip_prefix(name) else {
+            return false;
+        };
+        if !mention_boundary(text, at) {
+            return false;
+        }
+        if let Some(hash) = tail.strip_prefix('#') {
+            return hash
+                .strip_prefix(id.get(..8).unwrap_or(id))
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        }
+        !tail.starts_with(|c: char| c.is_alphanumeric() || "_@".contains(c))
+    })
+}
+pub const REACTIONS: [&str; 8] = ["👍", "👎", "❤️", "😂", "🎉", "😮", "✅", "👀"];
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MessageChange {
+    Edit(String),
+    React(String),
+    Pin(bool),
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MessageState {
+    pub edited: bool,
+    pub pinned: bool,
+    pub reactions: std::collections::BTreeMap<MemberId, String>,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchScope {
+    #[default]
+    Channel,
+    Server,
+    Mentions,
+    Pins,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -403,6 +478,8 @@ pub struct Snapshot {
     pub history_days: u16,
     pub unread: Vec<TextState>,
     pub server: String,
+    #[serde(default)]
+    pub profile: ServerProfile,
     pub me: MemberId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<ChannelId>,
@@ -489,6 +566,8 @@ pub struct Message {
     pub recalled: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recalled_by_admin: bool,
+    #[serde(default)]
+    pub state: MessageState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<MessageReply>,
 }
@@ -648,6 +727,20 @@ pub enum ClientFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
+    ListInvites {
+        before: Option<i64>,
+    },
+    RevokeInvite {
+        id: String,
+    },
+    SetServerProfile {
+        profile: ServerProfile,
+    },
+    ChangeMessage {
+        channel: ChannelId,
+        message_id: i64,
+        change: MessageChange,
+    },
     SetTextTransport {
         transport: TextTransport,
     },
@@ -684,6 +777,8 @@ pub enum Command {
         text: String,
     },
     SearchHistory {
+        #[serde(default)]
+        scope: SearchScope,
         channel: ChannelId,
         query: String,
         before: Option<i64>,
@@ -870,6 +965,12 @@ pub enum ChannelOrder {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    InviteInventory {
+        inventory: InviteInventory,
+    },
+    MessageChanged {
+        message: Message,
+    },
     InvitesCreated {
         request: Uuid,
         codes: Vec<String>,
@@ -916,6 +1017,8 @@ pub enum ServerFrame {
         by_admin: bool,
     },
     SearchResults {
+        #[serde(default)]
+        scope: SearchScope,
         channel: ChannelId,
         query: String,
         messages: Vec<Message>,

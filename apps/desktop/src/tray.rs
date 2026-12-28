@@ -27,8 +27,8 @@ mod platform {
             System::LibraryLoader::GetModuleHandleW,
             UI::{
                 Shell::{
-                    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-                    Shell_NotifyIconW,
+                    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                    NOTIFYICONDATAW, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::{
                     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -132,9 +132,9 @@ mod platform {
         nid
     }
 
-    unsafe fn add_icon(hwnd: HWND, icon: HICON) {
+    unsafe fn add_icon(hwnd: HWND, icon: HICON) -> bool {
         let nid = make_nid(hwnd, icon);
-        let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
     }
 
     unsafe fn remove_icon(hwnd: HWND) {
@@ -326,7 +326,11 @@ mod platform {
                         let _ = ready_tx.send(None);
                         return;
                     };
-                    add_icon(hwnd, icon);
+                    if !add_icon(hwnd, icon) {
+                        let _ = ready_tx.send(None);
+                        let _ = DestroyWindow(hwnd);
+                        return;
+                    }
                     let _ = ready_tx.send(Some(hwnd.0 as isize));
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -344,6 +348,24 @@ mod platform {
             }
         }
 
+        pub(crate) fn ready(&self) -> bool {
+            self.hwnd.is_some()
+        }
+        pub(crate) fn remind(&self) -> bool {
+            let Some(handle) = self.hwnd else {
+                return false;
+            };
+            let mut nid = make_nid(HWND(handle as *mut _), HICON::default());
+            nid.uFlags = NIF_INFO;
+            let title = wide("PigeonChat");
+            let message = wide(crate::i18n::tr(
+                "已最小化到托盘。点击托盘图标恢复窗口，右键选择「退出」关闭应用。",
+            ));
+            nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+            let n = message.len().min(255);
+            nid.szInfo[..n].copy_from_slice(&message[..n]);
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
+        }
         pub(crate) fn poll(&self) -> Option<TrayEvent> {
             self.rx.as_ref()?.try_recv().ok()
         }

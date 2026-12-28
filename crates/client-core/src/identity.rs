@@ -259,6 +259,13 @@ impl WindowState {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -277,6 +284,13 @@ pub struct Preferences {
     pub compact: bool,
     pub page_animations: bool,
     pub close_to_tray: bool,
+    pub appearance: Appearance,
+    pub startup: bool,
+    pub start_hidden: bool,
+    pub tray_hint_seen: bool,
+    pub whisper_key: Option<u16>,
+    pub mic_key: u16,
+    pub deafen_key: u16,
     pub cache_mib: u32,
     pub sidebar_width: u16,
     pub window: WindowState,
@@ -304,6 +318,13 @@ impl Default for Preferences {
             compact: false,
             page_animations: true,
             close_to_tray: true,
+            appearance: Appearance::default(),
+            startup: false,
+            start_hidden: false,
+            tray_hint_seen: false,
+            whisper_key: None,
+            mic_key: 0x34d,
+            deafen_key: 0x344,
             cache_mib: 2048,
             sidebar_width: 280,
             window: WindowState::default(),

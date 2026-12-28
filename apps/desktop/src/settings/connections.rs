@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::rgb;
 use crate::view::{MUTED, PAPER};
 
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -169,6 +170,7 @@ impl Workspace {
                                     if adding {
                                         this.settings.clear(w, cx);
                                     } else {
+                                        this.bookmark_error = None;
                                         this.settings.start_add(w, cx);
                                         this.settings
                                             .bookmark_name
@@ -729,7 +731,9 @@ impl Workspace {
                 .iter()
                 .any(|entry| entry.address == self.profile.address);
 
-        let mut editor = column().gap_3();
+        let mut editor = column()
+            .gap_3()
+            .children(self.bookmark_error.clone().map(crate::view::form_error));
 
         if !editing {
             editor = editor.child(
@@ -1582,7 +1586,10 @@ impl Workspace {
             self.inform(crate::i18n::tr("请填写服主令牌").into());
             false
         } else {
-            self.request(Command::ClaimOwner { token }, Some(FollowUp::Generic));
+            self.request(
+                Command::ClaimOwner { token },
+                Some(FollowUp::Done(crate::i18n::tr("已领取服主权限"))),
+            );
             true
         }
     }
@@ -1602,7 +1609,7 @@ impl Workspace {
         };
         self.request(
             Command::SetMaxSessions { max_sessions },
-            Some(FollowUp::Generic),
+            Some(FollowUp::Done(crate::i18n::tr("人数上限已保存"))),
         );
     }
 
@@ -1659,6 +1666,28 @@ impl Workspace {
             .value()
             .trim()
             .to_owned();
+        self.bookmark_error = None;
+        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+            self.settings
+                .bookmark_name
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.bookmark_error = Some(crate::i18n::tr("书签名称须为 1–80 字").into());
+            return;
+        }
+        let address = match normalize_address(&self.settings.bookmark_address.read(cx).value()) {
+            Ok(address) => address,
+            Err(error) => {
+                self.settings
+                    .bookmark_address
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+                self.bookmark_error = Some(error.to_string());
+                return;
+            }
+        };
         let channel = self.settings.bookmark_channel.read(cx).value();
         let default_channel = if channel.trim().is_empty() {
             None
@@ -1670,22 +1699,21 @@ impl Workspace {
         {
             Some(id)
         } else {
-            self.inform(crate::i18n::tr("默认频道 ID 须为正整数").into());
+            self.settings
+                .bookmark_channel
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.bookmark_error = Some(crate::i18n::tr("默认频道 ID 须为正整数").into());
             return;
         };
-        let address = match normalize_address(&self.settings.bookmark_address.read(cx).value()) {
-            Ok(address) => address,
-            Err(error) => {
-                self.inform(error.to_string());
-                return;
-            }
-        };
-        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-            self.inform(crate::i18n::tr("书签名称须为 1–80 字").into());
-            return;
-        }
         if nickname.chars().count() > MAX_NAME || nickname.chars().any(char::is_control) {
-            self.inform(crate::i18n::tr("专用昵称最多 32 字").into());
+            self.settings
+                .bookmark_nickname
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.bookmark_error = Some(crate::i18n::tr("专用昵称最多 32 字").into());
             return;
         }
         let raw_password = self.settings.bookmark_password.read(cx).value().to_string();
@@ -1696,7 +1724,12 @@ impl Workspace {
                 || raw_password.chars().count() > MAX_SERVER_PASSWORD
                 || raw_password.chars().any(char::is_control))
         {
-            self.inform(localized!(
+            self.settings
+                .bookmark_password
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.bookmark_error = Some(localized!(
                 "服务器密码须为 1–{MAX_SERVER_PASSWORD} 字，且不能包含控制字符或全为空白",
                 "Use 1–{MAX_SERVER_PASSWORD} characters without controls or only whitespace"
             ));
@@ -1706,7 +1739,12 @@ impl Workspace {
         if self.profile.bookmarks.iter().any(|entry| {
             entry.address == address && Some(entry.address.as_str()) != editing.as_deref()
         }) {
-            self.inform(crate::i18n::tr("该服务器地址已有书签").into());
+            self.settings
+                .bookmark_address
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            self.bookmark_error = Some(crate::i18n::tr("该服务器地址已有书签").into());
             return;
         }
         let backup = self.profile.bookmarks.clone();

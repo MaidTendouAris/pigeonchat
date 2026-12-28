@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::rgb;
 use crate::i18n::tr;
 use pigeon_protocol::{MAX_INVITE_MINUTES, MAX_INVITES, TextTransport};
 use std::{io::Write, path::Path};
@@ -95,7 +96,7 @@ impl SubWindow {
         let mut transport = card().gap_3().child(
             row()
                 .justify_between()
-                .child(section_title(IconName::Network, tr("文字传输")))
+                .child(section_title(IconName::Network, tr("服务器传输协议")))
                 .child(badge(transport_name(active), GREEN, GREEN_BG)),
         );
         if owner {
@@ -119,7 +120,7 @@ impl SubWindow {
                             this.update_ws(cx, |ws, _| {
                                 ws.request(
                                     Command::SetTextTransport { transport: mode },
-                                    Some(FollowUp::Generic),
+                                    Some(FollowUp::Done(tr("服务器接入设置已更新"))),
                                 )
                             })
                         },
@@ -150,42 +151,72 @@ impl SubWindow {
             .gap_2()
             .child(section_title(IconName::KeyRound, tr("仅限邀请码加入")));
         if owner {
-            voice_row = voice_row.child(win_action(
-                "voice-service",
-                if voice {
-                    tr("关闭语音")
-                } else {
-                    tr("开启语音")
-                },
-                if voice { Look::Outline } else { Look::Primary },
-                cx,
-                move |this, _, cx| {
-                    this.update_ws(cx, |ws, _| {
-                        ws.request(
-                            Command::SetVoiceEnabled { enabled: !voice },
-                            Some(FollowUp::Generic),
-                        )
-                    })
-                },
-            ));
-            access_row = access_row.child(win_action(
-                "invite-only",
-                if only {
-                    tr("允许自由加入")
-                } else {
-                    tr("开启邀请限制")
-                },
-                if only { Look::Outline } else { Look::Primary },
-                cx,
-                move |this, _, cx| {
-                    this.update_ws(cx, |ws, _| {
-                        ws.request(
-                            Command::SetInviteOnly { enabled: !only },
-                            Some(FollowUp::Generic),
-                        )
-                    })
-                },
-            ));
+            voice_row = voice_row
+                .child(badge(
+                    if voice {
+                        tr("已启用")
+                    } else {
+                        tr("未启用")
+                    },
+                    BLUE,
+                    BLUE_BG,
+                ))
+                .child(win_action(
+                    "voice-service",
+                    if voice {
+                        tr("关闭语音")
+                    } else {
+                        tr("开启语音")
+                    },
+                    if voice { Look::Outline } else { Look::Primary },
+                    cx,
+                    move |this, _, cx| {
+                        this.update_ws(cx, |ws, _| {
+                            ws.request(
+                                Command::SetVoiceEnabled { enabled: !voice },
+                                Some(FollowUp::Done(tr("服务器接入设置已更新"))),
+                            )
+                        })
+                    },
+                ));
+            let warn = !only
+                && ws.inventory.as_ref().is_none_or(|inv| inv.available == 0)
+                && !self.numeric.confirm_invite;
+            access_row = access_row
+                .child(badge(
+                    if only {
+                        tr("已启用")
+                    } else {
+                        tr("未启用")
+                    },
+                    BLUE,
+                    BLUE_BG,
+                ))
+                .child(win_action(
+                    "invite-only",
+                    if self.numeric.confirm_invite && !only {
+                        tr("确认开启限制")
+                    } else if only {
+                        tr("允许自由加入")
+                    } else {
+                        tr("开启邀请限制")
+                    },
+                    if only { Look::Outline } else { Look::Primary },
+                    cx,
+                    move |this, _, cx| {
+                        if warn {
+                            this.numeric.confirm_invite = true;
+                            return;
+                        }
+                        this.numeric.confirm_invite = false;
+                        this.update_ws(cx, |ws, _| {
+                            ws.request(
+                                Command::SetInviteOnly { enabled: !only },
+                                Some(FollowUp::Done(tr("服务器接入设置已更新"))),
+                            )
+                        })
+                    },
+                ));
         } else {
             voice_row = voice_row.child(secondary(if voice {
                 tr("已启用")
@@ -197,6 +228,12 @@ impl SubWindow {
             } else {
                 tr("未启用")
             }));
+        }
+        if self.numeric.confirm_invite && !only {
+            page = page.child(
+                secondary(tr("暂无已确认可用的邀请码，开启限制后新成员将无法加入。"))
+                    .text_color(rgb(RED)),
+            );
         }
         page = page
             .child(transport)
@@ -222,16 +259,28 @@ impl SubWindow {
             .child(
                 row()
                     .gap_3()
-                    .child(div().flex_1().child(field_view(
-                        tr("生成数量（1–500）"),
-                        Input::new(count).id("invite-count"),
-                    )))
-                    .child(div().flex_1().child(field_view(
-                        tr("有效分钟数（最长 365 天）"),
-                        Input::new(minutes).id("invite-minutes"),
-                    ))),
+                    .child(
+                        div().flex_1().child(field_view(
+                            tr("生成数量（1–500）"),
+                            Input::new(count)
+                                .aria_label(tr("生成数量（1–500）"))
+                                .id("invite-count"),
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(field_view(
+                            tr("有效分钟数（最长 365 天）"),
+                            Input::new(minutes)
+                                .aria_label(tr("有效分钟数（最长 365 天）"))
+                                .id("invite-minutes"),
+                        )),
+                    ),
             );
         if let Some((codes, expires)) = &ws.invite_batch {
+            let offset = self
+                .numeric
+                .code_offset
+                .min(codes.len().saturating_sub(1) / 4 * 4);
             let codes_text = codes.join("\n");
             let expiry = chrono::DateTime::from_timestamp(*expires, 0)
                 .map(|d| {
@@ -246,15 +295,73 @@ impl SubWindow {
                     "{} invites · Expires {expiry} local time",
                     codes.len()
                 )))
-                .child(
-                    div()
-                        .font_family("Consolas")
-                        .text_color(rgb(INK))
-                        .child(codes.iter().take(4).cloned().collect::<Vec<_>>().join("\n")),
-                )
                 .children(
-                    (codes.len() > 4).then(|| secondary(tr("仅预览前 4 个，复制和导出包含整批。"))),
+                    codes
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(4)
+                        .map(|(idx, code)| {
+                            let code = code.clone();
+                            row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_color(rgb(INK))
+                                        .child(code.clone()),
+                                )
+                                .child(
+                                    win_action(
+                                        ("copy-code", idx),
+                                        tr("复制"),
+                                        Look::Ghost,
+                                        cx,
+                                        move |this, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.clone(),
+                                            ));
+                                            this.numeric.invite_notice =
+                                                Some(tr("邀请码已复制").into());
+                                        },
+                                    )
+                                    .small(),
+                                )
+                        }),
                 )
+                .children((codes.len() > 4).then(|| {
+                    row()
+                        .gap_2()
+                        .child(
+                            win_action(
+                                "prev-codes",
+                                tr("上一页"),
+                                Look::Ghost,
+                                cx,
+                                move |this, _, _| {
+                                    this.numeric.code_offset = offset.saturating_sub(4)
+                                },
+                            )
+                            .small()
+                            .disabled(offset == 0),
+                        )
+                        .child(secondary(format!(
+                            "{} / {}",
+                            offset / 4 + 1,
+                            codes.len().div_ceil(4)
+                        )))
+                        .child(
+                            win_action(
+                                "next-codes",
+                                tr("下一页"),
+                                Look::Ghost,
+                                cx,
+                                move |this, _, _| this.numeric.code_offset = offset + 4,
+                            )
+                            .small()
+                            .disabled(offset + 4 >= codes.len()),
+                        )
+                }))
                 .child(
                     row()
                         .gap_2()
@@ -290,9 +397,10 @@ impl SubWindow {
                         )),
                 )
                 .child(secondary(tr(
-                    "清空显示后可生成下一批，已发出的邀请码仍然有效。",
+                    "生成新批次将替换当前显示，请先保存本批邀请码。",
                 )));
-        } else {
+        }
+        {
             invites = invites.child(
                 row().child(
                     win_action(
@@ -321,14 +429,15 @@ impl SubWindow {
                                 return;
                             };
                             this.numeric.invite_notice = None;
+                            this.numeric.code_offset = 0;
                             this.update_ws(cx, |ws, _| {
-                                if ws.invite_request.is_none() && ws.invite_batch.is_none() {
+                                if ws.invite_request.is_none() {
                                     ws.invite_request = ws.queue_request(
                                         Command::CreateInvites {
                                             count,
                                             valid_minutes,
                                         },
-                                        Some(FollowUp::Generic),
+                                        Some(FollowUp::Done(tr("邀请码已生成"))),
                                     );
                                 }
                             })
@@ -340,6 +449,88 @@ impl SubWindow {
         }
         if let Some(note) = &self.numeric.invite_notice {
             invites = invites.child(secondary(note.clone()))
+        }
+        invites = invites.child(row().child(win_action(
+            "inv-refresh",
+            tr("刷新邀请码"),
+            Look::Outline,
+            cx,
+            |this, _, cx| {
+                this.update_ws(cx, |ws, _| {
+                    ws.request(Command::ListInvites { before: None }, Some(FollowUp::Quiet))
+                })
+            },
+        )));
+        if let Some(inv) = &ws.inventory {
+            invites = invites
+                .child(secondary(localized!(
+                    "有效 {} · 累计兑换 {}",
+                    "Active {} · Redeemed {}",
+                    inv.available,
+                    inv.redeemed
+                )))
+                .children(inv.items.iter().enumerate().map(|(idx, item)| {
+                    let id = item.id.clone();
+                    let confirm = self.numeric.revoke.as_ref() == Some(&id);
+                    let expiry = chrono::DateTime::from_timestamp(item.expires, 0)
+                        .map(|t| {
+                            t.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    row()
+                        .gap_2()
+                        .child(div().flex_1().child(format!(
+                            "#{}   ••••{}   ·   {expiry}",
+                            id.get(..8).unwrap_or(""),
+                            item.suffix
+                        )))
+                        .child(
+                            win_action(
+                                ("revoke", idx),
+                                if confirm {
+                                    tr("确认撤销")
+                                } else {
+                                    tr("撤销")
+                                },
+                                Look::Danger,
+                                cx,
+                                move |this, _, cx| {
+                                    if !confirm {
+                                        this.numeric.revoke = Some(id.clone());
+                                        return;
+                                    }
+                                    this.numeric.revoke = None;
+                                    this.update_ws(cx, |ws, _| {
+                                        ws.request(
+                                            Command::RevokeInvite { id: id.clone() },
+                                            Some(FollowUp::Done(tr("邀请码已撤销"))),
+                                        )
+                                    })
+                                },
+                            )
+                            .small(),
+                        )
+                }))
+                .children(inv.next.map(|cursor| {
+                    win_action(
+                        "more-inv",
+                        tr("下一页"),
+                        Look::Outline,
+                        cx,
+                        move |this, _, cx| {
+                            this.update_ws(cx, |ws, _| {
+                                ws.request(
+                                    Command::ListInvites {
+                                        before: Some(cursor),
+                                    },
+                                    Some(FollowUp::Quiet),
+                                )
+                            })
+                        },
+                    )
+                }));
         }
         page.child(invites)
     }

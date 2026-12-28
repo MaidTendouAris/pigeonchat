@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::rgb;
 use pigeon_audio::TestPhase;
 
 impl Workspace {
@@ -336,7 +337,7 @@ mod tests {
             assert!(w.try_find("dock-app-sharing").is_none());
         });
 
-        // 5. Rejoining voice, starting sharing from PushToTalk, then closing subwindow restores PushToTalk!
+        // 5. Rejoining voice, starting sharing from PushToTalk, then hiding controls continues sharing until explicitly stopped.
         visual.update(|w, cx| {
             model.update(cx, |this, cx| {
                 this.profile.preferences.voice_mode = pigeon_client::VoiceMode::PushToTalk;
@@ -366,7 +367,8 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert!(!model.read(cx).has_subwindow(&SubWindowKey::AppSharing));
-            assert!(model.read(cx).status.sharing.source.is_none());
+            assert!(model.read(cx).status.sharing.source.is_some());
+            model.update(cx, |this, _| this.stop_app_sharing());
             assert_eq!(
                 model.read(cx).profile.preferences.voice_mode,
                 pigeon_client::VoiceMode::PushToTalk

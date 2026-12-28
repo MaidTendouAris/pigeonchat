@@ -80,7 +80,7 @@ impl ChatBudget {
 fn page_size(messages: &[Message]) -> usize {
     messages
         .iter()
-        .map(|m| m.text.len() + m.name.len() + 320)
+        .map(|m| m.text.len() + m.name.len() + 320 + m.state.reactions.len() * 80)
         .sum::<usize>()
         + 256
 }
@@ -350,7 +350,7 @@ pub struct Community {
     page_load: WindowLimit,
     pub store: Store,
     pub(super) password: Option<ServerPassword>,
-    name: String,
+    profile: ServerProfile,
     announcement: String,
     locks: HashMap<ChannelId, ServerPassword>,
     channels: BTreeMap<ChannelId, Channel>,
@@ -497,9 +497,9 @@ impl Community {
             page_load: Default::default(),
             announcement: store.announcement()?,
             locks: store.channel_passwords()?,
+            profile: store.profile(name)?,
             store,
             password,
-            name,
             channels,
             online: HashMap::new(),
             voice_rooms: HashMap::new(),
@@ -995,7 +995,8 @@ impl Community {
                 .map(|v| self.text_state(session, v.channel.id))
                 .collect(),
             files,
-            server: self.name.clone(),
+            server: self.profile.name.clone(),
+            profile: self.profile.clone(),
             me: session.user.id.clone(),
             room: session.user.room,
             epoch: session.epoch,
@@ -1430,23 +1431,35 @@ impl Community {
         voice: u64,
         room: ChannelId,
         query: &str,
-    ) -> Result<(Store, RoomEpoch)> {
+        scope: SearchScope,
+    ) -> Result<(Store, RoomEpoch, Vec<i64>, String)> {
         ensure!(self.is_current(actor, voice), "会话已结束");
         let session = &self.online[actor];
+        let role = session.user.role;
         ensure!(
-            session.tools
-                && self.chat.search
-                && session.reading == Some(room)
-                && self.readable(session.user.role, room),
-            "只能检索已开启搜索的文字频道"
+            session.tools && session.reading == Some(room) && self.readable(role, room),
+            "请先打开文字频道"
         );
-        text_value(query, 1, 80)?;
-        let revision = self.chat.revision;
+        if matches!(scope, SearchScope::Server | SearchScope::Channel) {
+            ensure!(self.chat.search, "服主未开启搜索");
+            text_value(query, 1, 80)?;
+        } else {
+            ensure!(query.is_empty(), "无效的筛选条件");
+        }
+        let channels = if matches!(scope, SearchScope::Mentions | SearchScope::Server) {
+            self.channels
+                .keys()
+                .copied()
+                .filter(|&c| self.readable(role, c))
+                .collect()
+        } else {
+            vec![room]
+        };
+        let name = session.user.name.clone();
         self.online.get_mut(actor).unwrap().pages.take(12)?;
         self.page_load.take(120)?;
-        Ok((self.store.reader()?, revision))
+        Ok((self.store.reader()?, self.chat.revision, channels, name))
     }
-
     pub(super) fn finish_search(
         &mut self,
         actor: &str,
@@ -1459,7 +1472,7 @@ impl Community {
         }
         let outcome = result.and_then(|(event, epoch)| {
             ensure!(
-                self.chat.revision==epoch && matches!(&event,ServerFrame::SearchResults{channel,..} if self.online[actor].reading==Some(*channel) && self.readable(self.online[actor].user.role,*channel)),
+                self.chat.revision==epoch && matches!(&event,ServerFrame::SearchResults{channel,messages,..} if self.online[actor].reading==Some(*channel) && self.readable(self.online[actor].user.role,*channel) && messages.iter().all(|m|self.readable(self.online[actor].user.role,m.channel))),
                 "频道状态已变化，请重新检索"
             );
             if let ServerFrame::SearchResults{messages,..}=&event {
@@ -1670,7 +1683,10 @@ impl Community {
         }
         if matches!(
             command,
-            Command::Whisper { .. } | Command::Say { .. } | Command::SendMail { .. }
+            Command::Whisper { .. }
+                | Command::Say { .. }
+                | Command::ChangeMessage { .. }
+                | Command::SendMail { .. }
         ) {
             self.online
                 .get_mut(actor)
@@ -1680,6 +1696,83 @@ impl Community {
             self.chat_load.take(150)?;
         }
         match command {
+            Command::ListInvites { before } => {
+                ensure!(role >= Role::Admin, "需要管理员权限");
+                self.send_to(
+                    actor,
+                    ServerFrame::InviteInventory {
+                        inventory: self.store.invites(before)?,
+                    },
+                );
+            }
+            Command::RevokeInvite { id } => {
+                ensure!(role >= Role::Admin, "需要管理员权限");
+                self.store.revoke_invite(actor, &id)?;
+                self.send_to(
+                    actor,
+                    ServerFrame::InviteInventory {
+                        inventory: self.store.invites(None)?,
+                    },
+                );
+            }
+            Command::SetServerProfile { mut profile } => {
+                ensure!(role == Role::Owner, "仅服主可修改服务器资料");
+                profile.name = name_value(&profile.name, 64)?.to_owned();
+                profile.icon = text_value(&profile.icon, 0, 8)?.to_owned();
+                ensure!(
+                    !profile.icon.chars().any(char::is_control),
+                    "图标不能包含控制字符"
+                );
+                profile.welcome = text_value(&profile.welcome, 0, 240)?.to_owned();
+                self.store.save_profile(actor, &profile)?;
+                self.profile = profile;
+                self.broadcast_snapshot();
+            }
+            Command::ChangeMessage {
+                channel,
+                message_id,
+                mut change,
+            } => {
+                ensure!(
+                    self.readable(role, channel) && self.online[actor].reading == Some(channel),
+                    "请先打开文字频道"
+                );
+                if matches!(change, MessageChange::Pin(_)) {
+                    ensure!(role >= Role::Admin, "仅管理员可置顶消息");
+                } else {
+                    ensure!(
+                        self.permitted(role, channel, Action::Chat),
+                        "无权向该频道发送消息"
+                    );
+                }
+                if let MessageChange::Edit(text) = &mut change {
+                    *text = text_value(text, 1, self.chat.characters as usize)?.to_owned();
+                }
+                let recipients: Vec<_> = self
+                    .online
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.reading == Some(channel) && self.readable(s.user.role, channel)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let message =
+                    self.store
+                        .change_post(actor, channel, message_id, change, |msg| {
+                            self.budget.charge(
+                                self.chat.out_kbps,
+                                page_size(std::slice::from_ref(msg)) * recipients.len(),
+                            )
+                        })?;
+                for id in recipients {
+                    self.send_to(
+                        &id,
+                        ServerFrame::MessageChanged {
+                            message: message.clone(),
+                        },
+                    );
+                }
+            }
             Command::CreateInvites {
                 count,
                 valid_minutes,
@@ -1751,6 +1844,10 @@ impl Community {
                 ensure!(
                     !policy.mail || self.store.retention() > 0,
                     "服务器 history_days 为 0，无法开启留言"
+                );
+                ensure!(
+                    self.store.retention() == 0 || policy.days <= self.store.retention(),
+                    "保留天数超出服务器上限"
                 );
                 policy.revision += 1;
                 self.store.configure_chat(actor, policy)?;
@@ -2110,6 +2207,7 @@ impl Community {
                                 sent_at,
                                 recalled: false,
                                 recalled_by_admin: false,
+                                state: Default::default(),
                                 reply: None,
                             },
                         });

@@ -4,7 +4,7 @@ mod peer;
 pub mod transfer;
 
 pub use identity::{
-    Bookmark, ChannelSubscriptions, Contact, Identity, Language, NoiseReduction,
+    Appearance, Bookmark, ChannelSubscriptions, Contact, Identity, Language, NoiseReduction,
     NotificationPreferences, OverlayMetrics, OverlayPosition, OverlayPreferences, Preferences,
     Profile, ProfileStore, VoiceMode, WindowState,
 };

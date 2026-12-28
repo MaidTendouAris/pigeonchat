@@ -899,6 +899,33 @@ pub fn member_button_for(model: WeakEntity<Workspace>, id: MemberId) -> impl Int
         })
 }
 
+// GPUI derives Invoke from the trigger's click listener. Popovers already
+// handle pointer presses, so only keyboard activation needs a pointer equivalent.
+pub(crate) fn activate_dropdown(event: &ClickEvent, window: &mut Window, cx: &mut App) {
+    if let ClickEvent::Keyboard(key) = event {
+        let position = key.bounds.center();
+        window.defer(cx, move |window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+    }
+}
 fn menu_button(id: &'static str, label: &'static str) -> Button {
     Button::new(id)
         .ghost()
@@ -906,6 +933,7 @@ fn menu_button(id: &'static str, label: &'static str) -> Button {
         .small()
         .accessibility_label(label)
         .tooltip(label)
+        .on_click(activate_dropdown)
 }
 
 pub fn message_menu(
@@ -952,9 +980,64 @@ pub fn message_menu(
         .is_some_and(|v| v.channel.text_only);
     let can_chat = workspace.channel(channel).is_some_and(|v| v.can_chat)
         && (!is_text_channel || workspace.text_ready == Some(channel));
+    let admin = workspace.admin();
+    let can_dm = workspace.can_offline_direct() && workspace.can_reach_offline(&message.sender);
     let can_recall = workspace.can_recall_message(channel, &message);
-
     let mut menu = menu;
+    if is_text_channel && can_chat {
+        if mine {
+            menu = menu.item(item(
+                model,
+                crate::i18n::tr("编辑消息"),
+                IconName::Pencil,
+                move |this, w, cx| this.edit_post(channel, message_id, w, cx),
+            ));
+        }
+        let target = model.clone();
+        menu = menu.submenu_with_icon(
+            Some(icon(IconName::MessagesSquare, DIM, 15.)),
+            crate::i18n::tr("表情回应"),
+            window,
+            cx,
+            move |menu, _, _| {
+                pigeon_protocol::REACTIONS
+                    .into_iter()
+                    .fold(menu, |menu, emoji| {
+                        menu.item(item(
+                            &target,
+                            emoji,
+                            IconName::MessagesSquare,
+                            move |this, _, _| {
+                                this.change_post(
+                                    channel,
+                                    message_id,
+                                    pigeon_protocol::MessageChange::React(emoji.into()),
+                                )
+                            },
+                        ))
+                    })
+            },
+        );
+    }
+    if is_text_channel && admin {
+        let pinned = message.state.pinned;
+        menu = menu.item(item(
+            model,
+            if pinned {
+                crate::i18n::tr("取消置顶")
+            } else {
+                crate::i18n::tr("置顶消息")
+            },
+            IconName::Bookmark,
+            move |this, _, _| {
+                this.change_post(
+                    channel,
+                    message_id,
+                    pigeon_protocol::MessageChange::Pin(!pinned),
+                )
+            },
+        ));
+    }
     if !selected.is_empty() {
         let chosen = selected.clone();
         menu = menu.item(item(
@@ -963,7 +1046,7 @@ pub fn message_menu(
             IconName::Copy,
             move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
-                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+                this.inform(crate::i18n::tr("已复制选中文本").into());
             },
         ));
     }
@@ -974,7 +1057,7 @@ pub fn message_menu(
         IconName::Copy,
         move |this, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
-            this.notice = Some(crate::i18n::tr("已复制消息").into());
+            this.inform(crate::i18n::tr("已复制消息").into());
         },
     ));
     if can_chat {
@@ -1015,10 +1098,7 @@ pub fn message_menu(
                 move |this, w, cx| this.open_direct(dm_id.clone(), w, cx),
             ));
         }
-    } else if !mine
-        && workspace.can_offline_direct()
-        && workspace.can_reach_offline(&message.sender)
-    {
+    } else if !mine && can_dm {
         let dm_id = message.sender.clone();
         menu = menu.separator().item(item(
             model,
@@ -1071,7 +1151,7 @@ pub fn direct_message_menu(
             IconName::Copy,
             move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
-                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+                this.inform(crate::i18n::tr("已复制选中文本").into());
             },
         ));
     }
@@ -1082,7 +1162,7 @@ pub fn direct_message_menu(
         IconName::Copy,
         move |this, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
-            this.notice = Some(crate::i18n::tr("已复制消息").into());
+            this.inform(crate::i18n::tr("已复制消息").into());
         },
     ));
     if can_chat {
@@ -1140,7 +1220,7 @@ pub fn direct_letter_menu(
             IconName::Copy,
             move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
-                this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+                this.inform(crate::i18n::tr("已复制选中文本").into());
             },
         ));
     }
@@ -1151,7 +1231,7 @@ pub fn direct_letter_menu(
         IconName::Copy,
         move |this, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(full_text.clone()));
-            this.notice = Some(crate::i18n::tr("已复制消息").into());
+            this.inform(crate::i18n::tr("已复制消息").into());
         },
     ));
     if can_chat {
@@ -1208,7 +1288,7 @@ pub fn text_channel_feed_menu(
                 IconName::Copy,
                 move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(chosen.clone()));
-                    this.notice = Some(crate::i18n::tr("已复制选中文本").into());
+                    this.inform(crate::i18n::tr("已复制选中文本").into());
                 },
             ))
             .separator();
@@ -1333,7 +1413,7 @@ pub fn media_post_menu(
             IconName::Copy,
             move |this, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(caption.clone()));
-                this.notice = Some(crate::i18n::tr("已复制附件说明").into());
+                this.inform(crate::i18n::tr("已复制附件说明").into());
             },
         ));
     }

@@ -235,6 +235,7 @@ fn only_live_incoming_frames_reach_the_overlay(cx: &mut TestAppContext) {
                 sent_at: 0,
                 recalled: false,
                 recalled_by_admin: false,
+                state: Default::default(),
                 reply: None,
             };
             w.control(ServerFrame::History {

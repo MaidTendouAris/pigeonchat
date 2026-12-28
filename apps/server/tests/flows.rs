@@ -199,6 +199,143 @@ async fn disk_reserve_blocks_registration_but_keeps_existing_voice() -> Result<(
 }
 
 #[tokio::test]
+async fn community_actions_obey_channel_permissions_and_survive_restart() -> Result<()> {
+    let test = tempfile::tempdir()?;
+    let bind = "127.0.0.1:0".parse()?;
+    let (server, task) = start(test.path(), bind).await?;
+    let addr = server.local_addr()?.to_string();
+    let pin = server.fingerprint.clone();
+    let alice = Identity::generate()?;
+    let bob = Identity::generate()?;
+    let mut owner = Client::open(&addr, "Alice", &alice, &pin).await?;
+    let mut guest = Client::open(&addr, "Bob", &bob, &pin).await?;
+    owner
+        .command(Command::ClaimOwner {
+            token: server.owner_token.clone().unwrap(),
+        })
+        .await?;
+    let profile = ServerProfile {
+        name: "Night Squad".into(),
+        icon: "🌙".into(),
+        welcome: "欢迎".into(),
+    };
+    let update = Command::SetServerProfile {
+        profile: profile.clone(),
+    };
+    assert!(guest.command(update.clone()).await.is_err());
+    owner.command(update).await?;
+    guest
+        .update(|s| s.profile == profile && s.server == profile.name)
+        .await?;
+    let mut policy = owner.state.chat;
+    policy.days = 30;
+    assert!(
+        owner
+            .command(Command::ConfigureChat { policy })
+            .await
+            .is_err()
+    );
+    owner.command(enable_chat()).await?;
+    owner.command(text_channel("private", Role::Admin)).await?;
+    owner
+        .update(|s| s.channels.iter().any(|c| c.channel.name == "private"))
+        .await?;
+    let hidden = owner
+        .state
+        .channels
+        .iter()
+        .find(|c| c.channel.name == "private")
+        .unwrap()
+        .channel
+        .id;
+    let say = |channel, text: &str| Command::Say {
+        channel,
+        text: text.into(),
+        reply_to: None,
+    };
+    owner.command(open_text(hidden)).await?;
+    owner
+        .command(say(hidden, "@Bob private test-message"))
+        .await?;
+    owner.command(open_text(DEFAULT_TEXT)).await?;
+    guest.command(open_text(DEFAULT_TEXT)).await?;
+    guest.command(say(DEFAULT_TEXT, "original")).await?;
+    let id = guest
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            ServerFrame::Message { message } if message.text == "original" => Some(message.id),
+            _ => None,
+        })
+        .unwrap();
+    let change = |change| Command::ChangeMessage {
+        channel: DEFAULT_TEXT,
+        message_id: id,
+        change,
+    };
+    assert!(
+        owner
+            .command(change(MessageChange::Edit("forged".into())))
+            .await
+            .is_err()
+    );
+    assert!(
+        guest
+            .command(change(MessageChange::Pin(true)))
+            .await
+            .is_err()
+    );
+    guest
+        .command(change(MessageChange::Edit("@Alice test-message".into())))
+        .await?;
+    owner.command(change(MessageChange::Pin(true))).await?;
+    owner
+        .command(change(MessageChange::React("👍".into())))
+        .await?;
+    let search = |scope, query: &str| Command::SearchHistory {
+        channel: DEFAULT_TEXT,
+        query: query.into(),
+        scope,
+        before: None,
+    };
+    guest
+        .command(search(SearchScope::Server, "test-message"))
+        .await?;
+    guest.command(search(SearchScope::Mentions, "")).await?;
+    owner.command(search(SearchScope::Mentions, "")).await?;
+    assert!(guest.frames.iter().any(|f|matches!(f,ServerFrame::SearchResults{scope:SearchScope::Server,messages,..} if messages.len()==1 && messages[0].id==id)));
+    assert!(guest.frames.iter().any(|f|matches!(f,ServerFrame::SearchResults{scope:SearchScope::Mentions,messages,..} if messages.is_empty())));
+    assert!(owner.frames.iter().any(|f|matches!(f,ServerFrame::SearchResults{scope:SearchScope::Mentions,messages,..} if messages.len()==1&&messages[0].id==id)));
+    drop((owner, guest));
+    server.shutdown().await;
+    task.await?;
+    drop(server);
+    let (server, task) = start(test.path(), bind).await?;
+    let mut guest = Client::open(&server.local_addr()?.to_string(), "Bob", &bob, &pin).await?;
+    assert_eq!(guest.state.profile, profile);
+    guest.command(open_text(DEFAULT_TEXT)).await?;
+    guest.command(search(SearchScope::Pins, "")).await?;
+    assert!(guest.frames.iter().any(|f|matches!(f,ServerFrame::SearchResults{scope:SearchScope::Pins,messages,..} if messages.len()==1 && messages[0].text=="@Alice test-message" && messages[0].state.edited && messages[0].state.reactions.len()==1)));
+    guest
+        .command(Command::RecallMessage {
+            channel: DEFAULT_TEXT,
+            message_id: id,
+        })
+        .await?;
+    assert!(
+        guest
+            .command(change(MessageChange::React("👍".into())))
+            .await
+            .is_err()
+    );
+    guest.command(search(SearchScope::Pins, "")).await?;
+    assert!(guest.frames.iter().any(|f|matches!(f,ServerFrame::SearchResults{scope:SearchScope::Pins,messages,..} if messages.is_empty())));
+    server.shutdown().await;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn gateway_hides_transport_address_and_registered_users_can_return() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(
@@ -1906,6 +2043,7 @@ async fn locked_channel_announcement_search_and_reorder_survive_restart() -> Res
         .await?;
     }
     let search = |q: &str| Command::SearchHistory {
+        scope: Default::default(),
         channel: text_id,
         query: q.into(),
         before: None,
@@ -2470,6 +2608,7 @@ async fn text_channels_are_lazy_scoped_and_survive_restart() -> Result<()> {
         a.result(
             Uuid::new_v4(),
             Command::SearchHistory {
+                scope: Default::default(),
                 channel,
                 query: "hello".into(),
                 before: None
@@ -3242,6 +3381,7 @@ async fn text_channel_sender_unread_never_flashes_and_quote_recall_works() -> Re
     guest.frames.clear();
     guest
         .command(Command::SearchHistory {
+            scope: Default::default(),
             channel: DEFAULT_TEXT,
             query: "第一条测试".into(),
             before: None,

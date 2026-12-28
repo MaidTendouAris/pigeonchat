@@ -50,8 +50,7 @@ fn resolve(address: &str, port: &str) -> Result<String, &'static str> {
     let normalized = normalize_address(address)
         .map_err(|_| crate::i18n::tr("请输入有效的服务器地址，如 chat.example.com"))?;
     let port = port.trim();
-    // A pasted endpoint wins even before the address field loses focus.
-    if port.is_empty() || inline_port(address) {
+    if port.is_empty() {
         return Ok(normalized);
     }
     let port = port
@@ -62,7 +61,13 @@ fn resolve(address: &str, port: &str) -> Result<String, &'static str> {
     let (host, _) = normalized
         .rsplit_once(':')
         .expect("normalized address has a port");
-    Ok(format!("{host}:{port}"))
+    let resolved = format!("{host}:{port}");
+    if inline_port(address) && normalized != resolved {
+        return Err(crate::i18n::tr(
+            "地址中的端口与高级设置不一致，请只填写一处或保持一致",
+        ));
+    }
+    Ok(resolved)
 }
 
 impl Workspace {
@@ -90,7 +95,7 @@ impl Workspace {
     pub(crate) fn finish_address(&self, window: &mut Window, cx: &mut App) {
         let address = self.fields.address.read(cx).value();
         if inline_port(&address)
-            && let Ok(target) = normalize_address(&address)
+            && let Ok(target) = self.join_address(cx)
         {
             self.set_join_address(&target, window, cx);
         }
@@ -98,7 +103,7 @@ impl Workspace {
 
     pub(crate) fn clear_join_secrets(&self, window: &mut Window, cx: &mut App) {
         clear_secret(&self.fields.connect_password, window, cx);
-        clear_secret(&self.fields.connect_invite, window, cx);
+        set(&self.fields.connect_invite, "", window, cx);
     }
 
     pub(crate) fn clear_preview_secrets(&self, window: &mut Window, cx: &mut App) {
@@ -106,6 +111,38 @@ impl Workspace {
         clear_secret(&self.fields.preview_invite, window, cx);
     }
 
+    pub(crate) fn clear_backup_secrets(&mut self, window: &mut Window, cx: &mut App) {
+        clear_secret(&self.fields.password, window, cx);
+        clear_secret(&self.fields.confirm_password, window, cx);
+        self.backup_error = None;
+    }
+    pub(crate) fn valid_invite(
+        &mut self,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let field = if preview {
+            &self.fields.preview_invite
+        } else {
+            &self.fields.connect_invite
+        };
+        let v = field.read(cx).value();
+        let code = v.trim();
+        if code.is_empty() || code.len() == 16 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return true;
+        }
+        self.connect_error = Some(crate::i18n::tr("邀请码须为 16 位大小写字母和数字").into());
+        field.read(cx).focus_handle(cx).focus(window, cx);
+        false
+    }
+    pub(crate) fn invite_label(&self) -> &'static str {
+        if matches!(&self.connection,Connection::Failed(s) if s.contains("仅限邀请")) {
+            crate::i18n::tr("邀请码（必填）")
+        } else {
+            crate::i18n::tr("邀请码（可选）")
+        }
+    }
     pub(crate) fn focus_join_form(&mut self, window: &mut Window, cx: &mut App) {
         self.open_connections();
         if self.snapshot.is_none()
@@ -161,17 +198,19 @@ mod tests {
     }
 
     #[test]
-    fn pasted_ports_take_precedence_without_misreading_ipv6() {
+    fn reject_ambiguous_ports_without_misreading_ipv6() {
         for (address, expected) in [
             ("[::1]", "[::1]:49321"),
             ("::1", "[::1]:49321"),
             ("wss://[::1]/pigeonchat", "wss://[::1]:49321"),
-            ("wss://example.org:443/", "wss://example.org:443"),
-            ("host:32579", "host:32579"),
-            ("[::1]:65535", "[::1]:65535"),
         ] {
             assert_eq!(resolve(address, "49321").unwrap(), expected);
         }
+        for addr in ["wss://example.org:443/", "host:32579", "[::1]:65535"] {
+            assert!(resolve(addr, "49321").is_err());
+            assert!(resolve(addr, "99999").is_err());
+        }
+        assert_eq!(resolve("host:49000", "49000").unwrap(), "host:49000");
         for port in ["0", "65536", "-1", "3.2", "+443", "a", "12 34"] {
             assert!(resolve("host", port).is_err());
         }

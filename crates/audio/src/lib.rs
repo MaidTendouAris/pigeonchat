@@ -187,7 +187,7 @@ pub struct Audio {
     control: mpsc::Sender<Command>,
     route: Arc<Mutex<Arc<Route>>>,
     status: Arc<Mutex<Status>>,
-    ptt: Arc<Mutex<(u16, bool, bool)>>,
+    ptt: Arc<Mutex<(u16, bool, bool, u16)>>,
     monitor_input: Arc<AtomicBool>,
     cues: Arc<CueBus>,
 }
@@ -202,7 +202,7 @@ impl Audio {
         let (control, commands) = mpsc::channel();
         let route = Arc::new(Mutex::new(Arc::new(Route::default())));
         let status = Arc::new(Mutex::new(Status::default()));
-        let ptt = Arc::new(Mutex::new((key, false, false)));
+        let ptt = Arc::new(Mutex::new((key, false, false, whisper_key(key))));
         let monitor_input = Arc::new(AtomicBool::new(false));
         let cues = Arc::new(CueBus::new(options.output_volume));
         let worker = Worker {
@@ -304,9 +304,12 @@ impl Audio {
 
     pub fn set_ptt(&self, key: u16, focused_key_down: bool) {
         let mut keys = self.ptt.lock().expect("PTT lock");
-        *keys = (key, focused_key_down, keys.0 == key && keys.2);
+        *keys = (key, focused_key_down, keys.0 == key && keys.2, keys.3);
     }
 
+    pub fn set_voice_keys(&self, ptt: u16, whisper: u16) {
+        *self.ptt.lock().expect("PTT lock") = (ptt, false, false, whisper);
+    }
     pub fn set_whisper(&self, down: bool) {
         self.ptt.lock().expect("PTT lock").2 = down;
     }
@@ -342,7 +345,7 @@ struct Worker {
     incoming: Option<tokio::sync::mpsc::Receiver<Voice>>,
     shared_route: Arc<Mutex<Arc<Route>>>,
     shared_status: Arc<Mutex<Status>>,
-    ptt: Arc<Mutex<(u16, bool, bool)>>,
+    ptt: Arc<Mutex<(u16, bool, bool, u16)>>,
     monitor_input: Arc<AtomicBool>,
     cues: Arc<CueBus>,
     input: Option<String>,
@@ -410,7 +413,7 @@ impl Worker {
         let mut next_desktop_check = Instant::now();
         let mut next_recovery = Instant::now();
         let mut desktop = true;
-        let mut ptt_key = 0;
+        let mut previous_keys = (0, 0);
         let mut gate = TransmitGate::default();
         let mut app_gate_until: Option<Instant> = None;
         let mut capture_enabled = false;
@@ -601,18 +604,18 @@ impl Worker {
                 }
             }
 
-            let (key, focused, whisper_focused) = *self.ptt.lock().expect("PTT lock");
+            let (key, focused, whisper_focused, whisper_code) = *self.ptt.lock().expect("PTT lock");
             let route_changed = last_route.epoch != route.epoch
                 || last_route.can_talk != route.can_talk
                 || last_route.whisper_ready != route.whisper_ready
-                || key != ptt_key;
+                || (key, whisper_code) != previous_keys;
             if route_changed {
                 gate = TransmitGate::default();
                 whisper.key = TransmitGate::default();
                 app_gate_until = None;
             }
             last_route = route.clone();
-            ptt_key = key;
+            previous_keys = (key, whisper_code);
             let pressed = desktop && key != 0 && key_pressed(key, focused);
             let available = desktop
                 && route.can_talk
@@ -624,7 +627,7 @@ impl Worker {
             let (send_direct, block_room) = whisper.update(
                 now,
                 available && mic_ok && route.whisper_ready,
-                desktop && key_pressed(whisper_key(key), whisper_focused),
+                desktop && whisper_code != 0 && key_pressed(whisper_code, whisper_focused),
             );
             let regular = gate.capture(
                 available && (mic_ok || app_ready) && !block_room,
@@ -968,9 +971,22 @@ fn split<T>(result: Result<T>) -> (Option<T>, Option<String>) {
     }
 }
 
+/// Low byte is the virtual key. Higher bits require Ctrl, Shift or Alt.
+/// Unmodified hold-to-talk bindings remain usable while running or crouching.
+#[cfg(windows)]
+pub fn shortcut_down(key: u16) -> bool {
+    let down = |vk: i32| unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0
+    };
+    key & 255 != 0
+        && down(i32::from(key & 255))
+        && [(0x100, 17), (0x200, 16), (0x400, 18)]
+            .into_iter()
+            .all(|(mask, vk)| key & mask == 0 || down(vk))
+}
 #[cfg(windows)]
 fn key_pressed(key: u16, _: bool) -> bool {
-    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(key)) < 0 }
+    shortcut_down(key)
 }
 
 #[cfg(not(windows))]

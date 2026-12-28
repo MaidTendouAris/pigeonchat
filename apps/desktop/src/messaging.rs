@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 use crate::scrolling::SmoothList as _;
 use crate::{
     view::{
@@ -43,10 +44,10 @@ impl Workspace {
     // Input validation is shown in the open form and never added to the notification history.
     pub(crate) fn form_error(&mut self, msg: String) {
         self.notice = Some(msg);
+        self.notice_since = Some(std::time::Instant::now());
     }
     pub(crate) fn inform(&mut self, msg: String) {
-        self.center.push(msg.clone());
-        self.notice = Some(msg);
+        self.form_error(msg);
     }
     pub(crate) fn text_room(&self) -> Option<i64> {
         self.selected.filter(|id| {
@@ -57,10 +58,7 @@ impl Workspace {
         })
     }
     pub(crate) fn can_search(&self) -> bool {
-        self.text_room().is_some()
-            && self.text_ready == self.text_room()
-            && self.tools().is_some()
-            && self.snapshot.as_ref().is_some_and(|s| s.chat.search)
+        self.text_room().is_some() && self.text_ready == self.text_room() && self.tools().is_some()
     }
     pub(crate) fn apply_retention(&mut self, state: TextState) {
         let keep = |id: i64| id >= state.oldest && id <= state.latest;
@@ -227,12 +225,22 @@ impl Workspace {
                     .is_empty()
                     .then(|| secondary(crate::i18n::tr("暂无系统消息"))),
             )
-            .children(self.center.entries.iter().map(|(at, body)| {
-                card()
-                    .gap_1()
-                    .child(secondary(local_time(*at)))
-                    .child(crate::i18n::system(body))
-            }))
+            .children(
+                self.center
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (at, body))| {
+                        card().gap_1().child(secondary(local_time(*at))).child(
+                            div()
+                                .id(("notice-body", idx))
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(crate::i18n::system(body))
+                                .aria_value(crate::i18n::system(body))
+                                .child(crate::i18n::system(body)),
+                        )
+                    }),
+            )
     }
     pub(crate) fn direct_view(&self, cx: &Context<Self>) -> Stateful<Div> {
         let state = self.snapshot.as_ref().unwrap();
@@ -467,7 +475,18 @@ impl Workspace {
     }
 
     pub(crate) fn emoji_picker(&self, cx: &Context<Self>) -> Div {
-        let mut picker = row().gap_1().flex_wrap().px_3().py_2();
+        let mut picker = row()
+            .gap_1()
+            .flex_wrap()
+            .px_3()
+            .py_2()
+            .mx_3()
+            .mb_1()
+            .rounded_lg()
+            .shadow_md()
+            .border_1()
+            .border_color(rgb(crate::view::LINE))
+            .bg(rgb(crate::view::PAPER));
         for (i,emoji) in "😀 😄 😂 🥹 😅 😎 😍 🤣 🤔 😭 😡 😴 🥳 😱 🙏 💪 👍 👎 👏 🤝 🫡 🫶 ❤️ 💔 🔥 ✨ 🎉 🚀 🎮 👀 ✅ ❌ 💯 🕊️ 🐱 🍻".split_whitespace().enumerate(){
             picker=picker.child(action(("emoji",i),emoji,Look::Ghost,cx,move|this,w,cx|{
                 this.fields.compose.update(cx,|input,cx|input.insert(emoji,w,cx));

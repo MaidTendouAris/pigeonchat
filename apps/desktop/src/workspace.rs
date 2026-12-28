@@ -146,6 +146,7 @@ pub struct Fields {
     pub preview_password: Entity<InputState>,
     pub new_server_password: Entity<InputState>,
     pub name: Entity<InputState>,
+    pub edit_post: Entity<TextareaState>,
     pub compose: Entity<TextareaState>,
     pub owner: Entity<InputState>,
     pub channel_name: Entity<InputState>,
@@ -168,6 +169,7 @@ pub struct Fields {
     pub filter: Entity<InputState>,
     pub backup: Entity<InputState>,
     pub password: Entity<InputState>,
+    pub confirm_password: Entity<InputState>,
 }
 
 #[derive(Clone)]
@@ -222,6 +224,7 @@ pub enum FollowUp {
     VoiceChange(Option<ChannelId>),
     Quiet,
     Silent,
+    Done(&'static str),
     Generic,
 }
 
@@ -255,6 +258,7 @@ pub struct Workspace {
     pub(crate) store: ProfileStore,
     pub profile: Profile,
     pub server_passwords: BTreeMap<String, String>,
+    pub(crate) inventory: Option<InviteInventory>,
     pub(crate) invite_batch: Option<(Vec<String>, i64)>,
     pub(crate) invite_request: Option<Uuid>,
     nickname: String,
@@ -294,12 +298,19 @@ pub struct Workspace {
     pub(crate) bulletin_rev: usize,
     pub sidebar: Entity<ResizableState>,
     pub channel_form: ChannelForm,
+    pub(crate) notice_since: Option<std::time::Instant>,
+    pub(crate) connect_error: Option<String>,
+    pub(crate) bookmark_error: Option<String>,
+    pub(crate) backup_error: Option<String>,
+    pub(crate) invite_retry: Option<String>,
+    pub(crate) invite_focus: bool,
     pub notice: Option<String>,
     pub(crate) center: crate::messaging::Center,
     pub(crate) emoji: bool,
     pub(crate) mentions: crate::mentions::Picker,
     pub(crate) chat_edit: Option<ChatPolicy>,
     pub(crate) read_pending: Option<(i64, i64, std::time::Instant)>,
+    pub(crate) editing_post: Option<(ChannelId, i64)>,
     pub(crate) text_ready: Option<i64>,
     pub(crate) text_loading: Option<(ChannelId, Uuid)>,
     pub(crate) text_error: Option<String>,
@@ -343,6 +354,8 @@ pub struct Workspace {
     pub network: Option<NetworkStats>,
     pub member_info: HashMap<MemberId, (MemberConnectionInfo, std::time::Instant)>,
     pub recording: bool,
+    pub(crate) recording_slot: usize,
+    shortcut_held: [bool; 2],
     pub tree_focus: FocusHandle,
     pub record_focus: FocusHandle,
     pub root_focus: FocusHandle,
@@ -418,6 +431,7 @@ impl Workspace {
                 &profile.name,
                 false,
             ),
+            edit_post: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5)),
             compose: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 4)
@@ -488,6 +502,7 @@ impl Workspace {
                 "",
                 false,
             ),
+            confirm_password: field(window, cx, crate::i18n::tr("再次输入备份口令"), "", true),
             password: field(window, cx, crate::i18n::tr("至少 12 个字符"), "", true),
         };
         for input in [&fields.file_filter, &fields.file_author] {
@@ -503,6 +518,32 @@ impl Workspace {
             #[cfg(windows)]
             overlay.options.scale,
         );
+        for input in [&fields.backup, &fields.password, &fields.confirm_password] {
+            cx.subscribe(input, |ws, _, ev, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.backup_error = None;
+                    ws.confirm = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        for input in [
+            &fields.address,
+            &fields.name,
+            &fields.connect_password,
+            &fields.connect_invite,
+            &fields.port,
+            &fields.preview_invite,
+            &fields.preview_password,
+        ] {
+            cx.subscribe(input, |ws, _, ev, cx| {
+                if matches!(ev, InputEvent::Change) && ws.connect_error.take().is_some() {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let sidebar = cx.new(|_| ResizableState::default());
         cx.subscribe(&sidebar, |this, sidebar, _: &ResizablePanelEvent, cx| {
             if let Some(width) = sidebar.read(cx).sizes().first() {
@@ -524,6 +565,10 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_window_appearance(window, |this, _, cx| {
+            crate::appearance::apply(this.profile.preferences.appearance, cx)
+        })
+        .detach();
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_close
@@ -536,6 +581,11 @@ impl Workspace {
                         return false;
                     }
                     if this.should_hide_on_close() && this.hide_to_tray(window, cx) {
+                        #[cfg(windows)]
+                        if !this.profile.preferences.tray_hint_seen && this.tray.remind() {
+                            this.profile.preferences.tray_hint_seen = true;
+                            this.persist();
+                        }
                         return false;
                     }
                     true
@@ -712,6 +762,14 @@ impl Workspace {
             std::future::ready(())
         })
         .detach();
+        let ptt = profile.ptt_key.unwrap_or(DEFAULT_PTT);
+        audio.set_voice_keys(
+            ptt,
+            profile
+                .preferences
+                .whisper_key
+                .unwrap_or_else(|| pigeon_audio::whisper_key(ptt)),
+        );
         let tray = crate::tray::Tray::new(window, crate::i18n::english());
         cx.spawn_in(window, async move |weak, cx| {
             let mut interval = 12;
@@ -737,6 +795,10 @@ impl Workspace {
                             this.link.as_ref().is_some_and(|l| !l.events.is_empty());
                         let previous = control_waiting.then(|| this.chat_key()).flatten();
                         let default_nickname = control_waiting.then(|| this.profile.name.clone());
+                        #[cfg(windows)]
+                        if this.poll_shortcuts() {
+                            cx.notify();
+                        }
                         let window_active = !this.hidden_to_tray && window.is_window_active();
                         #[cfg(windows)]
                         this.overlay.prepare(
@@ -753,6 +815,9 @@ impl Workspace {
                         let refocused = !this.focused && window_active;
                         this.focused = window_active;
                         let changed = this.poll(control_waiting) || refocused;
+                        if this.invite_focus {
+                            this.restore_rejected_invite(window, cx);
+                        }
                         this.flush_subwindow_closes(cx);
                         this.acknowledge_visible();
                         this.preview_saved(window, cx);
@@ -805,6 +870,7 @@ impl Workspace {
             profile,
             server_passwords,
             invite_batch: None,
+            inventory: None,
             invite_request: None,
             identity,
             audio,
@@ -842,12 +908,19 @@ impl Workspace {
             sidebar,
             channel_form: ChannelForm::default(),
             center: crate::messaging::Center::new(password_load_notice.clone()),
+            notice_since: None,
+            connect_error: None,
+            bookmark_error: None,
+            backup_error: None,
+            invite_retry: None,
+            invite_focus: false,
             notice: password_load_notice,
             emoji: false,
             mentions: Default::default(),
             chat_edit: None,
             read_pending: None,
             text_ready: None,
+            editing_post: None,
             text_loading: None,
             text_error: None,
             join_error: None,
@@ -889,6 +962,8 @@ impl Workspace {
             network: None,
             member_info: HashMap::new(),
             recording: false,
+            recording_slot: 0,
+            shortcut_held: [false; 2],
             tree_focus: cx.focus_handle(),
             record_focus: cx.focus_handle(),
             root_focus,
@@ -907,6 +982,13 @@ impl Workspace {
             self.panel == Panel::Settings && self.settings_page == SettingsPage::Input,
         );
         let mut changed = self.poll_cache();
+        if self
+            .notice_since
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.notice_since = None;
+            changed |= self.notice.take().is_some();
+        }
         if self.tools().is_some_and(|t| !t.offline.is_empty()) {
             let minute = chrono::Utc::now().timestamp().div_euclid(60);
             if minute != self.last_seen_minute {
@@ -1109,7 +1191,13 @@ impl Workspace {
                 self.link = None;
             }
             LinkEvent::Closed(reason) => {
-                self.dial.invite = None;
+                self.invite_focus = reason.contains("邀请码");
+                self.invite_retry = if self.invite_focus {
+                    self.dial.invite.take()
+                } else {
+                    self.dial.invite = None;
+                    None
+                };
                 if self.snapshot.is_some() {
                     self.play_presence(Presence::ServerLeft, true);
                 }
@@ -1131,8 +1219,10 @@ impl Workspace {
                     }
                 }
                 let detail = crate::i18n::system(&reason);
-                self.center
-                    .push(localized!("连接关闭 · {detail}", "Disconnected · {detail}"));
+                if self.snapshot.is_some() || matches!(self.connection, Connection::Retry(_)) {
+                    self.center
+                        .push(localized!("连接关闭 · {detail}", "Disconnected · {detail}"));
+                }
                 self.connection = Connection::Failed(reason);
                 self.link = None;
                 self.reset_network_view();
@@ -1271,6 +1361,7 @@ impl Workspace {
             .collect();
         self.prune_cache(&state.unread);
         self.messages.retain(|room, _| available.contains(room));
+        self.editing_post = self.editing_post.filter(|(c, _)| available.contains(c));
         self.voice_notices
             .retain(|notice| available.contains(&notice.channel));
         for status in &state.unread {
@@ -1283,12 +1374,24 @@ impl Workspace {
         {
             self.cache.close_room();
             self.text_ready = None;
+            self.editing_post = None;
             self.text_loading = None;
             self.text_error = None;
             self.read_pending = None;
             self.search = Default::default();
         }
-        if !state.chat.search {
+        self.search.results.retain(|msg| {
+            state
+                .channels
+                .iter()
+                .any(|c| c.channel.id == msg.channel && c.can_join && c.channel.text_only)
+        });
+        if !state.chat.search
+            && matches!(
+                self.search.scope,
+                SearchScope::Server | SearchScope::Channel
+            )
+        {
             self.search = Default::default();
         }
         if !state.chat.voice {
@@ -1374,6 +1477,7 @@ impl Workspace {
             .any(|m| m.id == state.me && m.role >= Role::Admin)
         {
             self.invite_batch = None;
+            self.inventory = None;
             self.invite_request = None;
         }
         self.snapshot = Some(state);
@@ -1502,6 +1606,7 @@ impl Workspace {
                         .all(|c| c.len() == 16 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
                 {
                     self.invite_batch = Some((codes, expires_at));
+                    self.request(Command::ListInvites { before: None }, Some(FollowUp::Quiet));
                     self.invite_request = None;
                 }
             }
@@ -1548,6 +1653,7 @@ impl Workspace {
             ServerFrame::Files { event } => self.file_event(*event),
             ServerFrame::Snapshot { state } => self.update_snapshot(state),
             ServerFrame::SearchResults {
+                scope,
                 channel,
                 query,
                 before,
@@ -1555,6 +1661,7 @@ impl Workspace {
                 more,
             } => {
                 if self.text_room() == Some(channel)
+                    && self.search.scope == scope
                     && self.search.query == query
                     && self.search.before == before
                     && self.search.busy
@@ -1672,7 +1779,10 @@ impl Workspace {
                     log.pop_first();
                 }
                 if let Some(msg) = voice_to_cache {
-                    self.save_voice_entry(room, crate::cache::VoiceLogEntry::Message(msg));
+                    self.save_voice_entry(
+                        room,
+                        crate::cache::VoiceLogEntry::Message(Box::new(msg)),
+                    );
                 }
                 if mention {
                     if is_text_channel {
@@ -1689,6 +1799,46 @@ impl Workspace {
                     self.receive_post(client_id, confirmed);
                 }
             }
+            ServerFrame::MessageChanged { message } => {
+                let mut updated = Vec::new();
+                if let Some(log) = self.messages.get_mut(&message.channel) {
+                    if self.editing_post == Some((message.channel, message.id))
+                        && log
+                            .get(&message.id)
+                            .is_some_and(|old| old.text != message.text)
+                    {
+                        self.editing_post = None;
+                    }
+                    for msg in log.values_mut() {
+                        if msg.id == message.id {
+                            *msg = message.clone();
+                        } else if let Some(reply) = msg.reply.as_mut()
+                            && reply.id == message.id
+                        {
+                            reply.excerpt = message_excerpt(&message.text, 120);
+                        } else {
+                            continue;
+                        }
+                        updated.push(msg.clone());
+                    }
+                }
+                if self.text_ready == Some(message.channel) {
+                    self.save_posts(&updated);
+                }
+                for result in &mut self.search.results {
+                    if result.id == message.id && result.channel == message.channel {
+                        *result = message.clone();
+                    }
+                }
+                if self.search.scope == SearchScope::Pins {
+                    self.search.results.retain(|m| m.state.pinned);
+                }
+            }
+            ServerFrame::InviteInventory { inventory } => {
+                if self.admin() {
+                    self.inventory = Some(inventory)
+                }
+            }
             ServerFrame::MessageRecalled {
                 channel,
                 message_id,
@@ -1699,7 +1849,11 @@ impl Workspace {
                     if let Some(msg) = log.get_mut(&message_id) {
                         msg.text.clear();
                         msg.recalled = true;
+                        if self.editing_post == Some((channel, message_id)) {
+                            self.editing_post = None;
+                        }
                         msg.recalled_by_admin = by_admin;
+                        msg.state = Default::default();
                         updated.push(msg.clone());
                     }
                     for msg in log.values_mut() {
@@ -1819,8 +1973,8 @@ impl Workspace {
                     }
                 } else if let Some(pending) = self.pending.get_mut(&id) {
                     if let Some(error) = error {
-                        self.center.push(error.clone());
-                        pending.error = Some(error);
+                        pending.error = Some(error.clone());
+                        self.inform(error);
                     } else if let Some(pending) = self.pending.remove(&id)
                         && pending.offline
                         && let Some(peer) = pending.direct
@@ -2011,16 +2165,27 @@ impl Workspace {
                                         }
                                     }
                                 } else {
-                                    self.inform(crate::i18n::tr("操作已完成").into());
+                                    self.inform(crate::i18n::tr("服务器密码已更新").into());
                                 }
                                 return;
                             }
-                            FollowUp::Generic => {}
+                            FollowUp::Done(message) => {
+                                self.inform(message.into());
+                                return;
+                            }
+                            FollowUp::Generic => return,
                             FollowUp::Quiet | FollowUp::OpenText | FollowUp::VoiceChange(_) => {
                                 return;
                             }
                         }
-                        self.inform(crate::i18n::tr("操作已完成").into());
+                        self.inform(
+                            match action {
+                                FollowUp::SaveChannel => crate::i18n::tr("频道已保存"),
+                                FollowUp::DeleteChannel => crate::i18n::tr("频道已删除"),
+                                _ => crate::i18n::tr("成员设置已更新"),
+                            }
+                            .into(),
+                        );
                     }
                 }
             }
@@ -2142,6 +2307,10 @@ impl Workspace {
     }
 
     pub(crate) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        if !self.tray.ready() {
+            return false;
+        }
         if !crate::tray::hide_window(window) {
             return false;
         }
@@ -2360,6 +2529,7 @@ impl Workspace {
         self.files = Default::default();
         self.chat_edit = None;
         self.text_ready = None;
+        self.editing_post = None;
         self.text_loading = None;
         self.text_error = None;
         self.join_error = None;
@@ -2376,6 +2546,7 @@ impl Workspace {
         self.highlight_message = None;
         self.snapshot = None;
         self.invite_batch = None;
+        self.inventory = None;
         self.invite_request = None;
         self.mentions.clear();
         self.network = None;
@@ -2400,7 +2571,32 @@ impl Workspace {
         }
     }
 
+    fn restore_rejected_invite(&mut self, window: &mut Window, cx: &mut App) {
+        self.invite_focus = false;
+        let value = self.invite_retry.take();
+        let field = match &self.panel {
+            Panel::ServerPreview(target) if target == &self.profile.address => {
+                &self.fields.preview_invite
+            }
+            Panel::Connections | Panel::Chat
+                if self
+                    .join_address(cx)
+                    .is_ok_and(|a| a == self.profile.address) =>
+            {
+                &self.fields.connect_invite
+            }
+            _ => return,
+        };
+        if let Some(value) = value {
+            set(field, &value, window, cx);
+        }
+        field.read(cx).focus_handle(cx).focus(window, cx);
+    }
     pub fn connect_fields(&mut self, window: &mut Window, cx: &mut App) {
+        if self.is_attempting_connection() || self.snapshot.is_some() || self.backup_busy {
+            return;
+        }
+        self.connect_error = None;
         let address = match self.join_address(cx) {
             Ok(address) => address,
             Err(message) => {
@@ -2411,14 +2607,22 @@ impl Workspace {
                     &self.fields.address
                 };
                 field.read(cx).focus_handle(cx).focus(window, cx);
-                self.inform(message.into());
+                self.connect_error = Some(message.into());
                 return;
             }
         };
         let name = self.fields.name.read(cx).value().to_string();
         if name.trim().is_empty() {
             self.fields.name.read(cx).focus_handle(cx).focus(window, cx);
-            self.inform(crate::i18n::tr("填写你的昵称").into());
+            self.connect_error = Some(crate::i18n::tr("填写你的昵称").into());
+            return;
+        }
+        if name.trim().chars().count() > MAX_NAME || name.trim().chars().any(char::is_control) {
+            self.connect_error = Some(crate::i18n::tr("昵称长度须为 1–32 字").into());
+            self.fields.name.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        if !self.valid_invite(false, window, cx) {
             return;
         }
         let default_channel = self
@@ -2458,6 +2662,15 @@ impl Workspace {
         cx: &mut App,
     ) {
         if self.snapshot.is_some() || self.backup_busy {
+            return;
+        }
+        if self.is_attempting_connection() && self.profile.address == bookmark.address {
+            return;
+        }
+        self.connect_error = None;
+        if matches!(&self.panel, Panel::ServerPreview(a) if a==&bookmark.address)
+            && !self.valid_invite(true, window, cx)
+        {
             return;
         }
         let default_name = self.fields.name.read(cx).value();
@@ -3774,6 +3987,7 @@ impl Workspace {
         if previous == next {
             return;
         }
+        self.editing_post = None;
         if let Some(previous) = previous {
             self.drafts
                 .insert(previous, self.fields.compose.read(cx).value().to_string());
@@ -3851,6 +4065,33 @@ impl Workspace {
             .focus(window, cx);
     }
 
+    pub(crate) fn edit_post(&mut self, channel: i64, id: i64, window: &mut Window, cx: &mut App) {
+        if let Some(msg) = self.messages.get(&channel).and_then(|log| log.get(&id))
+            && !msg.recalled
+        {
+            self.editing_post = Some((channel, id));
+            self.fields.edit_post.update(cx, |input, cx| {
+                input.set_value(msg.text.clone(), window, cx)
+            });
+            self.fields
+                .edit_post
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+    pub(crate) fn change_post(&mut self, channel: i64, message_id: i64, change: MessageChange) {
+        if self.text_room() == Some(channel) && self.text_ready == Some(channel) {
+            self.request(
+                Command::ChangeMessage {
+                    channel,
+                    message_id,
+                    change,
+                },
+                Some(FollowUp::Quiet),
+            );
+        }
+    }
     pub fn can_recall_message(&self, channel: ChannelId, message: &Message) -> bool {
         if message.recalled || self.text_room() != Some(channel) || self.text_ready != Some(channel)
         {
@@ -3904,7 +4145,13 @@ impl Workspace {
         cx: &mut App,
     ) {
         if let Some(text) = self.recalled_drafts.get(&(channel, message_id)).cloned() {
-            self.set_compose(&text, window, cx);
+            let draft = self.fields.compose.read(cx).value();
+            let combined = if draft.is_empty() {
+                text
+            } else {
+                format!("{draft}\n{text}")
+            };
+            self.set_compose(&combined, window, cx);
             self.fields
                 .compose
                 .read(cx)
@@ -3918,7 +4165,7 @@ impl Workspace {
             return;
         };
         let Some(target) = log.get(&message_id) else {
-            self.notice = Some(crate::i18n::tr("原消息不在当前已加载的记录中").into());
+            self.inform(crate::i18n::tr("原消息不在当前已加载的记录中").into());
             return;
         };
         self.highlight_rev += 1;
@@ -4180,39 +4427,99 @@ impl Workspace {
         self.profile.ptt_key.unwrap_or(DEFAULT_PTT)
     }
 
+    pub(crate) fn bindings(&self) -> [u16; 4] {
+        let p = &self.profile.preferences;
+        [
+            self.key(),
+            p.whisper_key
+                .unwrap_or_else(|| pigeon_audio::whisper_key(self.key())),
+            p.mic_key,
+            p.deafen_key,
+        ]
+    }
+    pub(crate) fn bind_voice(&mut self, slot: usize, key: u16) {
+        let mut keys = self.bindings();
+        if key != 0
+            && keys.iter().enumerate().any(|(i, k)| {
+                i != slot && *k != 0 && (*k == key || (i < 2 || slot < 2) && *k & 255 == key & 255)
+            })
+        {
+            self.inform(crate::i18n::tr("该快捷键与其他语音操作冲突").into());
+            return;
+        }
+        keys[slot] = key;
+        self.profile.ptt_key = Some(keys[0]);
+        let p = &mut self.profile.preferences;
+        p.whisper_key = Some(keys[1]);
+        p.mic_key = keys[2];
+        p.deafen_key = keys[3];
+        self.recording = false;
+        self.audio.set_voice_keys(keys[0], keys[1]);
+        self.shortcut_held = [true; 2];
+        self.refresh_audio();
+        self.persist();
+    }
+    #[cfg(windows)]
+    fn poll_shortcuts(&mut self) -> bool {
+        if self.recording {
+            if let Some(key) = [5, 6, 20]
+                .into_iter()
+                .find(|k| pigeon_audio::shortcut_down(*k))
+            {
+                self.bind_voice(self.recording_slot, key);
+                return true;
+            }
+            return false;
+        }
+        let [_, _, mic, deafen] = self.bindings();
+        let pressed = [mic, deafen].map(pigeon_audio::shortcut_down);
+        let previous = std::mem::replace(&mut self.shortcut_held, pressed);
+        if pressed[0] && !previous[0] {
+            self.toggle_mic();
+        }
+        if pressed[1] && !previous[1] {
+            self.deafened = !self.deafened;
+            self.audio_flags();
+        }
+        pressed != previous
+    }
     pub fn handle_key(&mut self, stroke: &Keystroke, down: bool) {
-        let code = key_code(&stroke.key);
         if self.recording && down {
             if stroke.key == "escape" {
                 self.recording = false;
                 self.refresh_audio();
-            } else if !stroke.modifiers.control
-                && !stroke.modifiers.alt
-                && !stroke.modifiers.platform
-                && !stroke.modifiers.shift
-                && let Some(code) = code
-            {
-                self.recording = false;
-                self.profile.ptt_key = Some(code);
-                self.audio.set_ptt(code, false);
-                self.refresh_audio();
-                self.persist();
+            } else if let Some(key) = shortcut_code(stroke) {
+                self.bind_voice(self.recording_slot, key);
             }
-        } else if code == Some(self.key()) {
-            self.audio.set_ptt(self.key(), down);
-        } else if code == Some(pigeon_audio::whisper_key(self.key())) {
+            return;
+        }
+        let Some(key) = shortcut_code(stroke) else {
+            return;
+        };
+        let [ptt, whisper, mic, deafen] = self.bindings();
+        if down && key == mic {
+            self.toggle_mic();
+        } else if down && key == deafen {
+            self.deafened = !self.deafened;
+            self.audio_flags();
+        } else if key == ptt || (!down && (key & 255) == (ptt & 255)) {
+            self.audio.set_ptt(ptt, down);
+        } else if key == whisper || (!down && (key & 255) == (whisper & 255)) {
             self.audio.set_whisper(down);
         }
     }
-
-    pub fn reset_ptt(&mut self) {
+    pub(crate) fn reset_hotkeys(&mut self) {
         self.recording = false;
         self.profile.ptt_key = None;
-        self.audio.set_ptt(DEFAULT_PTT, false);
+        let p = &mut self.profile.preferences;
+        p.whisper_key = None;
+        p.mic_key = 0x34d;
+        p.deafen_key = 0x344;
+        self.audio
+            .set_voice_keys(DEFAULT_PTT, pigeon_audio::whisper_key(DEFAULT_PTT));
         self.refresh_audio();
         self.persist();
     }
-
     pub fn edit_room(
         &mut self,
         id: Option<ChannelId>,
@@ -4368,10 +4675,35 @@ impl Workspace {
         if self.backup_busy || (import && self.link.is_some()) {
             return;
         }
+        self.backup_error = None;
         let path = PathBuf::from(self.fields.backup.read(cx).value().trim());
         let password = self.fields.password.read(cx).value().to_string();
         if path.as_os_str().is_empty() || password.is_empty() {
-            self.inform(crate::i18n::tr("请填写备份路径及口令").into());
+            self.backup_error = Some(crate::i18n::tr("请填写备份路径及口令").into());
+            let input = if path.as_os_str().is_empty() {
+                &self.fields.backup
+            } else {
+                &self.fields.password
+            };
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        if !import && password.chars().count() < 12 {
+            self.backup_error = Some(crate::i18n::tr("口令至少需要 12 个字符").into());
+            self.fields
+                .password
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            return;
+        }
+        if !import && password != self.fields.confirm_password.read(cx).value().as_str() {
+            self.backup_error = Some(crate::i18n::tr("两次输入的备份口令不一致").into());
+            self.fields
+                .confirm_password
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
             return;
         }
         if import && self.confirm.as_deref() != Some("import") {
@@ -4382,7 +4714,7 @@ impl Workspace {
         self.confirm = None;
         self.notice = None;
         self.backup_busy = true;
-        set(&self.fields.password, "", window, cx);
+        self.clear_backup_secrets(window, cx);
         let (sender, receiver) = mpsc::channel();
         self.backup_result = Some(receiver);
         let store = self.store.clone();
@@ -4465,14 +4797,47 @@ pub(crate) fn field(
 }
 
 pub fn key_name(code: u16) -> String {
-    match code {
-        0x70..=0x7b => format!("F{}", code - 0x6f),
-        0x30..=0x39 | 0x41..=0x5a => char::from_u32(code as u32).unwrap_or('?').to_string(),
-        _ => "F8".into(),
+    let label = match code & 255 {
+        5 => "Mouse4".into(),
+        6 => "Mouse5".into(),
+        16 => "Shift".into(),
+        17 => "Ctrl".into(),
+        18 => "Alt".into(),
+        20 => "CapsLock".into(),
+        32 => "Space".into(),
+        192 => "` / ~".into(),
+        k @ 0x70..=0x7b => format!("F{}", k - 0x6f),
+        k @ (0x30..=0x39 | 0x41..=0x5a) => char::from_u32(k as u32).unwrap().to_string(),
+        _ => return crate::i18n::tr("已禁用").into(),
+    };
+    let mut parts = Vec::new();
+    for (flag, name) in [(0x100, "Ctrl"), (0x200, "Shift"), (0x400, "Alt")] {
+        if code & flag != 0 {
+            parts.push(name);
+        }
     }
+    parts.push(&label);
+    parts.join(" + ")
 }
-
+fn shortcut_code(stroke: &Keystroke) -> Option<u16> {
+    let m = stroke.modifiers;
+    if m.platform {
+        return None;
+    }
+    Some(
+        key_code(&stroke.key)?
+            | u16::from(m.control) << 8
+            | u16::from(m.shift) << 9
+            | u16::from(m.alt) << 10,
+    )
+}
 fn key_code(key: &str) -> Option<u16> {
+    match key {
+        "`" | "~" | "backquote" => return Some(192),
+        "space" => return Some(32),
+        "capslock" => return Some(20),
+        _ => {}
+    }
     if let Some(number) = key
         .strip_prefix('f')
         .and_then(|value| value.parse::<u16>().ok())

@@ -1,3 +1,5 @@
+use crate::appearance::rgb;
+use crate::i18n::tr;
 mod access;
 use super::{SubWindow, sub_input, win_action};
 use crate::{
@@ -28,7 +30,11 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct NumericInputs {
     session_limit: Option<(u32, Entity<InputState>)>,
+    profile: Option<[Entity<InputState>; 3]>,
+    confirm_invite: bool,
+    revoke: Option<String>,
     invite_fields: Option<(Entity<InputState>, Entity<InputState>)>,
+    code_offset: usize,
     invite_notice: Option<String>,
     pub(super) chat_fields: HashMap<&'static str, Entity<InputState>>,
     pub(super) file_fields: HashMap<&'static str, Entity<InputState>>,
@@ -572,6 +578,15 @@ impl SubWindow {
                 )
             });
         }
+        if self.numeric.profile.is_none()
+            && let Some(state) = self.workspace.read(cx).snapshot.clone()
+        {
+            self.numeric.profile = Some([
+                sub_input(window, cx, tr("服务器名称"), &state.server, false),
+                sub_input(window, cx, "🎮", &state.profile.icon, false),
+                sub_input(window, cx, tr("欢迎语"), &state.profile.welcome, false),
+            ]);
+        }
         if self.numeric.invite_fields.is_none() {
             self.numeric.invite_fields = Some((
                 sub_input(window, cx, "1–500", "1", false),
@@ -591,7 +606,17 @@ impl SubWindow {
         // 1. Lazily create & subscribe chat limit inputs.
         if self.numeric.chat_fields.is_empty() {
             let effective = edit_chat.or(live_chat).unwrap_or_default();
-            for &spec in CHAT_LIMIT_SPECS {
+            let days = self
+                .workspace
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .map_or(90, |s| s.history_days.clamp(1, 90));
+            for &mut_spec in CHAT_LIMIT_SPECS {
+                let mut spec = mut_spec;
+                if spec.key == "days" {
+                    spec.max = days;
+                }
                 let placeholder = format!("{}–{}", spec.min, spec.max);
                 let initial = read_chat_u16(effective, spec.key).to_string();
                 let input = sub_input(window, cx, &placeholder, &initial, false);
@@ -1087,6 +1112,7 @@ impl SubWindow {
                         |(idx, (section, label, sym, indicator))| {
                             let active = self.server_section == section;
                             Button::new(("srv-nav", idx))
+                                .accessibility_label(label)
                                 .custom(ButtonCustomVariant::new(cx))
                                 .p_0()
                                 .w_full()
@@ -1127,6 +1153,18 @@ impl SubWindow {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.server_section = section;
+                                    this.numeric.invite_notice = None;
+                                    this.numeric.confirm_invite = false;
+                                    this.numeric.revoke = None;
+                                    this.update_ws(cx, |ws, _| {
+                                        ws.notice = None;
+                                        if section == ServerSection::Access && ws.admin() {
+                                            ws.request(
+                                                Command::ListInvites { before: None },
+                                                Some(FollowUp::Quiet),
+                                            );
+                                        }
+                                    });
                                     if section == ServerSection::Files {
                                         this.update_ws(cx, |ws, _| {
                                             if ws.files.policy.is_some() {
@@ -1332,6 +1370,10 @@ impl SubWindow {
                             .child(secondary(crate::i18n::tr("服务器证书指纹")))
                             .child(
                                 div()
+                                    .id("server-certificate-text")
+                                    .role(gpui_kit::Role::Label)
+                                    .aria_label(format!("{} {pin}", tr("服务器证书指纹")))
+                                    .aria_value(pin.clone())
                                     .font_family("Consolas")
                                     .text_size(px(12.))
                                     .truncate()
@@ -1630,7 +1672,7 @@ impl SubWindow {
                     "默认 64 人，可设为 1–2147483647。调低后不会断开现有连接，实际容量取决于带宽和硬件。"
                 )))
                 .child(row().gap_2()
-                    .child(div().flex_1().child(Input::new(input).id("server-max-sessions")))
+                    .child(div().flex_1().child(Input::new(input).aria_label(tr("服务器人数上限")).id("server-max-sessions")))
                     .child(win_action("save-max-sessions", crate::i18n::tr("保存人数上限"),
                         Look::Primary, cx, move |this, _, cx| {
                             let raw = edit.read(cx).value().to_string();
@@ -1638,6 +1680,59 @@ impl SubWindow {
                         }))));
         }
 
+        if owner && let Some([name, icon, welcome]) = self.numeric.profile.as_ref() {
+            let fields = [name.clone(), icon.clone(), welcome.clone()];
+            page = page.child(
+                card()
+                    .gap_3()
+                    .child(section_title(IconName::Info, tr("服务器资料")))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                field_view(
+                                    tr("服务器名称"),
+                                    Input::new(name).aria_label(tr("服务器名称")),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                field_view(
+                                    tr("图标（文字或表情）"),
+                                    Input::new(icon).aria_label(tr("图标（文字或表情）")),
+                                )
+                                .w(px(160.)),
+                            ),
+                    )
+                    .child(field_view(
+                        tr("欢迎语"),
+                        Input::new(welcome).aria_label(tr("欢迎语")),
+                    ))
+                    .child(row().child(win_action(
+                        "save-profile",
+                        tr("保存服务器资料"),
+                        Look::Primary,
+                        cx,
+                        move |this, _, cx| {
+                            let [name, icon, welcome] = fields
+                                .each_ref()
+                                .map(|f| f.read(cx).value().trim().to_owned());
+                            this.update_ws(cx, |ws, _| {
+                                ws.request(
+                                    Command::SetServerProfile {
+                                        profile: pigeon_protocol::ServerProfile {
+                                            name,
+                                            icon,
+                                            welcome,
+                                        },
+                                    },
+                                    Some(FollowUp::Done(tr("服务器资料已更新"))),
+                                )
+                            });
+                        },
+                    ))),
+            );
+        }
         page
     }
 
@@ -1712,8 +1807,9 @@ impl SubWindow {
                     )
                     .child(
                         Switch::new(("chat-toggle", i))
+                            .accessibility_label(title)
                             .checked(checked)
-                            .disabled(!owner || (i == 4 && state.history_days == 0))
+                            .disabled(!owner || ((i == 4 || i == 0) && state.history_days == 0))
                             .on_click(move |&next, _, cx| {
                                 ws_ent.update(cx, |ws, cx| {
                                     let p = ws.chat_edit.get_or_insert(policy);
@@ -1738,6 +1834,10 @@ impl SubWindow {
         ));
 
         for &spec in CHAT_LIMIT_SPECS {
+            let mut spec = spec;
+            if spec.key == "days" {
+                spec.max = state.history_days.clamp(1, 90);
+            }
             let value = read_chat_u16(policy, spec.key);
             let label = crate::i18n::tr(spec.label);
             let unit = display_unit(spec.unit);
@@ -1755,6 +1855,8 @@ impl SubWindow {
                     .child(
                         div().w(px(108.)).child(
                             Input::new(input)
+                                .aria_label(label)
+                                .disabled(spec.key == "days" && state.history_days == 0)
                                 .id(SharedString::from(format!("chat-input-{}", spec.key)))
                                 .small(),
                         ),
@@ -1887,7 +1989,7 @@ impl SubWindow {
                                             ws.confirm = None;
                                             ws.request(
                                                 Command::ConfigureChat { policy },
-                                                Some(FollowUp::Generic),
+                                                Some(FollowUp::Done(tr("消息策略已保存"))),
                                             );
                                             ws.chat_edit = None;
                                         });
@@ -1977,6 +2079,7 @@ impl SubWindow {
                                 },
                             )
                             .small()
+                            .disabled(!live_policy.enabled)
                         }))
                         .children(owner.then(|| {
                             win_action(
@@ -1994,6 +2097,7 @@ impl SubWindow {
                                 },
                             )
                             .small()
+                            .disabled(!live_policy.enabled)
                         }))
                 })),
         );
@@ -2652,6 +2756,7 @@ impl SubWindow {
                 )
                 .child(
                     Switch::new("existing-tasks")
+                        .accessibility_label(tr("调小上限时允许进行中的任务完成"))
                         .checked(ws.files.finish_existing)
                         .on_click(move |&next, _, cx| {
                             ws_finish.update(cx, |ws, cx| {
@@ -3255,6 +3360,7 @@ impl SubWindow {
             )
             .child(
                 Switch::new(id)
+                    .accessibility_label(title)
                     .checked(checked)
                     .on_click(move |&next, _, cx| {
                         ws.update(cx, |ws, cx| {
@@ -3285,6 +3391,7 @@ impl SubWindow {
                 .child(
                     div().w(px(108.)).child(
                         Input::new(input)
+                            .aria_label(label)
                             .id(SharedString::from(format!("lim-input-{key}")))
                             .small(),
                     ),

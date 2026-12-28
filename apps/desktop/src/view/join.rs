@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::rgb;
 use crate::i18n::tr;
 
 fn welcome_banner(title: &'static str, compact: bool) -> Div {
@@ -161,21 +162,49 @@ impl Workspace {
             .child(div().flex_1())
     }
 
+    pub(super) fn invite_input(&self, preview: bool, disabled: bool, cx: &Context<Self>) -> Input {
+        let field = if preview {
+            &self.fields.preview_invite
+        } else {
+            &self.fields.connect_invite
+        };
+        let masked = field.read(cx).presentation().is_masked();
+        let label = if masked {
+            tr("显示邀请码")
+        } else {
+            tr("隐藏邀请码")
+        };
+        Input::new(field)
+            .aria_label(self.invite_label())
+            .disabled(disabled)
+            .suffix(
+                action(
+                    "invite-reveal",
+                    label,
+                    Look::Ghost,
+                    cx,
+                    move |this, w, cx| {
+                        let f = if preview {
+                            &this.fields.preview_invite
+                        } else {
+                            &this.fields.connect_invite
+                        };
+                        f.update(cx, |input, cx| input.toggle_masked(w, cx));
+                    },
+                )
+                .small()
+                .disabled(disabled),
+            )
+    }
     fn join_form(&self, compact: bool, cx: &Context<Self>) -> Div {
-        let disabled = self.backup_busy;
+        let disabled = self.backup_busy || self.is_attempting_connection();
         let saved = self
             .join_address(cx)
             .ok()
             .filter(|addr| self.has_saved_password(addr));
         let entering_password = !self.fields.connect_password.read(cx).value().is_empty();
-        let invite = field_view(
-            tr("邀请码（可选）"),
-            Input::new(&self.fields.connect_invite)
-                .aria_label(tr("邀请码（可选）"))
-                .mask_toggle()
-                .disabled(disabled),
-        )
-        .min_w_0();
+        let invite =
+            field_view(self.invite_label(), self.invite_input(false, disabled, cx)).min_w_0();
         let password = field_view(
             tr("服务器密码（可选）"),
             Input::new(&self.fields.connect_password)
@@ -191,7 +220,7 @@ impl Workspace {
                 Input::new(&self.fields.address)
                     .aria_label(tr("服务器地址"))
                     .prefix(icon(IconName::Network, DIM, 16.))
-                    .cleanable(true)
+                    .cleanable(false)
                     .disabled(disabled),
             ))
             .child(field_view(
@@ -241,13 +270,18 @@ impl Workspace {
                 ))
             })
             .child(self.advanced_port(cx))
+            .children(self.connect_error.clone().map(form_error))
             .child(
                 row()
                     .gap_2()
                     .child(
                         action(
                             "connect",
-                            tr("连接服务器"),
+                            if self.is_attempting_connection() {
+                                tr("连接中…")
+                            } else {
+                                tr("连接服务器")
+                            },
                             Look::Primary,
                             cx,
                             |this, w, cx| this.connect_fields(w, cx),
@@ -290,6 +324,7 @@ impl Workspace {
             },
         )
         .small()
+        .disabled(self.is_attempting_connection())
         .icon(if expanded {
             IconName::ChevronUp
         } else {
@@ -331,8 +366,10 @@ impl Workspace {
                                     div().w(px(108.)).child(
                                         Input::new(&self.fields.port)
                                             .aria_label(tr("端口"))
-                                            .cleanable(true)
-                                            .disabled(self.backup_busy),
+                                            .cleanable(false)
+                                            .disabled(
+                                                self.backup_busy || self.is_attempting_connection(),
+                                            ),
                                     ),
                                 )
                                 .when(custom, |line| {
@@ -348,7 +385,9 @@ impl Workspace {
                                             },
                                         )
                                         .small()
-                                        .disabled(self.backup_busy),
+                                        .disabled(
+                                            self.backup_busy || self.is_attempting_connection(),
+                                        ),
                                     )
                                 }),
                         )

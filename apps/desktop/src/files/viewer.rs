@@ -1,5 +1,6 @@
 //! Media is opened only after a user gesture and local integrity verification.
 use super::*;
+use crate::appearance::rgb;
 use crate::{
     subwindows::SubWindowKey,
     view::{BLUE, BLUE_BG, CLOUD, DIM, INK, LINE, MUTED, PAPER, WASH, icon},
@@ -1002,6 +1003,7 @@ impl Render for MediaViewer {
                         .icon(icon(IconName::Ellipsis, INK, 17.))
                         .accessibility_label(crate::i18n::tr("更多操作"))
                         .tooltip(crate::i18n::tr("更多操作"))
+                        .on_click(crate::menus::activate_dropdown)
                         .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                             let v1 = more_viewer.clone();
                             let v2 = more_viewer.clone();

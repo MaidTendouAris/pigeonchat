@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 mod join;
 
 use crate::community::{ChannelDropZone, TreeDrag};
@@ -31,6 +32,15 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) fn form_error(message: String) -> Div {
+    div()
+        .text_sm()
+        .text_color(rgb(RED))
+        .bg(rgb(RED_BG))
+        .rounded_md()
+        .p_2()
+        .child(message)
+}
 pub(crate) const INK: u32 = 0x172641;
 pub(crate) const MUTED: u32 = 0x53657f;
 pub(crate) const DIM: u32 = 0x60718a;
@@ -379,13 +389,6 @@ impl Render for Workspace {
                     && !key.modifiers.platform
                 {
                     match (key.modifiers.shift, key.key.as_str()) {
-                        (true, "m") => {
-                            this.toggle_mic();
-                        }
-                        (true, "d") => {
-                            this.deafened = !this.deafened;
-                            this.audio_flags();
-                        }
                         (false, "j") if this.in_community() => this.open_transfers_window(cx),
                         (false, "k") if this.in_community() => this.open_contacts_window(cx),
                         (false, "f") if this.in_community() && this.tools().is_some() => {
@@ -414,11 +417,7 @@ impl Render for Workspace {
                     this.join(room, window, cx);
                     cx.notify();
                 }
-                if !cfg!(windows)
-                    && !key.modifiers.control
-                    && !key.modifiers.alt
-                    && !key.modifiers.platform
-                {
+                if !cfg!(windows) && !event.is_held {
                     this.handle_key(key, true);
                 }
             }))
@@ -443,6 +442,20 @@ impl Render for Workspace {
                         ),
                     ),
             )
+            .children(self.notice.clone().map(|message| {
+                div()
+                    .absolute()
+                    .right_4()
+                    .top_4()
+                    .max_w(px(370.))
+                    .bg(rgb(INK))
+                    .text_color(rgb(PAPER))
+                    .text_sm()
+                    .rounded_lg()
+                    .shadow_md()
+                    .p_3()
+                    .child(message)
+            }))
             .child(self.scrolling.capture(cx.entity_id()))
     }
 }
@@ -621,7 +634,14 @@ impl Workspace {
                         rail_item_styled(
                             "rail-active-server",
                             format!("{} · {}", state.server, self.profile.address),
-                            server_mark(&state.server, active),
+                            server_mark(
+                                if state.profile.icon.is_empty() {
+                                    &state.server
+                                } else {
+                                    &state.profile.icon
+                                },
+                                active,
+                            ),
                             active,
                             Some(GREEN),
                             None,
@@ -750,13 +770,15 @@ impl Workspace {
                         if settings_open { PAPER } else { 0xdce8ff },
                         16.,
                     ))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if settings_open { PAPER } else { 0xc9dcfa }))
-                            .child(crate::i18n::tr("设置")),
-                    ),
+                    .when(!crate::i18n::english(), |rail| {
+                        rail.child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if settings_open { PAPER } else { 0xc9dcfa }))
+                                .child(crate::i18n::tr("设置")),
+                        )
+                    }),
                 settings_open,
                 hover,
                 cx,
@@ -949,27 +971,42 @@ impl Workspace {
             crate::i18n::tr("应用声音共享")
         };
         Some(
-            Button::new("dock-app-sharing")
-                .ghost()
-                .small()
-                .when(active, |button| button.bg(rgb(GREEN_BG)))
-                .when(!active && open, |button| button.bg(rgb(BLUE_BG)))
-                .icon(icon(
-                    IconName::AudioLines,
-                    if active {
-                        GREEN
-                    } else if open {
-                        BLUE
-                    } else {
-                        MUTED
-                    },
-                    16.,
-                ))
-                .accessibility_label(tip)
-                .tooltip(tip)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_app_sharing_window(cx);
-                    cx.notify();
+            row()
+                .child(
+                    Button::new("dock-app-sharing")
+                        .ghost()
+                        .small()
+                        .when(active, |button| button.bg(rgb(GREEN_BG)))
+                        .when(!active && open, |button| button.bg(rgb(BLUE_BG)))
+                        .icon(icon(
+                            IconName::AudioLines,
+                            if active {
+                                GREEN
+                            } else if open {
+                                BLUE
+                            } else {
+                                MUTED
+                            },
+                            16.,
+                        ))
+                        .accessibility_label(tip)
+                        .tooltip(tip)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_app_sharing_window(cx);
+                            cx.notify();
+                        })),
+                )
+                .children(active.then(|| {
+                    Button::new("dock-share-stop")
+                        .ghost()
+                        .small()
+                        .icon(icon(IconName::X, RED, 16.))
+                        .tooltip(crate::i18n::tr("停止共享"))
+                        .accessibility_label(crate::i18n::tr("停止共享"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stop_app_sharing();
+                            cx.notify();
+                        }))
                 }))
                 .into_any_element(),
         )
@@ -997,11 +1034,15 @@ impl Workspace {
                 if muted { RED } else { MUTED },
                 16.,
             ))
-            .accessibility_label(if self.mic_muted {
-                crate::i18n::tr("打开麦克风 · Ctrl + Shift + M")
-            } else {
-                crate::i18n::tr("关闭麦克风 · Ctrl + Shift + M")
-            })
+            .accessibility_label(format!(
+                "{} · {}",
+                if self.mic_muted {
+                    crate::i18n::tr("打开麦克风")
+                } else {
+                    crate::i18n::tr("关闭麦克风")
+                },
+                key_name(self.bindings()[2])
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_mic();
                 cx.notify();
@@ -1056,11 +1097,15 @@ impl Workspace {
                 if muted { RED } else { MUTED },
                 16.,
             ))
-            .accessibility_label(if self.deafened {
-                crate::i18n::tr("取消耳机静音 · Ctrl + Shift + D")
-            } else {
-                crate::i18n::tr("耳机静音 · Ctrl + Shift + D")
-            })
+            .accessibility_label(format!(
+                "{} · {}",
+                if self.deafened {
+                    crate::i18n::tr("取消耳机静音")
+                } else {
+                    crate::i18n::tr("耳机静音")
+                },
+                key_name(self.bindings()[3])
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.deafened = !this.deafened;
                 this.audio_flags();
@@ -1301,10 +1346,10 @@ impl Workspace {
                         )
                         .child(Input::new(&self.fields.preview_password).mask_toggle().disabled(self.backup_busy))
                         .child(field_view(
-                            crate::i18n::tr("邀请码（可选）"),
-                            Input::new(&self.fields.preview_invite).mask_toggle().disabled(self.backup_busy),
-                        ))
-                        .children(has_saved_pw.then(|| {
+                            self.invite_label(),
+                            self.invite_input(true,self.backup_busy||attempting_this,cx),
+                        )).children(self.connect_error.clone().map(form_error))
+                    .children(has_saved_pw.then(|| {
                             secondary(
                                 crate::i18n::tr("留空将自动使用已保存密码；若服务器已更换密码，直接输入新密码连接即可更新。"),
                             )
@@ -1332,7 +1377,7 @@ impl Workspace {
                                 },
                             )
                             .icon(IconName::LogIn)
-                            .disabled(self.backup_busy),
+                            .disabled(self.backup_busy || attempting_this),
                         )
                         .children(attempting_this.then(|| {
                             action(
@@ -1657,6 +1702,10 @@ impl Workspace {
             .bg(rgb(CLOUD))
             .child(
                 column()
+                    .children(
+                        (!state.profile.welcome.is_empty())
+                            .then(|| secondary(state.profile.welcome.clone()).truncate()),
+                    )
                     .id("server-heading")
                     .flex_shrink_0()
                     .px_3()
@@ -1789,16 +1838,6 @@ impl Workspace {
                         }
                     })
                     .children(narrow.then(|| div().flex_1()))
-                    .children(self.can_search().then(|| {
-                        icon_action(
-                            "search-history",
-                            crate::i18n::tr("搜索文字频道记录 · Ctrl + F"),
-                            IconName::Search,
-                            self.has_subwindow(&SubWindowKey::Search),
-                            cx,
-                            |this, _, cx| this.open_search_window(cx),
-                        )
-                    }))
             }))
             .child(
                 div()
@@ -2143,7 +2182,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .disabled(filtered.is_some())
                             .accessibility_label(localized!(
-                                "{label}{}",
+                                "{label} {}",
                                 "{label} {}",
                                 item.channel.name
                             ))
@@ -2787,6 +2826,7 @@ impl Workspace {
                                 ))
                                 .child(dock_identity_tinted(&me.name, &subtitle, subtitle_color)),
                         )
+                        .on_click(menus::activate_dropdown)
                         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, w, cx| {
                             menus::member_menu(menu, &model, &member, w, cx)
                         }),
@@ -3091,6 +3131,18 @@ impl Workspace {
                                 CLOUD,
                             )
                         }))
+                        .children(
+                            (inside && room.channel.text_only && self.can_search()).then(|| {
+                                icon_action(
+                                    "search-history",
+                                    crate::i18n::tr("搜索文字频道记录 · Ctrl + F"),
+                                    IconName::Search,
+                                    self.has_subwindow(&SubWindowKey::Search),
+                                    cx,
+                                    |this, _, cx| this.open_search_window(cx),
+                                )
+                            }),
+                        )
                         .children((inside && roster_fits).then(|| {
                             icon_action(
                                 "toggle-channel-members",
@@ -3309,7 +3361,10 @@ impl Workspace {
                     }),
             )
             .child(self.composer(
-                room.can_chat && (!room.channel.text_only || self.text_ready == Some(id)),
+                room.can_chat
+                    && (!room.channel.text_only
+                        || self.text_ready == Some(id)
+                        || self.text_loading.is_some_and(|(c, _)| c == id)),
                 if !room.channel.text_only && !state.chat.voice {
                     crate::i18n::tr("服主未开启语音频道文字")
                 } else if room.channel.text_only && self.text_ready != Some(id) {
@@ -3686,7 +3741,7 @@ impl Workspace {
         let excerpt = if recalled {
             crate::i18n::tr("原消息已撤回").to_owned()
         } else {
-            reply.excerpt.clone()
+            crate::chat_text::accessible(&reply.excerpt)
         };
         let indent = if compact { 14. } else { 18. };
         row()
@@ -3793,7 +3848,7 @@ impl Workspace {
                         .tooltip(crate::i18n::tr("复制消息"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            this.notice = Some(crate::i18n::tr("已复制消息").into());
+                            this.inform(crate::i18n::tr("已复制消息").into());
                             cx.notify();
                         })),
                 )
@@ -3846,14 +3901,23 @@ impl Workspace {
                             .id(("channel-text", msg_id as usize))
                             .test_support()
                             .role(gpui_kit::Role::Label)
-                            .aria_label(format!("{} · {}", message.name, message.text))
+                            .aria_value(crate::chat_text::accessible(&message.text))
+                            .aria_label(format!(
+                                "{} · {}",
+                                message.name,
+                                crate::chat_text::accessible(&message.text)
+                            ))
                             .min_w_0()
                             .text_size(px(15.))
                             .text_color(rgb(INK))
                             .cursor_text()
                             .child(crate::chat_text::channel_text(
                                 &message.text,
-                                ("channel-text-sel", msg_id as usize).into(),
+                                SharedString::from(format!(
+                                    "channel-text-sel-{}",
+                                    message.client_id
+                                ))
+                                .into(),
                                 self.snapshot.as_ref().unwrap(),
                             )),
                     ),
@@ -3893,6 +3957,58 @@ impl Workspace {
                 }))
                 .children(reply_el)
                 .child(post_row)
+                .children(
+                    (message.state.edited
+                        || message.state.pinned
+                        || !message.state.reactions.is_empty())
+                    .then(|| {
+                        row()
+                            .pl_12()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(
+                                message
+                                    .state
+                                    .edited
+                                    .then(|| secondary(crate::i18n::tr("已编辑"))),
+                            )
+                            .children(
+                                message
+                                    .state
+                                    .pinned
+                                    .then(|| badge(crate::i18n::tr("已置顶"), BLUE, BLUE_BG)),
+                            )
+                            .children(REACTIONS.into_iter().enumerate().filter_map(|(i, emoji)| {
+                                let count = message
+                                    .state
+                                    .reactions
+                                    .values()
+                                    .filter(|s| s.as_str() == emoji)
+                                    .count();
+                                let active = self
+                                    .me()
+                                    .and_then(|me| message.state.reactions.get(&me.id))
+                                    .is_some_and(|s| s == emoji);
+                                (count > 0).then(|| {
+                                    action(
+                                        ("react", msg_id as usize * 8 + i),
+                                        format!("{emoji} {count}"),
+                                        if active { Look::Soft } else { Look::Outline },
+                                        cx,
+                                        move |this, _, _| {
+                                            this.change_post(
+                                                channel,
+                                                msg_id,
+                                                MessageChange::React(emoji.into()),
+                                            )
+                                        },
+                                    )
+                                    .small()
+                                    .disabled(!can_chat)
+                                })
+                            }))
+                    }),
+                )
                 .children(quick_actions)
                 .context_menu(move |menu, w, cx| {
                     menus::message_menu(menu, &model, channel, msg_id, w, cx)
@@ -3947,7 +4063,7 @@ impl Workspace {
                         .truncate()
                         .text_size(px(12.))
                         .text_color(rgb(DIM))
-                        .child(reply.excerpt.clone()),
+                        .child(crate::chat_text::accessible(&reply.excerpt)),
                 )
         });
         column()
@@ -4297,6 +4413,47 @@ impl Workspace {
     }
 
     fn composer(&self, enabled: bool, disabled_label: &'static str, cx: &Context<Self>) -> Div {
+        if let Some((channel, id)) = self.editing_post
+            && self.text_room() == Some(channel)
+        {
+            return column()
+                .p_3()
+                .bg(rgb(WASH))
+                .gap_1()
+                .child(secondary(crate::i18n::tr("编辑消息")))
+                .child(Textarea::new(&self.fields.edit_post))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(action(
+                            "save-edit",
+                            crate::i18n::tr("保存修改"),
+                            Look::Primary,
+                            cx,
+                            move |this, _, cx| {
+                                let text =
+                                    this.fields.edit_post.read(cx).value().trim().to_string();
+                                if this
+                                    .messages
+                                    .get(&channel)
+                                    .and_then(|log| log.get(&id))
+                                    .is_some_and(|m| m.text == text)
+                                {
+                                    this.editing_post = None;
+                                } else {
+                                    this.change_post(channel, id, MessageChange::Edit(text));
+                                }
+                            },
+                        ))
+                        .child(action(
+                            "cancel-edit",
+                            crate::i18n::tr("取消"),
+                            Look::Outline,
+                            cx,
+                            |this, _, _| this.editing_post = None,
+                        )),
+                );
+        }
         let file_blocked = self.file_block();
         let attach_disabled = file_blocked.is_some();
         let transfers_open = self.has_subwindow(&SubWindowKey::Transfers);
@@ -4387,7 +4544,8 @@ impl Workspace {
                     cx,
                     |this, w, cx| this.send_text(w, cx),
                 )
-                .icon(IconName::Send),
+                .icon(IconName::Send)
+                .disabled(self.text_room().is_some_and(|c| self.text_ready != Some(c))),
                 send_rev.map(|rev| ("send-launch-anim", rev)),
             );
             view = view
@@ -5149,6 +5307,10 @@ pub(crate) fn fingerprint(label: &'static str, value: &str, cx: &Context<Workspa
         )
         .child(
             div()
+                .id(SharedString::from(format!("fingerprint-{label}")))
+                .role(gpui_kit::Role::Label)
+                .aria_label(format!("{label} {value}"))
+                .aria_value(value.to_owned())
                 .bg(rgb(PAPER))
                 .rounded_md()
                 .p_2()
@@ -5527,7 +5689,7 @@ fn static_reply_quote_card(reply: &MessageReply, on_soft_blue: bool) -> AnyEleme
                         .text_size(px(12.))
                         .text_color(body_color)
                         .truncate()
-                        .child(reply.excerpt.clone()),
+                        .child(crate::chat_text::accessible(&reply.excerpt)),
                 ),
         )
         .into_any_element()

@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 use crate::scrolling::SmoothList as _;
 mod audio_tools;
 mod connections;
@@ -8,7 +9,7 @@ use crate::{
         BLUE, BLUE_BG, CLOUD, DIM, GREEN, GREEN_BG, INK, LINE, Look, MUTED, RED, RED_BG, WASH,
         action, badge, card, column, field_view, fingerprint, icon, info_box, row, secondary,
     },
-    workspace::{DEFAULT_PTT, FollowUp, Panel, Workspace, field, key_name, set},
+    workspace::{FollowUp, Panel, Workspace, field, key_name, set},
 };
 use connections::BookmarkForm;
 use gpui_kit::{
@@ -184,13 +185,7 @@ impl SettingsControls {
         let bookmark_name = field(window, cx, crate::i18n::tr("例如 周末小队"), "", false);
         let bookmark_address = field(window, cx, crate::i18n::tr("域名或 IP:端口"), "", false);
         let bookmark_nickname = field(window, cx, crate::i18n::tr("留空时使用默认昵称"), "", false);
-        let bookmark_password = field(
-            window,
-            cx,
-            crate::i18n::tr("留空保持原状，输入可设置或更新"),
-            "",
-            true,
-        );
+        let bookmark_password = field(window, cx, crate::i18n::tr("服务器密码（可选）"), "", true);
         let bookmark_channel = field(
             window,
             cx,
@@ -205,7 +200,10 @@ impl SettingsControls {
             &bookmark_channel,
         ] {
             cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.bookmark_error = None;
+                    cx.notify();
+                }
                 InputEvent::PressEnter { .. }
                     if this.panel == Panel::Settings
                         && this.settings_page == SettingsPage::Connections
@@ -223,6 +221,7 @@ impl SettingsControls {
             window,
             |this, input, event, window, cx| match event {
                 InputEvent::Change => {
+                    this.bookmark_error = None;
                     if !input.read(cx).value().is_empty() {
                         this.settings.clear_bookmark_password = false;
                     }
@@ -1078,97 +1077,82 @@ impl Workspace {
     }
 
     fn hotkey_settings(&self, cx: &Context<Self>) -> Div {
-        let voice_mode = self.profile.preferences.voice_mode;
+        use crate::i18n::tr;
+        let keys = self.bindings();
+        let mut voice=group(tr("语音快捷键"))
+            .child(secondary(tr("点击录入后按键，可组合 Ctrl、Shift、Alt。单独使用修饰键或鼠标侧键时，可直接点选下方按键。")));
+        let titles = [
+            tr("按键说话"),
+            tr("定向喊话"),
+            tr("开关麦克风"),
+            tr("开关耳机静音"),
+        ];
+        for (slot, title) in titles.into_iter().enumerate() {
+            let active = self.recording && self.recording_slot == slot;
+            let record = action(
+                ("record", slot),
+                if active {
+                    tr("取消录入")
+                } else {
+                    tr("录入按键")
+                },
+                Look::Outline,
+                cx,
+                move |this, w, cx| {
+                    this.recording = !active;
+                    this.recording_slot = slot;
+                    if !active {
+                        this.record_focus.focus(w, cx);
+                    }
+                    this.refresh_audio();
+                },
+            );
+            let disable = action(
+                ("unbind", slot),
+                tr("禁用"),
+                Look::Ghost,
+                cx,
+                move |this, _, _| this.bind_voice(slot, 0),
+            );
+            voice = voice.child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().flex_1().child(title))
+                    .child(keycap(key_name(keys[slot])))
+                    .child(record.small())
+                    .child(disable.small().disabled(keys[slot] == 0)),
+            );
+            if active {
+                let choices = [5, 6, 20, 17, 18, 16, 192, 32].into_iter().map(|key| {
+                    action(
+                        ("quick-key", key as usize),
+                        key_name(key),
+                        Look::Soft,
+                        cx,
+                        move |this, _, _| this.bind_voice(slot, key),
+                    )
+                    .small()
+                });
+                voice = voice.child(row().gap_1().flex_wrap().children(choices));
+            }
+        }
+        let reset = action(
+            "reset-hotkeys",
+            tr("恢复默认快捷键"),
+            Look::Outline,
+            cx,
+            |this, _, _| this.reset_hotkeys(),
+        );
         column()
             .gap_4()
+            .child(voice.child(row().track_focus(&self.record_focus).child(reset)))
             .child(
-                group(crate::i18n::tr("按键说话"))
-                    .child(secondary(if cfg!(windows) {
-                        crate::i18n::tr("绑定可在其他窗口或游戏前台时使用。")
-                    } else {
-                        crate::i18n::tr("绑定在 PigeonChat 窗口内生效。")
-                    }))
-                    .child(
-                        row()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(keycap(key_name(self.key())))
-                            .child(div().track_focus(&self.record_focus).child(action(
-                                "record-ptt",
-                                if self.recording {
-                                    crate::i18n::tr("取消录入")
-                                } else {
-                                    crate::i18n::tr("录入按键")
-                                },
-                                Look::Outline,
-                                cx,
-                                |this, w, cx| {
-                                    this.recording = !this.recording;
-                                    if this.recording {
-                                        this.record_focus.focus(w, cx);
-                                    }
-                                    this.refresh_audio();
-                                },
-                            )))
-                            .child(
-                                action(
-                                    "reset-ptt",
-                                    crate::i18n::tr("恢复 F8"),
-                                    Look::Ghost,
-                                    cx,
-                                    |this, _, _| this.reset_ptt(),
-                                )
-                                .disabled(self.key() == DEFAULT_PTT && !self.recording),
-                            ),
-                    )
-                    .children((voice_mode != VoiceMode::PushToTalk).then(|| {
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(secondary(crate::i18n::tr(
-                                "当前未启用「按键说话」模式，切换后此按键生效。",
-                            )))
-                            .child(
-                                action(
-                                    "hotkey-goto-input",
-                                    crate::i18n::tr("前往语音输入"),
-                                    Look::Ghost,
-                                    cx,
-                                    |this, _, _| this.open_settings(SettingsPage::Input),
-                                )
-                                .small(),
-                            )
-                    }))
-                    .children(self.recording.then(|| {
-                        info_box(
-                            crate::i18n::tr("等待按键"),
-                            Some(crate::i18n::tr("按下 F1–F12、字母或数字。Esc 取消。").into()),
-                            false,
-                        )
-                    })),
-            )
-            .child(
-                group(crate::i18n::tr("定向喊话")).child(
-                    row()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(keycap(self.whisper_key_name()))
-                        .child(secondary(crate::i18n::tr(
-                            "按住向名单发言，松开结束。与按键说话冲突时改用 F10。",
-                        ))),
-                ),
-            )
-            .child(
-                group(crate::i18n::tr("窗口快捷键"))
-                    .child(shortcut(crate::i18n::tr("开关麦克风"), "Ctrl + Shift + M"))
-                    .child(shortcut(
-                        crate::i18n::tr("开关耳机静音"),
-                        "Ctrl + Shift + D",
-                    ))
+                group(tr("窗口快捷键"))
                     .child(shortcut(crate::i18n::tr("打开或退出设置"), "Ctrl + ,"))
                     .child(shortcut(crate::i18n::tr("本机联系人"), "Ctrl + K"))
                     .child(shortcut(crate::i18n::tr("打开文件传输"), "Ctrl + J"))
-                    .child(shortcut(crate::i18n::tr("搜索通话频道记录"), "Ctrl + F"))
+                    .child(shortcut(crate::i18n::tr("搜索文字频道记录"), "Ctrl + F"))
                     .child(shortcut(
                         crate::i18n::tr("返回工作区 / 关闭当前面板"),
                         "Esc",
@@ -1527,8 +1511,70 @@ impl Workspace {
             )
         };
         let window_is_default = prefs.window == default_window && prefs.subwindow_sizes.is_empty();
-        group(crate::i18n::tr("窗口布局"))
-            .child(row().gap_2().flex_wrap().child("Language / 语言").children([
+        use crate::i18n::tr;
+        use pigeon_client::Appearance;
+        let modes = [
+            (Appearance::System, tr("跟随系统")),
+            (Appearance::Light, tr("浅色")),
+            (Appearance::Dark, tr("深色")),
+        ];
+        let themes = modes.into_iter().enumerate().map(|(idx, (mode, label))| {
+            action(
+                ("theme", idx),
+                label,
+                if prefs.appearance == mode {
+                    Look::Soft
+                } else {
+                    Look::Outline
+                },
+                cx,
+                move |this, _, cx| {
+                    this.profile.preferences.appearance = mode;
+                    this.persist();
+                    crate::appearance::apply(mode, cx);
+                },
+            )
+        });
+        let startup = cfg!(windows).then(|| {
+            let selected = if !prefs.startup {
+                0
+            } else if prefs.start_hidden {
+                2
+            } else {
+                1
+            };
+            let choices = [tr("关闭"), tr("显示窗口"), tr("静默到托盘")]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, label)| {
+                    action(
+                        ("startup", idx),
+                        label,
+                        if selected == idx {
+                            Look::Soft
+                        } else {
+                            Look::Outline
+                        },
+                        cx,
+                        move |this, _, _| {
+                            if crate::appearance::startup(idx != 0, idx == 2).is_ok() {
+                                this.profile.preferences.startup = idx != 0;
+                                this.profile.preferences.start_hidden = idx == 2;
+                                this.persist();
+                            } else {
+                                this.inform(tr("无法更新当前用户的自启动设置").into());
+                            }
+                        },
+                    )
+                });
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(tr("开机自启动"))
+                .children(choices)
+        });
+        group(tr("窗口布局")).child(row().gap_2().flex_wrap().child(tr("主题")).children(themes)).children(startup)
+        .child(row().gap_2().flex_wrap().child("Language / 语言").children([
                 (pigeon_client::Language::System,crate::i18n::tr("跟随系统")),
                 (pigeon_client::Language::English,"English"),
                 (pigeon_client::Language::SimplifiedChinese,"简体中文"),
@@ -1718,7 +1764,7 @@ impl Workspace {
                     .child(secondary(status)),
             )
             .child(secondary(crate::i18n::tr(
-                "仅缓存文字频道的消息和已加载媒体。默认 2 GiB，空间不足时先清理最久未使用的内容。",
+                "本机未加密缓存文字和语音频道消息、进出记录及已加载媒体，不含普通私聊。默认 2 GiB，空间不足时清理最旧内容。",
             )))
             .child(secondary(crate::i18n::tr(
                 "大小可设为 64–32768 MiB。填 0 关闭并清空缓存，另存的文件不受影响。",
@@ -1808,15 +1854,14 @@ impl Workspace {
                     .child(
                         action(
                             "identity-mode-export",
-                            crate::i18n::tr("导出加密备份"),
+                            crate::i18n::tr("导出"),
                             if !import_mode {
                                 Look::Soft
                             } else {
                                 Look::Outline
                             },
                             cx,
-                            |this, _, _| {
-                                this.settings.identity_import = false;
+                            |this, w, cx| {this.clear_backup_secrets(w,cx);this.settings.identity_import = false;
                                 this.confirm = None;
                             },
                         )
@@ -1825,15 +1870,14 @@ impl Workspace {
                     .child(
                         action(
                             "identity-mode-import",
-                            crate::i18n::tr("导入已有身份"),
+                            crate::i18n::tr("导入"),
                             if import_mode {
                                 Look::Soft
                             } else {
                                 Look::Outline
                             },
                             cx,
-                            |this, _, _| {
-                                this.settings.identity_import = true;
+                            |this, w, cx| {this.clear_backup_secrets(w,cx);this.settings.identity_import = true;
                                 this.confirm = None;
                             },
                         )
@@ -1882,10 +1926,12 @@ impl Workspace {
                     .gap_1()
                     .child(field_view(
                         if import_mode { crate::i18n::tr("备份口令") } else { crate::i18n::tr("设置备份口令") },
-                        Input::new(&self.fields.password)
+                        Input::new(&self.fields.password).mask_toggle()
                             .disabled(self.backup_busy || (import_mode && linked)),
                     ))
-                    .child(secondary(if import_mode {
+                    .children((!import_mode).then(||field_view(crate::i18n::tr("确认备份口令"),Input::new(&self.fields.confirm_password).mask_toggle().disabled(self.backup_busy))))
+                .children(self.backup_error.clone().map(crate::view::form_error))
+                .child(secondary(if import_mode {
                         crate::i18n::tr("填写导出该 .pcid 备份时使用的原口令。导入后将覆盖当前设备身份，建议先导出原身份。")
                     } else {
                         crate::i18n::tr("口令至少 12 个字符，用于加密 .pcid 备份文件。请妥善保管，遗忘后无法恢复。")

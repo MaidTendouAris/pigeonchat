@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 use crate::scrolling::SmoothList as _;
 use crate::{
     menus,

@@ -674,6 +674,7 @@ fn simplified_bottom_left_splits_whisper_volume_and_voice_controls(cx: &mut Test
 
 pub(crate) fn snapshot() -> Snapshot {
     Snapshot {
+        profile: Default::default(),
         max_sessions: pigeon_protocol::DEFAULT_MAX_SESSIONS,
         active_transport: Default::default(),
         access: Default::default(),
@@ -1210,23 +1211,6 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
                 },
                 None,
             );
-            this.request(
-                Command::SaveChannel {
-                    channel: None,
-                    password: None,
-                    parent: None,
-                    name: "Text".into(),
-                    topic: String::new(),
-                    capacity: 0,
-                    access: Default::default(),
-                    lifetime: None,
-                    description: None,
-                    category: None,
-                    text_only: Some(true),
-                    voice_kbps: None,
-                },
-                None,
-            );
             let p = Policy {
                 enabled: true,
                 documents: true,
@@ -1246,14 +1230,9 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
             );
         })
     });
-    wait(visual, &|w| w.channel(3).is_some());
-    visual.update(|w, cx| {
-        model.update(cx, |this, cx| {
-            this.select_channel(3, w, cx);
-            cx.notify();
-        })
+    wait(visual, &|w| {
+        w.text_ready == Some(DEFAULT_TEXT) && w.file_block().is_none()
     });
-    wait(visual, &|w| w.file_block().is_none());
     let src = dir.path().join("GPUI.png");
     let dest = dir.path().join("received.png");
     image::RgbaImage::new(800, 600).save(&src).unwrap();
@@ -1337,7 +1316,7 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
     });
     wait(visual, &|ws| {
         ws.messages
-            .get(&3)
+            .get(&DEFAULT_TEXT)
             .is_some_and(|m| m.values().any(|m| m.text == "cached post"))
     });
     // Re-enter the text channel in a fresh connection. No local source,
@@ -1353,15 +1332,8 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
         })
     });
     wait(visual, &|ws| {
-        ws.channel(3).is_some() && ws.files.policy.is_some()
+        ws.text_ready == Some(DEFAULT_TEXT) && !ws.files.previews.is_empty()
     });
-    visual.update(|w, cx| {
-        model.update(cx, |this, cx| {
-            this.select_channel(3, w, cx);
-            cx.notify();
-        })
-    });
-    wait(visual, &|ws| !ws.files.previews.is_empty());
     visual.update(|w, cx| {
         let files = &model.read(cx).files;
         assert!(files.sources.is_empty());
@@ -1377,7 +1349,7 @@ fn desktop_file_picker_to_verified_save_while_hidden(cx: &mut TestAppContext) {
             model
                 .read(cx)
                 .messages
-                .get(&3)
+                .get(&DEFAULT_TEXT)
                 .is_some_and(|log| log.values().any(|m| m.text == "cached post"))
         );
         w.render_frame(cx);
@@ -1991,6 +1963,9 @@ fn server_password_auto_save_autofill_sync_and_settings_management(cx: &mut Test
         w.render_frame(cx);
         w.click("voice-service", cx);
         w.click("invite-only", cx);
+        w.render_frame(cx);
+        assert!(!model.read(cx).snapshot.as_ref().unwrap().access.invite_only);
+        w.click("invite-only", cx);
     });
     wait_until(&mut *visual, "live access settings", &|w| {
         w.snapshot
@@ -2017,6 +1992,8 @@ fn server_password_auto_save_autofill_sync_and_settings_management(cx: &mut Test
     with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
         w.render_frame(cx);
         assert!(w.try_find("invite-export").is_some());
+        assert!(w.try_find("invite-create").is_some());
+        assert!(w.try_find(("copy-code", 2usize)).is_some());
     });
 
     // Set and clear password from Bookmark Editor, then test stale-password auto-invalidation.
@@ -2149,6 +2126,7 @@ fn text_view_directs_emoji_and_language_do_not_interrupt_voice(cx: &mut TestAppC
                 sent_at: 1,
                 recalled: false,
                 recalled_by_admin: false,
+                state: Default::default(),
                 reply: None,
             };
             this.control(ServerFrame::History {
@@ -2217,7 +2195,7 @@ fn text_view_directs_emoji_and_language_do_not_interrupt_voice(cx: &mut TestAppC
         assert_eq!(model.read(cx).snapshot.as_ref().unwrap().epoch, 1);
         model.update(cx, |this, cx| {
             for i in 0..110 {
-                this.inform(format!("Notice {i}"));
+                this.center.push(format!("Notice {i}"));
             }
             assert_eq!(this.center.unread, 100);
             cx.notify();
@@ -3034,6 +3012,7 @@ fn english_narrow_sidebar_and_accessible_chat(cx: &mut TestAppContext) {
                     sent_at: 1,
                     recalled: false,
                     recalled_by_admin: false,
+                    state: Default::default(),
                     reply: None,
                 },
             );
@@ -3374,6 +3353,7 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
                         sent_at: id,
                         recalled: false,
                         recalled_by_admin: false,
+                        state: Default::default(),
                         reply: None,
                     },
                 );
@@ -3468,7 +3448,7 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
                         text: format!("message {id}"),
                         sent_at: id,
                         recalled: false,
-                        recalled_by_admin: false,
+                        recalled_by_admin: false,state:Default::default(),
                         reply: None,
                     },
                 );
@@ -3521,7 +3501,7 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
                     text: "newly sent animated line".into(),
                     sent_at: 21,
                     recalled: false,
-                    recalled_by_admin: false,
+                    recalled_by_admin: false,state:Default::default(),
                     reply: None,
                 },
             });
@@ -3576,7 +3556,7 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
                     text: "instant bottom line".into(),
                     sent_at: 22,
                     recalled: false,
-                    recalled_by_admin: false,
+                    recalled_by_admin: false,state:Default::default(),
                     reply: None,
                 },
             });
@@ -3588,6 +3568,70 @@ fn text_channel_discord_layout_unread_suppression_and_synced_scroll(cx: &mut Tes
             "reduced motion should snap to bottom immediately: offset={:?} max={:?}",
             scroll.offset().y,
             scroll.max_offset().y
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn report_accessible_actions_and_server_settings_scroll(cx: &mut TestAppContext) {
+    use crate::i18n::tr;
+    let (model, visual, _temp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(720.)));
+    visual.simulate_accessibility_activation();
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.snapshot.as_mut().unwrap().members[0].role = Role::Owner;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let tree: serde_json::Value =
+            serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        for label in [tr("服务器操作"), tr("频道操作")] {
+            assert!(
+                nodes.values().any(|n| n["aria"]["label"] == label
+                    && n["aria"]["on_action"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "Click"))),
+                "missing actionable menu {label}"
+            );
+        }
+        model.update(cx, |ws, cx| ws.open_server_settings(cx));
+    });
+    visual.run_until_parked();
+    let handle = visual.update(|_, cx| model.read(cx).subwindows[&SubWindowKey::ServerSettings]);
+    let mut settings = VisualTestContext::from_window(handle, visual);
+    settings.simulate_accessibility_activation();
+    settings.simulate_resize(size(px(900.), px(580.)));
+    settings.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.debug_a11y_tree_json()
+                .unwrap()
+                .contains("local-test-fingerprint")
+        );
+        w.click(("srv-nav", 1usize), cx);
+        w.render_frame(cx);
+        let tree = w.debug_a11y_tree_json().unwrap();
+        for label in [tr("每频道消息上限"), tr("单条字数上限")] {
+            assert!(tree.contains(label), "missing field {label}");
+        }
+        w.click(("srv-nav", 3usize), cx);
+        w.render_frame(cx);
+        let top = w.find("invite-create").bounds().top();
+        w.scroll(
+            "voice-service",
+            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -22.)),
+            cx,
+        );
+        w.render_frame(cx);
+        let button = w.find("invite-create");
+        assert!(button.visible());
+        assert!(button.bounds().top() < top);
+        assert!(
+            w.debug_a11y_tree_json()
+                .unwrap()
+                .contains(tr("生成数量（1–500）"))
         );
     });
 }
@@ -3709,6 +3753,7 @@ fn motion_post(id: i64) -> pigeon_protocol::Message {
         sent_at: id,
         recalled: false,
         recalled_by_admin: false,
+        state: Default::default(),
         reply: None,
     }
 }
@@ -3963,6 +4008,7 @@ fn text_channel_selection_context_menu_quote_and_recall_work(cx: &mut TestAppCon
                     sent_at: 1,
                     recalled: false,
                     recalled_by_admin: false,
+                    state: Default::default(),
                     reply: None,
                 },
             );
@@ -3978,6 +4024,7 @@ fn text_channel_selection_context_menu_quote_and_recall_work(cx: &mut TestAppCon
                     sent_at: 2,
                     recalled: false,
                     recalled_by_admin: false,
+                    state: Default::default(),
                     reply: None,
                 },
             );
@@ -4623,6 +4670,7 @@ fn channel_switch_preserves_image_layout_without_reflow(cx: &mut TestAppContext)
                         sent_at: at,
                         recalled: false,
                         recalled_by_admin: false,
+                        state: Default::default(),
                         reply: None,
                     },
                 );
@@ -5183,6 +5231,7 @@ fn server_settings_manual_inputs_and_cross_field_validation(cx: &mut TestAppCont
         model.update(cx, |ws, cx| {
             let state = ws.snapshot.as_mut().unwrap();
             state.members[0].role = Role::Owner;
+            state.history_days = 7;
             if let Some(tools) = state.tools.as_mut() {
                 tools.channel_media = true;
             }
@@ -5229,8 +5278,12 @@ fn server_settings_manual_inputs_and_cross_field_validation(cx: &mut TestAppCont
         assert!(w.find("apply-chat").disabled().unwrap_or_default());
     });
     type_into(visual, &model, "chat-input-days", "30");
+    with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, _| {
+        assert!(w.find("apply-chat").disabled().unwrap_or_default())
+    });
+    type_into(visual, &model, "chat-input-days", "6");
     with_subwindow(visual, &model, &SubWindowKey::ServerSettings, |w, cx| {
-        assert_eq!(model.read(cx).chat_edit.unwrap().days, 30);
+        assert_eq!(model.read(cx).chat_edit.unwrap().days, 6);
         assert!(model.read(cx).chat_edit.unwrap().validate().is_ok());
         assert!(!w.find("apply-chat").disabled().unwrap_or_default());
         w.scroll(
@@ -6015,11 +6068,14 @@ fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
             ws.profile.pins.clear();
             set(&ws.fields.address, "127.0.0.1", window, cx);
             set(&ws.fields.port, &address.port().to_string(), window, cx);
-            set(&ws.fields.connect_invite, &code, window, cx);
+            set(&ws.fields.connect_invite, "BADC0deBADC0de00", window, cx);
             cx.notify();
         });
         window.render_frame(cx);
+        window.click("invite-reveal", cx);
         window.click("connect", cx);
+        window.render_frame(cx);
+        assert!(window.find("connect").disabled().unwrap_or(false));
         assert!(
             model
                 .read(cx)
@@ -6031,6 +6087,7 @@ fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
         );
     });
     let until = Instant::now() + Duration::from_secs(12);
+    let mut corrected = false;
     loop {
         visual.executor().advance_clock(Duration::from_millis(65));
         visual.run_until_parked();
@@ -6040,6 +6097,15 @@ fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
                     assert_eq!(pin, &server.fingerprint);
                     window.render_frame(cx);
                     window.click("trust", cx);
+                }
+                Connection::Failed(error) if !corrected && error.contains("邀请码") => {
+                    let input = model.read(cx).fields.connect_invite.clone();
+                    assert_eq!(input.read(cx).value().as_str(), "BADC0deBADC0de00");
+                    assert!(!input.read(cx).presentation().is_masked());
+                    set(&input, &code, window, cx);
+                    corrected = true;
+                    window.render_frame(cx);
+                    window.click("connect", cx);
                 }
                 Connection::Failed(error) => panic!("{error}"),
                 _ => {}
@@ -6057,6 +6123,7 @@ fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
     }
     visual.update(|_, cx| {
         let ws = model.read(cx);
+        assert!(corrected);
         assert_eq!(ws.profile.address, address.to_string());
         assert_eq!(ws.profile.pins[&ws.profile.address], server.fingerprint);
         assert!(ws.snapshot.as_ref().unwrap().access.invite_only);
@@ -6068,4 +6135,101 @@ fn join_form_invitation_survives_the_fingerprint_step(cx: &mut TestAppContext) {
     );
     rt.block_on(server.shutdown());
     rt.block_on(serve).unwrap();
+}
+
+#[gpui_kit::test]
+fn report_form_errors_stay_local_and_do_not_export_on_mismatch(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (model, visual, dir, _rt) = client(cx);
+    let path = dir.path().join("mismatched.pcid");
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.disconnect(w, cx);
+            let unread = ws.center.unread;
+            set(&ws.fields.address, "", w, cx);
+            ws.connect_fields(w, cx);
+            assert!(ws.connect_error.is_some());
+            assert!(ws.fields.address.read(cx).focus_handle(cx).is_focused(w));
+            set(&ws.fields.address, "127.0.0.1:49000", w, cx);
+            set(&ws.fields.port, "99999", w, cx);
+            ws.connect_fields(w, cx);
+            assert!(ws.connect_error.is_some() && ws.join_advanced && !ws.has_link());
+            set(&ws.fields.backup, &path.to_string_lossy(), w, cx);
+            set(&ws.fields.password, "correct horse battery", w, cx);
+            set(
+                &ws.fields.confirm_password,
+                "correct horse batteries",
+                w,
+                cx,
+            );
+            ws.backup(false, w, cx);
+            assert!(ws.backup_error.is_some());
+            assert!(
+                ws.fields
+                    .confirm_password
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+            assert!(!ws.backup_busy && !path.exists());
+            ws.clear_backup_secrets(w, cx);
+            assert!(
+                ws.fields.password.read(cx).value().is_empty()
+                    && ws.fields.confirm_password.read(cx).value().is_empty()
+            );
+            assert_eq!(ws.center.unread, unread);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn report_voice_bindings_theme_and_conflicts(cx: &mut TestAppContext) {
+    let (model, visual, dir, _rt) = client(cx);
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.profile.preferences.page_animations = false;
+            ws.open_settings(SettingsPage::Hotkeys);
+            ws.bind_voice(0, 5);
+            ws.bind_voice(1, 6);
+            ws.bind_voice(2, 0);
+            ws.bind_voice(3, 6);
+            assert_eq!(ws.bindings(), [5, 6, 0, 0x344]);
+            assert_eq!(crate::workspace::key_name(0x344), "Ctrl + Shift + D");
+            ws.bind_voice(3, 0x142);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(("record", 0usize)).visible());
+        w.click(("record", 0usize), cx);
+        w.render_frame(cx);
+        w.click(("quick-key", 20usize), cx);
+        assert_eq!(model.read(cx).bindings()[0], 20);
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Appearance);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("theme", 2usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            crate::appearance::rgb(crate::view::PAPER),
+            gpui_kit::rgb(0x313338)
+        );
+        let saved = pigeon_client::ProfileStore::open(dir.path().to_owned())
+            .unwrap()
+            .profile()
+            .unwrap();
+        assert_eq!(
+            saved.preferences.appearance,
+            pigeon_client::Appearance::Dark
+        );
+        assert_eq!(saved.preferences.whisper_key, Some(6));
+        assert_eq!(saved.preferences.deafen_key, 0x142);
+        assert_eq!(saved.ptt_key, Some(20));
+        w.click(("theme", 1usize), cx);
+        assert_eq!(
+            crate::appearance::rgb(crate::view::PAPER),
+            gpui_kit::rgb(crate::view::PAPER)
+        );
+    });
 }

@@ -1,5 +1,5 @@
-//! Plain channel text. Only HTTP(S) links can leave the application.
-//! No Markdown/HTML, remote previews or prefetching.
+//! No HTML, remote previews or prefetching. Only validated HTTP(S) links leave the app.
+use crate::appearance::rgb;
 use crate::{
     mentions,
     view::{BLUE, BLUE_BG},
@@ -158,10 +158,226 @@ fn links(text: &str) -> Vec<(Range<usize>, String)> {
     links
 }
 
+#[derive(Debug, PartialEq)]
+enum Block<'a> {
+    Text(&'a str),
+    Code(&'a str),
+}
+fn blocks(mut raw: &str) -> Vec<Block<'_>> {
+    let mut out = Vec::new();
+    while let Some((left, after)) = raw.split_once("```") {
+        let Some((code, tail)) = after.split_once("```") else {
+            break;
+        };
+        let code = match code.split_once('\n') {
+            Some((lang, body))
+                if lang.len() <= 20
+                    && lang
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_+#".contains(c)) =>
+            {
+                body
+            }
+            _ => code,
+        };
+        if !left.trim().is_empty() {
+            out.push(Block::Text(left.trim_end_matches('\n')));
+        }
+        out.push(Block::Code(code.strip_suffix('\n').unwrap_or(code)));
+        raw = tail.strip_prefix('\n').unwrap_or(tail);
+    }
+    if !raw.is_empty() {
+        out.push(Block::Text(raw));
+    }
+    out
+}
+
+#[derive(Default)]
+struct Inline {
+    text: String,
+    bold: Vec<Range<usize>>,
+    code: Vec<Range<usize>>,
+    hidden: bool,
+}
+fn inline(mut raw: &str, reveal: bool) -> Inline {
+    let mut out = Inline::default();
+    while let Some(pos) = raw.find(['*', '`', '|']) {
+        out.text.push_str(&raw[..pos]);
+        raw = &raw[pos..];
+        let delim = if raw.starts_with("**") {
+            "**"
+        } else if raw.starts_with("||") {
+            "||"
+        } else {
+            "`"
+        };
+        if let Some(after) = raw.strip_prefix(delim)
+            && let Some((inside, rest)) = after.split_once(delim)
+            && !inside.is_empty()
+        {
+            let start = out.text.len();
+            match delim {
+                "||" => {
+                    out.hidden = true;
+                    out.text.push_str(if reveal { inside } else { "[••••]" });
+                }
+                "**" => {
+                    out.text.push_str(inside);
+                    out.bold.push(start..out.text.len());
+                }
+                _ => {
+                    out.text.push_str(inside);
+                    out.code.push(start..out.text.len());
+                }
+            }
+            raw = rest;
+        } else {
+            out.text.push_str(&raw[..1]);
+            raw = &raw[1..];
+        }
+    }
+    out.text.push_str(raw);
+    out
+}
+
+#[derive(IntoElement)]
+struct Spoiler {
+    id: ElementId,
+    hidden: AnyElement,
+    shown: AnyElement,
+}
+impl RenderOnce for Spoiler {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::component::{
+            Sizable,
+            button::{Button, ButtonVariants},
+        };
+        let flag = w.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let visible = *flag.read(cx);
+        crate::view::column()
+            .gap_1()
+            .child(if visible { self.shown } else { self.hidden })
+            .child(
+                crate::view::row().child(
+                    Button::new(self.id)
+                        .ghost()
+                        .small()
+                        .label(if visible {
+                            crate::i18n::tr("隐藏剧透")
+                        } else {
+                            crate::i18n::tr("显示剧透")
+                        })
+                        .on_click(move |_, w, cx| {
+                            flag.update(cx, |v, _| *v = !*v);
+                            w.refresh();
+                        }),
+                ),
+            )
+    }
+}
+pub(crate) fn accessible(text: &str) -> String {
+    if text.contains("||") {
+        inline(text, false).text
+    } else {
+        text.to_owned()
+    }
+}
+fn paragraph(text: &str, id: ElementId, state: &Snapshot) -> AnyElement {
+    let parsed = inline(text, false);
+    if !parsed.hidden {
+        return rich_text(parsed, id, state);
+    }
+    Spoiler {
+        id: SharedString::from(format!("spoiler-{id:?}")).into(),
+        hidden: rich_text(parsed, id.clone(), state),
+        shown: rich_text(inline(text, true), id, state),
+    }
+    .into_any_element()
+}
 pub(crate) fn channel_text(text: &str, id: ElementId, state: &Snapshot) -> AnyElement {
-    let links = links(text);
-    let mut marks = vec![];
+    use gpui_kit::component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+    };
+    if !text.contains("```") {
+        return paragraph(text, id, state);
+    }
+    crate::view::column()
+        .gap_1()
+        .min_w_0()
+        .children(blocks(text).into_iter().enumerate().map(|(idx, block)| {
+            let key = SharedString::from(format!("block-{id:?}-{idx}"));
+            match block {
+                Block::Text(t) => paragraph(t, key.into(), state),
+                Block::Code(code) => {
+                    let copy = code.to_owned();
+                    crate::view::column()
+                        .p_2()
+                        .bg(rgb(crate::view::WASH))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(crate::view::LINE))
+                        .child(
+                            crate::view::row().justify_end().child(
+                                Button::new(SharedString::from(format!("copy-{key}")))
+                                    .ghost()
+                                    .small()
+                                    .label(crate::i18n::tr("复制代码"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_sm()
+                                .child(SelectableText::new(key, code.to_owned())),
+                        )
+                        .into_any_element()
+                }
+            }
+        }))
+        .into_any_element()
+}
+fn rich_text(parsed: Inline, id: ElementId, state: &Snapshot) -> AnyElement {
+    let text = parsed.text.as_str();
+    let overlaps = |r: &Range<usize>| {
+        parsed
+            .code
+            .iter()
+            .any(|c| c.start < r.end && r.start < c.end)
+    };
+    let links: Vec<_> = links(text)
+        .into_iter()
+        .filter(|(r, _)| !overlaps(r))
+        .collect();
+    let mut marks = Vec::new();
+    for r in &parsed.code {
+        marks.push((
+            r.clone(),
+            HighlightStyle {
+                background_color: Some(rgb(crate::view::CLOUD).into()),
+                color: Some(rgb(crate::view::GREEN).into()),
+                ..Default::default()
+            },
+        ));
+    }
+    for r in &parsed.bold {
+        marks.push((
+            r.clone(),
+            HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        ));
+    }
     for (range, who) in tags(text, state) {
+        if overlaps(&range) {
+            continue;
+        }
         if links
             .iter()
             .any(|(r, _)| r.start < range.end && range.start < r.end)
@@ -179,12 +395,6 @@ pub(crate) fn channel_text(text: &str, id: ElementId, state: &Snapshot) -> AnyEl
             },
         ));
     }
-    if links.is_empty() {
-        return SelectableText::new(id, text.to_owned())
-            .highlights(marks)
-            .selection_color(rgba(0x235fce38).into())
-            .into_any_element();
-    }
     for (range, _) in &links {
         marks.push((
             range.clone(),
@@ -199,7 +409,20 @@ pub(crate) fn channel_text(text: &str, id: ElementId, state: &Snapshot) -> AnyEl
             },
         ));
     }
-    marks.sort_by_key(|(r, _)| r.start);
+    // TextRun lengths must describe each byte exactly once. A bold span
+    // can contain a link or mention and therefore overlap its highlight.
+    let marks: Vec<_> = if marks.len() > 1 {
+        combine_highlights(marks, std::iter::empty()).collect()
+    } else {
+        marks
+    };
+    if links.is_empty() {
+        return SelectableText::new(id, text.to_owned())
+            .highlights(marks)
+            .selection_color(rgba(0x235fce38).into())
+            .into_any_element();
+    }
+
     LinkedText {
         id,
         text: text.to_owned().into(),
@@ -329,6 +552,19 @@ impl RenderOnce for LinkedText {
 mod tests {
     use super::{links, tags};
 
+    #[test]
+    fn markdown_keeps_literal_code_and_masks_spoilers() {
+        use super::{Block, blocks, inline};
+        let text = inline("中文 **粗体** `**x**` ||https://hidden.example||", false);
+        assert_eq!(text.text, "中文 粗体 **x** [••••]");
+        assert!(links(&text.text).is_empty());
+        assert_eq!(inline("||秘密||", true).text, "秘密");
+        assert_eq!(
+            blocks("```rust\nlet a=2;\n```"),
+            vec![Block::Code("let a=2;")]
+        );
+        assert_eq!(inline("**unfinished", false).text, "**unfinished");
+    }
     #[test]
     fn chat_features_urls_preserve_offsets_queries_punctuation_and_balanced_pairs() {
         let text = "一看https://example.org/词条_(A)?x=1&y=2#top，二（www.rust-lang.org）。\n[文档](https://example.org/docs) example.cn/go! HTTP://[::1]:9000";

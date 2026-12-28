@@ -2001,3 +2001,68 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 只有服主和管理员可以生成邀请码	Only the owner and admins can create invitations
 仅服主可调整服务器接入设置	Only the owner can change access settings
 未使用的邀请码数量已达上限	The server has reached its limit of outstanding invitations
+隐藏剧透	Hide spoiler
+显示剧透	Reveal spoiler
+复制代码	Copy code
+地址中的端口与高级设置不一致，请只填写一处或保持一致	Use the same port in the address and advanced settings, or fill in only one.
+邀请码（必填）	Invite code (required)
+编辑消息	Edit message
+表情回应	Add reaction
+取消置顶	Unpin
+置顶消息	Pinned messages
+再次输入备份口令	Repeat backup passphrase
+频道已保存	Channel saved
+频道已删除	Channel deleted
+成员设置已更新	Member settings updated
+该快捷键与其他语音操作冲突	Another voice action uses this shortcut.
+口令至少需要 12 个字符	Use at least 12 characters.
+两次输入的备份口令不一致	The passphrases do not match.
+已禁用	Disabled
+已最小化到托盘。点击托盘图标恢复窗口，右键选择「退出」关闭应用。	Running in the system tray. Click the icon to reopen, or right-click and select Quit to exit.
+语音快捷键	Voice shortcuts
+点击录入后按键，可组合 Ctrl、Shift、Alt。单独使用修饰键或鼠标侧键时，可直接点选下方按键。	Record a key with optional Ctrl, Shift and Alt. Pick a standalone modifier or mouse button below.
+禁用	Disable
+恢复默认快捷键	Reset shortcuts
+搜索文字频道记录	Search text channel history
+主题	Theme
+浅色	Light
+深色	Dark
+开机自启动	Start at sign-in
+显示窗口	Show window
+静默到托盘	Start in tray
+无法更新当前用户的自启动设置	Could not update your Windows startup preference.
+本机未加密缓存文字和语音频道消息、进出记录及已加载媒体，不含普通私聊。默认 2 GiB，空间不足时清理最旧内容。	Text and voice channel messages, join and leave events and loaded media are cached unencrypted. Direct chats are excluded. The default 2 GiB cache evicts the oldest items first.
+导出	Export
+导入	Import
+确认备份口令	Confirm passphrase
+服务器传输协议	Server transport
+服务器接入设置已更新	Server access settings saved
+确认开启限制	Confirm restriction
+暂无已确认可用的邀请码，开启限制后新成员将无法加入。	No active invites confirmed. New members may be unable to join.
+生成新批次将替换当前显示，请先保存本批邀请码。	Save these codes before generating another batch. The next batch replaces this list.
+刷新邀请码	Refresh invitations
+确认撤销	Confirm revocation
+撤销	Revoke
+邀请码已撤销	Invite revoked
+下一页	Next page
+显示邀请码	Show code
+隐藏邀请码	Hide code
+取消耳机静音	Undeafen
+已编辑	Edited
+已置顶	Pinned
+欢迎语	Welcome message
+图标（文字或表情）	Icon (text or emoji)
+保存服务器资料	Save server profile
+服务器资料已更新	Server profile updated
+0 表示使用服务器上限	0 uses the server limit
+@我的消息	Mentions
+服主未开启搜索	Search disabled by owner
+关闭此窗口后继续共享，可在主窗口停止。退出语音频道、断线、锁屏或应用退出时自动停止。	Sharing continues when this window closes. Stop it in the main window. Leaving voice, disconnecting, locking the screen or quitting stops sharing.
+服务器人数上限	Server member limit
+服务器资料	Server profile
+人数上限已保存	Member limit saved
+文件传输策略已保存	File policy saved
+消息策略已保存	Chat policy saved
+邀请码已生成	Invites generated
+上一页	Previous page
+连接中…	Connecting…

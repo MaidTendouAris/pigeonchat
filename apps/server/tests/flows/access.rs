@@ -104,6 +104,12 @@ async fn invites_are_atomic_private_and_persistent() -> Result<()> {
             .await
             .is_err()
     );
+    assert!(
+        admin
+            .command(Command::ListInvites { before: None })
+            .await
+            .is_err()
+    );
     owner
         .command(Command::SetRole {
             member: admin.state.me.clone(),
@@ -178,6 +184,35 @@ async fn invites_are_atomic_private_and_persistent() -> Result<()> {
     );
     assert_ne!(one.is_ok(), two.is_ok());
     let returning = if one.is_ok() { &a } else { &b };
+    owner.command(Command::ListInvites { before: None }).await?;
+    let inventory = owner
+        .frames
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            ServerFrame::InviteInventory { inventory } => Some(inventory),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            inventory.available,
+            inventory.redeemed,
+            inventory.items.len()
+        ),
+        (499, 1, 25)
+    );
+    assert!(inventory.next.is_some());
+    let last = batch.last().unwrap();
+    let id = inventory.items[0].id.clone();
+    assert!(last.ends_with(&inventory.items[0].suffix));
+    assert!(!serde_json::to_string(inventory)?.contains(last));
+    admin.command(Command::RevokeInvite { id }).await?;
+    assert!(
+        login(&addr, &pin, &Identity::generate()?, last)
+            .await
+            .is_err()
+    );
     drop((one, two, owner, admin));
     s.shutdown().await;
     task.await?;

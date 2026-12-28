@@ -850,6 +850,7 @@ async fn serve_control(
                     .expect("community lock")
                     .password_request(&id, voice_id, request, hash);
             } else if let Command::SearchHistory {
+                scope,
                 channel,
                 query,
                 before,
@@ -861,17 +862,27 @@ async fn serve_control(
                     let mut c = community.lock().expect("community lock");
                     c.touch_activity(&id, voice_id);
                     slot.context("检索繁忙，请稍后重试").and_then(|slot| {
-                        c.search_reader(&id, voice_id, channel, &query)
-                            .map(|(reader, epoch)| (reader, epoch, slot))
+                        c.search_reader(&id, voice_id, channel, &query, scope).map(
+                            |(reader, epoch, channels, name)| {
+                                (reader, epoch, channels, name, slot, id.clone())
+                            },
+                        )
                     })
                 };
                 let result = match reader {
-                    Ok((reader, epoch, slot)) => {
+                    Ok((reader, epoch, channels, name, slot, actor)) => {
                         tokio::task::spawn_blocking(move || {
                             let _slot = slot;
-                            let (messages, more) = reader.search(channel, before, &query)?;
+                            let (messages, more) = reader.find_posts(
+                                &channels,
+                                before,
+                                &query,
+                                scope,
+                                Some((&name, &actor)),
+                            )?;
                             Ok((
                                 ServerFrame::SearchResults {
+                                    scope,
                                     channel,
                                     query,
                                     before,

@@ -20,7 +20,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum VoiceLogEntry {
-    Message(Message),
+    Message(Box<Message>),
     Notice {
         member: String,
         joined: bool,
@@ -734,9 +734,7 @@ impl Workspace {
         }
         if before.is_none() {
             self.text_loading = id.map(|id| (channel, id));
-            if id.is_some() {
-                self.pipeline_room_file_list(channel);
-            } else {
+            if id.is_none() {
                 self.text_error = Some(crate::i18n::tr("当前无法发送请求").into());
             }
         }
@@ -817,7 +815,7 @@ impl Workspace {
                                         {
                                             next_cached_msg_id += 1;
                                             msg.id = next_cached_msg_id;
-                                            log.insert(msg.id, msg);
+                                            log.insert(msg.id, *msg);
                                         }
                                     }
                                     VoiceLogEntry::Notice { member, joined, at } => {
@@ -910,6 +908,7 @@ mod tests {
             sent_at: now(),
             recalled: false,
             recalled_by_admin: false,
+            state: Default::default(),
             reply: None,
         }
     }
@@ -961,7 +960,7 @@ mod tests {
             "server:a",
             2,
             "voice:00000000000000000002:00000002",
-            &VoiceLogEntry::Message(voice_msg.clone()),
+            &VoiceLogEntry::Message(Box::new(voice_msg.clone())),
         )?;
         store.save_voice(
             "server:a",

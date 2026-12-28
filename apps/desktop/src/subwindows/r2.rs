@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::rgb;
 use crate::i18n::tr;
 use gpui_kit::component::switch::Switch;
 use pigeon_protocol::files::{R2Command, R2Credentials, R2Settings};

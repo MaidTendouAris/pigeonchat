@@ -1,3 +1,4 @@
+mod interaction;
 use crate::password::ServerPassword;
 use anyhow::{Context, Result, bail, ensure};
 use pigeon_protocol::{
@@ -195,7 +196,25 @@ impl Store {
             CREATE TRIGGER IF NOT EXISTS guest_return AFTER UPDATE OF last_seen ON users
             WHEN new.last_seen>0 BEGIN DELETE FROM guest_expiry WHERE id=new.id; END;",
         )?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invitations') WHERE name='suffix')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            db.execute(
+                "ALTER TABLE invitations ADD COLUMN suffix TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO meta(key,value) SELECT 'redeemed',COUNT(*) FROM invited_members",
+            [],
+        )?;
         for (column, ddl) in [
+            (
+                "state_json",
+                "ALTER TABLE messages ADD COLUMN state_json TEXT NOT NULL DEFAULT '{}'",
+            ),
             (
                 "recalled",
                 "ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0",
@@ -578,12 +597,14 @@ impl Store {
         );
         let mut codes = Vec::with_capacity(usize::from(count));
         let rng = rand::SystemRandom::new();
-        let mut insert = tx.prepare("INSERT INTO invitations(digest,expires) VALUES(?1,?2)")?;
+        let mut insert =
+            tx.prepare("INSERT INTO invitations(digest,expires,suffix) VALUES(?1,?2,?3)")?;
         for _ in 0..count {
             let code = random_invite(&rng)?;
             insert.execute(params![
                 digest::digest(&digest::SHA256, code.as_bytes()).as_ref(),
-                expires
+                expires,
+                &code[12..]
             ])?;
             codes.push(code);
         }
@@ -768,6 +789,7 @@ impl Store {
                     )? == 1,
                     InvalidInvite
                 );
+                tx.execute("UPDATE meta SET value=value+1 WHERE key='redeemed'", [])?;
                 redeemed = true;
             } else {
                 ensure!(!invite_only, "本服务器仅限邀请加入，请输入邀请码");
@@ -988,15 +1010,20 @@ impl Store {
                 r.get(0)
             })
             .optional()?;
-        let policy: ChatPolicy = bytes
+        let mut policy: ChatPolicy = bytes
             .map(|b| serde_json::from_slice(&b))
             .transpose()?
             .unwrap_or_default();
         policy.validate()?;
+        policy.days = policy.days.min(self.history_days.max(1));
         Ok(policy)
     }
     pub(crate) fn configure_chat(&self, actor: &str, p: ChatPolicy) -> Result<()> {
         p.validate()?;
+        ensure!(
+            self.history_days == 0 || p.days <= self.history_days,
+            "保留天数超出服务器上限"
+        );
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO meta VALUES('chat_policy',?1)",
@@ -1136,6 +1163,7 @@ impl Store {
             sent_at: timestamp,
             recalled: false,
             recalled_by_admin: false,
+            state: Default::default(),
             reply,
         }))
     }
@@ -1178,7 +1206,7 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.db.unchecked_transaction()?;
         let changed = tx.execute(
-            "UPDATE messages SET text='', recalled=1, recalled_by_admin=?1
+            "UPDATE messages SET text='', state_json='{}', recalled=1, recalled_by_admin=?1
              WHERE id=?2 AND channel=?3 AND text IS NOT NULL AND recalled=0",
             params![by_admin, message_id, channel],
         )?;
@@ -1234,45 +1262,14 @@ impl Store {
         if self.history_days == 0 || !policy.text || (!text.is_empty() && !policy.search) {
             return Ok((Vec::new(), false));
         }
-        let cutoff = self.cutoff(policy);
-        let mut query = self.db.prepare(
-            "SELECT id,client_id,sender,name,text,sent_at,recalled,recalled_by_admin,reply_json FROM messages
-             WHERE channel=?1 AND channel IN (SELECT id FROM text_channels) AND id<?2 AND text IS NOT NULL AND sent_at>=?3
-             AND (?5='' OR (recalled=0 AND (instr(lower(text),lower(?5))>0 OR instr(lower(name),lower(?5))>0)))
-             ORDER BY id DESC LIMIT ?4",
-        )?;
-        let mut rows = query.query(params![
-            channel,
-            before.unwrap_or(i64::MAX),
-            cutoff,
-            HISTORY_PAGE + 1,
-            text
-        ])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            let reply_json: Option<String> = row.get(8)?;
-            let reply = reply_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<MessageReply>(raw).ok());
-            items.push(Message {
-                id: row.get(0)?,
-                client_id: row.get::<_, String>(1)?.parse()?,
-                channel,
-                sender: row.get(2)?,
-                name: row.get(3)?,
-                text: row.get(4)?,
-                sent_at: row.get(5)?,
-                recalled: row.get(6)?,
-                recalled_by_admin: row.get(7)?,
-                reply,
-            });
-        }
-        let more = items.len() > HISTORY_PAGE;
-        items.truncate(HISTORY_PAGE);
-        items.reverse();
-        Ok((items, more))
+        self.find_posts(
+            &[channel],
+            before,
+            text,
+            pigeon_protocol::SearchScope::Channel,
+            None,
+        )
     }
-
     pub(crate) fn maintenance_store(path: &Path, history_days: u16) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch(
@@ -1509,7 +1506,7 @@ mod tests {
         db.enter("a", &[1; 32], "Alice")?;
         let mut policy = ChatPolicy {
             text: true,
-            days: 90,
+            days: 7,
             per_channel: 3,
             ..Default::default()
         };
@@ -1527,6 +1524,7 @@ mod tests {
                 ..policy
             },
             ChatPolicy { days: 91, ..policy },
+            ChatPolicy { days: 8, ..policy },
             ChatPolicy {
                 characters: 2001,
                 ..policy

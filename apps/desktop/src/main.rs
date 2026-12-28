@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod i18n;
+mod appearance;
 mod avatars;
 mod cache;
 mod chat_text;
@@ -65,7 +66,11 @@ fn main() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             i18n::apply(profile.preferences.language);
-            view::configure_theme(cx);
+            crate::appearance::apply(profile.preferences.appearance, cx);
+            let silent = cfg!(windows)
+                && profile.preferences.startup
+                && profile.preferences.start_hidden
+                && std::env::args_os().nth(1).is_some_and(|s| s == "--tray");
             let min_size = workspace::main_min_size();
             let options = WindowOptions {
                 window_bounds: Some(workspace::restore_window_bounds(
@@ -74,6 +79,8 @@ fn main() -> Result<()> {
                     cx,
                 )),
                 window_min_size: Some(min_size),
+                focus: !silent,
+                show: !silent,
                 app_id: Some("PigeonChat".into()),
                 ..Default::default()
             };
@@ -86,6 +93,10 @@ fn main() -> Result<()> {
                     #[cfg(windows)]
                     let workspace = {
                         let mut ws = workspace;
+                        if silent && !ws.hide_to_tray(window, cx) {
+                            crate::tray::show_window(window);
+                            window.activate_window();
+                        }
                         if std::env::args_os()
                             .nth(3)
                             .is_some_and(|arg| arg == "--overlay-settings")
@@ -98,6 +109,7 @@ fn main() -> Result<()> {
                 })
             });
             cx.spawn(async move |cx| match opening.await {
+                Ok(_) if silent => {}
                 Ok(_) => cx.update(|cx| cx.activate(true)),
                 Err(error) => {
                     eprintln!(

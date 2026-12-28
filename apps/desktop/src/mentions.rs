@@ -1,4 +1,5 @@
 //! Desktop completion for the existing plain-text @nickname format.
+use crate::appearance::rgb;
 use crate::{
     view::{
         BLUE, BLUE_BG, GREEN, INK, LINE, MUTED, PAPER, WASH, column, role_name, row, secondary,
@@ -38,23 +39,7 @@ fn trigger(text: &str, cursor: usize, channel: ChannelId) -> Option<Query> {
     })
 }
 
-// Keep email addresses, handles in URLs and repeated @ signs out of completion.
-pub(super) fn boundary(text: &str, at: usize) -> bool {
-    let left = &text[..at];
-    if left.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.%+-/@＠".contains(c)) {
-        return false;
-    }
-    let word = left
-        .rsplit(|c: char| c.is_whitespace() || "（「“，。；！、【".contains(c))
-        .next()
-        .unwrap_or("");
-    !word.contains("://")
-        && !word
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
-        && !(word.contains('.') && word.contains('/'))
-}
-
+pub(super) use pigeon_protocol::mention_boundary as boundary;
 fn visible_people(state: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
     state
         .members

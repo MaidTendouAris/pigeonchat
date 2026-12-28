@@ -1,3 +1,4 @@
+use crate::appearance::rgb;
 use crate::{
     view::{BLUE, INK, PAPER, icon, row},
     workspace::{FollowUp, Workspace, key_name},
@@ -7,6 +8,7 @@ use pigeon_protocol::{ChannelAnchor, ChannelId, ChannelOrder, Command, Community
 
 #[derive(Default)]
 pub struct Search {
+    pub scope: pigeon_protocol::SearchScope,
     pub query: String,
     pub results: Vec<Message>,
     pub busy: bool,
@@ -219,12 +221,22 @@ impl Workspace {
         }
         self.notice = None;
         if !older {
-            let query = raw_query.trim().to_owned();
-            if !(1..=80).contains(&query.chars().count()) {
+            let scope = self.search.scope;
+            let listing = matches!(
+                scope,
+                pigeon_protocol::SearchScope::Pins | pigeon_protocol::SearchScope::Mentions
+            );
+            let query = if listing {
+                String::new()
+            } else {
+                raw_query.trim().to_owned()
+            };
+            if !listing && !(1..=80).contains(&query.chars().count()) {
                 self.form_error(crate::i18n::tr("搜索内容须为 1–80 字").into());
                 return;
             }
             self.search = Search {
+                scope,
                 query,
                 ..Default::default()
             };
@@ -236,6 +248,7 @@ impl Workspace {
         }
         self.request(
             Command::SearchHistory {
+                scope: self.search.scope,
                 channel,
                 query: self.search.query.clone(),
                 before: self.search.before,
@@ -271,6 +284,6 @@ impl Workspace {
     }
 
     pub fn whisper_key_name(&self) -> String {
-        key_name(pigeon_audio::whisper_key(self.key()))
+        key_name(self.bindings()[1])
     }
 }
