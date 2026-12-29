@@ -1,9 +1,9 @@
-use crate::appearance::rgb;
+use crate::appearance::{ColorRole as Tone, fill, on_fill, rgb};
 mod join;
 
 use crate::community::{ChannelDropZone, TreeDrag};
 use crate::menus;
-use crate::motion::{ContentPage, Hover, Posts, ease};
+use crate::motion::{ContentPage, Disclosure, EntranceStyle, Frame, Hover, Posts, ease, enter};
 use crate::scrolling::SmoothList as _;
 use crate::settings::{SettingsPage, list_choice};
 use crate::subwindows::SubWindowKey;
@@ -32,14 +32,18 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) fn form_error(message: String) -> Div {
-    div()
-        .text_sm()
-        .text_color(rgb(RED))
-        .bg(rgb(RED_BG))
-        .rounded_md()
-        .p_2()
-        .child(message)
+pub(crate) fn form_error(message: String) -> impl IntoElement {
+    enter(
+        div()
+            .text_sm()
+            .text_color(rgb(RED))
+            .bg(rgb(RED_BG))
+            .rounded_md()
+            .p_2()
+            .child(message),
+        "form-validation",
+        EntranceStyle::Drop,
+    )
 }
 pub(crate) const INK: u32 = 0x172641;
 pub(crate) const MUTED: u32 = 0x53657f;
@@ -54,7 +58,6 @@ pub(crate) const GREEN: u32 = 0x087a61;
 pub(crate) const GREEN_BG: u32 = 0xe1f7ef;
 pub(crate) const RED: u32 = 0xa83340;
 pub(crate) const RED_BG: u32 = 0xffedf0;
-const RAIL: u32 = 0x172b4a;
 const RAIL_WIDTH: f32 = 66.;
 const MEMBER_PANE_WIDTH: f32 = 212.;
 const CONTENT_MIN_WIDTH: f32 = 345.;
@@ -131,9 +134,15 @@ pub(crate) struct UiMotion {
     voice: ChangeMotion<(u8, Option<ChannelId>)>,
     mic: ChangeMotion<bool>,
     deafen: ChangeMotion<bool>,
-    roster: ChangeMotion<bool>,
-    expanded: HashMap<ChannelId, usize>,
-    expand_rev: usize,
+    enabled: bool,
+    roster: Disclosure,
+    emoji: Disclosure,
+    advanced: Disclosure,
+    pub(crate) accent_editor: Disclosure,
+    latest: Disclosure,
+    toast: Disclosure,
+    last_notice: Option<String>,
+    branches: HashMap<ChannelId, Disclosure>,
     mic_hover_rev: usize,
     output_hover_rev: usize,
     send_rev: usize,
@@ -142,21 +151,10 @@ pub(crate) struct UiMotion {
 }
 
 impl UiMotion {
-    fn note_room_expanded(&mut self, room: ChannelId, enabled: bool) {
-        if enabled {
-            self.expand_rev += 1;
-            self.expanded.insert(room, self.expand_rev);
-        } else {
-            self.expanded.remove(&room);
-        }
-    }
-
-    fn note_room_collapsed(&mut self, room: ChannelId) {
-        self.expanded.remove(&room);
-    }
-
-    fn expanded_revision(&self, room: ChannelId, enabled: bool) -> Option<usize> {
-        enabled.then(|| self.expanded.get(&room).copied()).flatten()
+    fn toggle_branch(&mut self, room: ChannelId, collapsed: bool) {
+        self.branches
+            .entry(room)
+            .or_insert_with(|| Disclosure::settled(collapsed));
     }
 
     fn note_audio_hover_open(&mut self, target: AudioHoverTarget) {
@@ -197,17 +195,27 @@ pub fn configure_theme(cx: &mut App) {
         theme.secondary_foreground = rgb(BLUE).into();
         theme.secondary_hover = rgb(0xd7e6ff).into();
         theme.secondary_active = rgb(0xc9dcfc).into();
-        theme.button_primary = theme.primary;
-        theme.button_primary_foreground = theme.primary_foreground;
-        theme.button_primary_hover = theme.primary_hover;
-        theme.button_primary_active = theme.primary_active;
+        theme.button_primary = Tone::Button.color().into();
+        theme.button_primary_foreground = Tone::Button.foreground().into();
+        theme.button_primary_hover = Tone::Button.interactive(0.09).into();
+        theme.button_primary_active = Tone::Button.interactive(0.17).into();
         theme.button_secondary = theme.secondary;
         theme.button_secondary_foreground = theme.secondary_foreground;
         theme.button_secondary_hover = theme.secondary_hover;
         theme.button_secondary_active = theme.secondary_active;
-        theme.ring = rgb(0x92b9ff).into();
+        theme.ring = Tone::Focus.color().into();
         theme.input = rgb(0xc6d3e2).into();
-        theme.slider_bar = theme.primary;
+        theme.slider_bar = Tone::Slider.color().into();
+        theme.progress_bar = theme.slider_bar;
+        theme.caret = theme.primary;
+        theme.selection = rgb(BLUE).opacity(0.22).into();
+        theme.link = theme.primary;
+        theme.link_hover = theme.primary;
+        theme.link_active = theme.primary;
+        theme.list_active = theme.secondary;
+        theme.list_active_border = theme.ring;
+        theme.list_highlight_foreground = theme.primary;
+        theme.tab_active_foreground = theme.primary;
     });
 }
 
@@ -221,20 +229,53 @@ impl Render for Workspace {
         let roster_fits = width >= RAIL_WIDTH + sidebar_width + MEMBER_PANE_WIDTH + 400.;
         let settings = self.panel == Panel::Settings;
         let community = self.in_community();
-        let anim = self.profile.preferences.page_animations && !cx.reduce_motion();
-        let now = cx.background_executor().now();
+        let mut frame = Frame::new(
+            window,
+            cx,
+            self.profile.preferences.page_animations && !self.hidden_to_tray,
+        );
+        let anim = frame.enabled;
+        self.motion.enabled = anim;
+        let now = frame.now;
         if !anim || self.panel != Panel::Chat {
             self.motion.clear_live_messages();
         }
-        if !anim || !community {
-            self.motion.expanded.clear();
+        let chat = community && self.panel == Panel::Chat;
+        if !anim || !community || !self.filter.is_empty() {
+            self.motion.branches.clear();
+        }
+        self.motion.branches.retain(|id, branch| {
+            branch.update(!self.collapsed.contains(id), true, &mut frame);
+            branch.running()
+        });
+        self.motion.roster.update(
+            self.show_members,
+            chat && roster_fits && self.private_active.is_none(),
+            &mut frame,
+        );
+        self.motion.emoji.update(self.emoji, chat, &mut frame);
+        self.motion.accent_editor.update(
+            self.settings.accent.open,
+            settings && self.settings_page == SettingsPage::Appearance,
+            &mut frame,
+        );
+        self.motion
+            .advanced
+            .update(self.join_advanced, !community && !settings, &mut frame);
+        let latest = (self.new_below > 0
+            || self.scroll.max_offset().y + self.scroll.offset().y > px(140.))
+            && !self.scrolling.following();
+        self.motion.latest.update(latest, chat, &mut frame);
+        self.motion
+            .toast
+            .update(self.notice.is_some(), true, &mut frame);
+        if self.notice.is_some() || !self.motion.toast.visible() {
+            self.motion.last_notice.clone_from(&self.notice);
         }
         let navigating = self.page_transition.update(self.content_page(), anim, now);
         let entering = self.motion.posts.advance(now);
         let hovering = self.motion.hover.advance(now, anim);
-        if navigating || entering || hovering {
-            window.request_animation_frame();
-        }
+        frame.finish(window, navigating || entering || hovering);
         let conn_tag = match self.connection {
             Connection::Online => 1,
             Connection::Connecting => 2,
@@ -246,9 +287,6 @@ impl Render for Workspace {
             .update((conn_tag, self.current_room()), anim);
         self.motion.mic.update(self.mic_muted, anim);
         self.motion.deafen.update(self.deafened, anim);
-        self.motion
-            .roster
-            .update(roster_fits && self.show_members, anim);
         let scale = window.scale_factor();
         let navigation = if settings {
             self.settings_navigation(cx).into_any_element()
@@ -291,7 +329,10 @@ impl Render for Workspace {
                     .border_color(rgb(LINE))
                     .child(navigation)
                     .children(self.voice_tile(cx))
-                    .children(self.application_dock(cx))
+                    .children(
+                        self.application_dock(cx)
+                            .map(|dock| enter(dock, "app-dock-enter", EntranceStyle::Rise)),
+                    )
                     .child(self.personal_dock(cx)),
             );
         let workspace = resizable_panel()
@@ -426,7 +467,10 @@ impl Render for Workspace {
                     this.handle_key(&event.keystroke, false);
                 }
             }))
-            .children(self.update_banner(cx))
+            .children(
+                self.update_banner(cx)
+                    .map(|banner| enter(banner, "update-enter", EntranceStyle::Drop)),
+            )
             .child(
                 row()
                     .items_stretch()
@@ -442,11 +486,13 @@ impl Render for Workspace {
                         ),
                     ),
             )
-            .children(self.notice.clone().map(|message| {
+            .children(self.motion.last_notice.clone().map(|message| {
+                let amount = self.motion.toast.amount();
                 div()
                     .absolute()
-                    .right_4()
-                    .top_4()
+                    .right(px(16. - 12. * (1. - amount)))
+                    .top(px(16. - 5. * (1. - amount)))
+                    .opacity(amount)
                     .max_w(px(370.))
                     .bg(rgb(INK))
                     .text_color(rgb(PAPER))
@@ -527,7 +573,7 @@ impl Workspace {
     }
 
     pub(crate) fn whisper_banner(&self) -> Option<Div> {
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let sender = self.snapshot.as_ref().and_then(|s| {
             s.members
                 .iter()
@@ -609,7 +655,7 @@ impl Workspace {
             .gap_2()
             .pt_3()
             .pb_3()
-            .bg(rgb(RAIL))
+            .bg(Tone::Rail.color())
             .border_r_1()
             .border_color(rgb(LINE))
             .child(rail_home_item(
@@ -728,7 +774,10 @@ impl Workspace {
                 rail_item_styled(
                     "dock-directs",
                     dm_label,
-                    icon(IconName::MessagesSquare, 0xdce8ff, 19.),
+                    icon(IconName::MessagesSquare, 0xdce8ff, 19.)
+                        .when(self.panel == Panel::Directs, |icon| {
+                            icon.text_color(Tone::ActiveServer.foreground())
+                        }),
                     self.panel == Panel::Directs,
                     None,
                     (dm_unread > 0).then(|| ("dock-directs-badge", corner_badge_text(dm_unread))),
@@ -745,7 +794,9 @@ impl Workspace {
             .child(rail_item_styled(
                 "dock-center",
                 crate::i18n::tr("消息中心"),
-                icon(IconName::Bell, 0xdce8ff, 19.),
+                icon(IconName::Bell, 0xdce8ff, 19.).when(self.panel == Panel::Center, |icon| {
+                    icon.text_color(Tone::ActiveServer.foreground())
+                }),
                 self.panel == Panel::Center,
                 None,
                 (self.center.unread > 0)
@@ -765,17 +816,21 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .gap_0p5()
-                    .child(icon(
-                        IconName::Settings,
-                        if settings_open { PAPER } else { 0xdce8ff },
-                        16.,
-                    ))
+                    .child(
+                        icon(IconName::Settings, 0xdce8ff, 16.).when(settings_open, |icon| {
+                            icon.text_color(Tone::ActiveServer.foreground())
+                        }),
+                    )
                     .when(!crate::i18n::english(), |rail| {
                         rail.child(
                             div()
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if settings_open { PAPER } else { 0xc9dcfa }))
+                                .text_color(if settings_open {
+                                    Tone::ActiveServer.foreground()
+                                } else {
+                                    rgb(0xc9dcfa)
+                                })
                                 .child(crate::i18n::tr("设置")),
                         )
                     }),
@@ -940,7 +995,7 @@ impl Workspace {
                             ),
                     )
                     .child(div().id(slider_id).test_support().w_full().child(slider));
-                let animated = animate_slide_up(card, anim_id, 5.);
+                let animated = animate_slide_up(card, anim_id);
                 let content_id = match target {
                     AudioHoverTarget::Mic => "mic-hover-content",
                     AudioHoverTarget::Output => "output-hover-content",
@@ -1018,7 +1073,7 @@ impl Workspace {
     }
 
     fn mic_audio_control(&self, cx: &Context<Self>) -> AnyElement {
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let gain = self.profile.preferences.input_gain;
         let muted = self.mic_muted || gain == 0;
         let trigger_btn = Button::new("mic")
@@ -1081,7 +1136,7 @@ impl Workspace {
     }
 
     fn output_audio_control(&self, cx: &Context<Self>) -> AnyElement {
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let volume = self.profile.preferences.output_volume;
         let muted = self.deafened || volume == 0;
         let trigger_btn = Button::new("output")
@@ -1699,7 +1754,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(CLOUD))
+            .bg(Tone::Sidebar.color())
             .child(
                 column()
                     .children(
@@ -2062,7 +2117,13 @@ impl Workspace {
                                             15.,
                                         ))
                                         .child(div().min_w_0().flex_1().truncate().child(title))
-                                        .children((unread > 0).then(|| unread_pill(unread))),
+                                        .children((unread > 0).then(|| {
+                                            enter(
+                                                unread_pill(unread),
+                                                "direct-unread-in",
+                                                EntranceStyle::Accent,
+                                            )
+                                        })),
                                 )
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.open_direct(peer.clone(), w, cx);
@@ -2143,14 +2204,12 @@ impl Workspace {
         }
         let room_height = channel_row_height(compact, category);
         let member_height = if compact { 23. } else { 27. };
-        let background = if selected {
-            BLUE_BG
-        } else if current {
-            TREE_CURRENT
+        let background = if current {
+            rgb(TREE_CURRENT)
         } else if category {
-            TREE_GROUP
+            rgb(TREE_GROUP)
         } else {
-            CLOUD
+            Tone::Sidebar.color()
         };
         let can_join = item.can_join;
         let count_text = if item.channel.capacity > 0 {
@@ -2186,23 +2245,27 @@ impl Workspace {
                                 "{label} {}",
                                 item.channel.name
                             ))
-                            .icon(icon(
-                                if collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                },
-                                if category { BLUE } else { DIM },
-                                13.,
-                            ))
+                            .icon(
+                                icon(
+                                    IconName::ChevronRight,
+                                    if category { BLUE } else { DIM },
+                                    13.,
+                                )
+                                .rotate(radians(
+                                    PI * 0.5
+                                        * self
+                                            .motion
+                                            .branches
+                                            .get(&room)
+                                            .map_or(f32::from(!collapsed), Disclosure::amount),
+                                )),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.collapsed.remove(&room) {
-                                    let enabled = this.profile.preferences.page_animations;
-                                    this.motion.note_room_expanded(room, enabled);
-                                } else {
+                                let collapsed = !this.collapsed.remove(&room);
+                                if collapsed {
                                     this.collapsed.insert(room);
-                                    this.motion.note_room_collapsed(room);
                                 }
+                                this.motion.toggle_branch(room, collapsed);
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -2217,7 +2280,7 @@ impl Workspace {
                             .accessibility_id(format!("channel-{room}"))
                             .focusable()
                             .tab_stop(true)
-                            .focus(|style| style.border_1().border_color(rgb(BLUE)))
+                            .focus(|style| style.border_1().border_color(Tone::Focus.color()))
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -2226,11 +2289,26 @@ impl Workspace {
                             .px_2()
                             .rounded_md()
                             .cursor_pointer()
-                            .bg(tint(
-                                background,
-                                BLUE_BG,
-                                self.motion.hover.level(("room", room as usize)),
-                            ))
+                            .bg(background
+                                .blend(Tone::ChannelName.color().opacity(
+                                    self.motion.hover.level(("room", room as usize)) * 0.08,
+                                ))
+                                .blend(
+                                    Tone::CurrentChannel
+                                        .color()
+                                        .opacity(self.page_transition.selection(room, selected)),
+                                ))
+                            .text_color(
+                                if selected
+                                    && (Tone::CurrentChannel.custom() || Tone::Sidebar.custom())
+                                {
+                                    Tone::CurrentChannel.foreground()
+                                } else if current || category {
+                                    rgb(INK)
+                                } else {
+                                    Tone::ChannelName.color()
+                                },
+                            )
                             .on_hover(hover_target(("room", room as usize), cx))
                             .when(drop_into, |row| {
                                 row.bg(rgb(0xc2dcff)).border_1().border_color(rgb(BLUE))
@@ -2353,9 +2431,13 @@ impl Workspace {
                             )
                             .children((!drop_into && current).then(|| dot(GREEN, 7.)))
                             .children((!drop_into && unread > 0).then(|| {
-                                unread_pill(usize::from(unread))
-                                    .id(("room-unread", room as usize))
-                                    .test_support()
+                                enter(
+                                    unread_pill(usize::from(unread))
+                                        .id(("room-unread", room as usize))
+                                        .test_support(),
+                                    ("room-unread-in", room as usize),
+                                    EntranceStyle::Accent,
+                                )
                             }))
                             .children(
                                 (!drop_into
@@ -2379,48 +2461,47 @@ impl Workspace {
                             }),
                     ),
             )
-            .children((!collapsed).then(|| {
-                let branch_anim = self
-                    .motion
-                    .expanded_revision(room, self.profile.preferences.page_animations);
-                let branch = column()
-                    .children((visible_people > 0).then(|| {
-                        column()
-                            .relative()
-                            .children(
-                                (visible_children > 0 && child_indent > indent)
-                                    .then(|| tree_stem(indent + 11.).bottom_0()),
-                            )
-                            .children(people.enumerate().map(|(index, member)| {
-                                tree_branch(
-                                    self.member_row(member, &state.me, indent + 47., cx),
-                                    indent + 39.,
-                                    8.,
-                                    member_height,
-                                    index + 1 == visible_people,
+            .children(
+                (!collapsed || self.motion.branches.contains_key(&room)).then(|| {
+                    let branch = column()
+                        .children((visible_people > 0).then(|| {
+                            column()
+                                .relative()
+                                .children(
+                                    (visible_children > 0 && child_indent > indent)
+                                        .then(|| tree_stem(indent + 11.).bottom_0()),
                                 )
-                            }))
-                    }))
-                    .children(children.enumerate().map(|(index, child)| {
-                        let entry = self.channel_tree(state, child, depth + 1, filtered, cx);
-                        if child_indent > indent {
-                            tree_branch(
-                                entry,
-                                indent + 11.,
-                                (child_indent - indent - 4.).max(2.),
-                                channel_row_height(compact, child.channel.category),
-                                index + 1 == visible_children,
-                            )
-                        } else {
-                            entry
-                        }
-                    }));
-                animate_slide_up(
-                    branch,
-                    branch_anim.map(|rev| (SharedString::from(format!("tree-expand-{room}")), rev)),
-                    -4.,
-                )
-            }))
+                                .children(people.enumerate().map(|(index, member)| {
+                                    tree_branch(
+                                        self.member_row(member, &state.me, indent + 47., cx),
+                                        indent + 39.,
+                                        8.,
+                                        member_height,
+                                        index + 1 == visible_people,
+                                    )
+                                }))
+                        }))
+                        .children(children.enumerate().map(|(index, child)| {
+                            let entry = self.channel_tree(state, child, depth + 1, filtered, cx);
+                            if child_indent > indent {
+                                tree_branch(
+                                    entry,
+                                    indent + 11.,
+                                    (child_indent - indent - 4.).max(2.),
+                                    channel_row_height(compact, child.channel.category),
+                                    index + 1 == visible_children,
+                                )
+                            } else {
+                                entry
+                            }
+                        }));
+                    if let Some(fold) = self.motion.branches.get(&room) {
+                        fold.fold(branch)
+                    } else {
+                        branch
+                    }
+                }),
+            )
     }
 
     fn member_row(
@@ -2464,7 +2545,7 @@ impl Workspace {
             .accessibility_id(format!("member-{}", member.id))
             .focusable()
             .tab_stop(true)
-            .focus(|style| style.border_1().border_color(rgb(BLUE)))
+            .focus(|style| style.border_1().border_color(Tone::Focus.color()))
             .gap_2()
             .h(px(if self.profile.preferences.compact {
                 23.
@@ -2475,11 +2556,19 @@ impl Workspace {
             .pl_1()
             .pr_2()
             .rounded_md()
-            .bg(tint(
-                if selected { BLUE_BG } else { CLOUD },
-                0xe4ecf8,
-                self.motion.hover.level(("tree-member", member.voice_id)),
+            .bg((if selected {
+                Tone::CurrentChannel.color()
+            } else {
+                Tone::Sidebar.color()
+            })
+            .blend(
+                rgb(0xe4ecf8).opacity(self.motion.hover.level(("tree-member", member.voice_id))),
             ))
+            .text_color(if selected {
+                Tone::CurrentChannel.foreground()
+            } else {
+                Tone::ChannelName.color()
+            })
             .on_hover(hover_target(("tree-member", member.voice_id), cx))
             .cursor_pointer()
             .when(mine || self.can_manage(member), |row| {
@@ -2500,7 +2589,7 @@ impl Workspace {
                 speaking_bars(
                     SharedString::from(format!("tree-wave-{}", member.id)),
                     GREEN,
-                    self.profile.preferences.page_animations,
+                    self.motion.enabled,
                 )
             } else if disabled {
                 icon(icon_name, DIM, 14.).into_any_element()
@@ -2627,7 +2716,7 @@ impl Workspace {
             Connection::Retry(_) => (crate::i18n::tr("正在重新连接"), RED, true),
             _ => return None,
         };
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let room = self.current_room().and_then(|id| self.channel(id));
         let active_talk =
             room.is_some() && self.status.transmitting && !self.mic_muted && !self.deafened;
@@ -2767,12 +2856,11 @@ impl Workspace {
                 .voice
                 .current(anim)
                 .map(|rev| ("voice-pill-anim", rev)),
-            8.,
         ))
     }
 
     fn personal_dock(&self, cx: &Context<Self>) -> Div {
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let compact = self.profile.preferences.compact;
         let speaking = self.current_room().is_some()
             && self.status.transmitting
@@ -3058,7 +3146,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .flex_wrap()
                         .children((inside && !room.channel.text_only).then(|| {
-                            let anim = self.profile.preferences.page_animations;
+                            let anim = self.motion.enabled;
                             let (label, fg) = self
                                 .voice_status_summary()
                                 .unwrap_or_else(|| (crate::i18n::tr("当前频道").into(), GREEN));
@@ -3384,9 +3472,11 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .child(feed)
-                .children(
-                    (roster_fits && self.show_members).then(|| self.channel_roster(state, id, cx)),
-                ),
+                .children((roster_fits && self.motion.roster.visible()).then(|| {
+                    self.motion
+                        .roster
+                        .drawer(MEMBER_PANE_WIDTH, self.channel_roster(state, id, cx))
+                })),
         )
     }
 
@@ -3529,14 +3619,15 @@ impl Workspace {
         room: ChannelId,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let anim = self.profile.preferences.page_animations;
+        let anim = self.motion.enabled;
         let is_text = self.text_room() == Some(room);
         let members = state
             .members
             .iter()
             .filter(|member| member.room == Some(room) || is_text);
-        let roster = column()
+        column()
             .id("channel-members")
+            .h_full()
             .w(px(MEMBER_PANE_WIDTH))
             .flex_shrink_0()
             .min_h_0()
@@ -3544,7 +3635,7 @@ impl Workspace {
             .test_support()
             .border_l_1()
             .border_color(rgb(LINE))
-            .bg(rgb(WASH))
+            .bg(Tone::Members.color())
             .gap_1()
             .p_3()
             .child(
@@ -3559,10 +3650,13 @@ impl Workspace {
                         } else {
                             localized!("频道成员 · {}", "Members · {}", members.clone().count())
                         })
+                        .when(Tone::Members.custom(), |label| {
+                            label.text_color(Tone::MemberName.color())
+                        })
                         .font_weight(FontWeight::BOLD),
                     ),
             )
-            .children(members.map(|member| {
+            .children(members.enumerate().map(|(index, member)| {
                 let peer = member.id.clone();
                 let menu_peer = member.id.clone();
                 let mine = member.id == state.me;
@@ -3579,17 +3673,23 @@ impl Workspace {
                     .accessibility_id(format!("roster-member-{}", member.id))
                     .focusable()
                     .tab_stop(true)
-                    .focus(|style| style.border_1().border_color(rgb(BLUE)))
+                    .focus(|style| style.border_1().border_color(Tone::Focus.color()))
                     .gap_2()
                     .rounded_md()
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .bg(tint(
-                        WASH,
-                        CLOUD,
-                        self.motion.hover.level(("member", member.voice_id)),
+                    .bg(Tone::Members.color().blend(
+                        Tone::MemberName
+                            .color()
+                            .opacity(self.motion.hover.level(("member", member.voice_id)) * 0.07),
                     ))
+                    .when(self.motion.roster.running(), |row| {
+                        let delay = index.min(7) as f32 * 0.035;
+                        let t =
+                            ((self.motion.roster.amount() - delay) / (1. - delay)).clamp(0., 1.);
+                        row.opacity(ease(t))
+                    })
                     .on_hover(hover_target(("member", member.voice_id), cx))
                     .when(member.id == state.me || self.can_manage(member), |row| {
                         row.on_drag(
@@ -3599,7 +3699,20 @@ impl Workspace {
                     })
                     .when(speaking, |row| row.bg(rgb(GREEN_BG)))
                     .child(self.avatars.member(member, 27.))
-                    .child(dock_identity(&member.name, member_caption(member)))
+                    .child(if speaking {
+                        dock_identity(&member.name, member_caption(member))
+                    } else {
+                        identity_labels(
+                            &member.name,
+                            member_caption(member),
+                            Tone::MemberName.color(),
+                            if Tone::Members.custom() {
+                                Tone::MemberName.color().opacity(0.8)
+                            } else {
+                                rgb(MUTED)
+                            },
+                        )
+                    })
                     .children(speaking.then(|| {
                         speaking_bars(
                             SharedString::from(format!("roster-wave-{}", member.id)),
@@ -3620,17 +3733,12 @@ impl Workspace {
                         menus::member_menu(menu, &model, &menu_peer, w, cx)
                     })
             }))
-            .children(is_text.then(|| self.offline_rows(cx)).flatten());
-        match self.motion.roster.current(anim) {
-            Some(rev) => appear(roster, ("roster-slide-anim", rev), 10., 0.),
-            None => roster.into_any_element(),
-        }
+            .children(is_text.then(|| self.offline_rows(cx)).flatten())
     }
 
     fn message_viewport(&self, list: impl IntoElement, cx: &Context<Self>) -> Div {
         let unread = self.new_below;
-        let away = self.scroll.max_offset().y + self.scroll.offset().y > px(140.);
-        let show = (unread > 0 || away) && !self.scrolling.following();
+        let latest = &self.motion.latest;
         let content = column().flex_1().min_h_0().min_w_0().child(list);
         column()
             .relative()
@@ -3639,9 +3747,10 @@ impl Workspace {
             .min_w_0()
             .overflow_hidden()
             .child(self.page_transition.feed(content))
-            .children(show.then(|| {
+            .children(latest.visible().then(|| {
                 let button = Button::new("jump-latest")
                     .small()
+                    .disabled(!latest.is_open())
                     .icon(IconName::ArrowDown)
                     .rounded_full()
                     .accessibility_label(crate::i18n::tr("滚动到最新消息"))
@@ -3658,15 +3767,9 @@ impl Workspace {
                 div()
                     .absolute()
                     .right_4()
-                    .bottom_3()
-                    .child(animate_slide_up(
-                        div().rounded_full().shadow_md().child(button),
-                        self.profile
-                            .preferences
-                            .page_animations
-                            .then_some("jump-latest-appear"),
-                        6.,
-                    ))
+                    .bottom(px(4. + 8. * latest.amount()))
+                    .opacity(latest.amount())
+                    .child(div().rounded_full().shadow_md().child(button))
             }))
     }
 
@@ -3686,7 +3789,7 @@ impl Workspace {
             .px_2()
             .py(px(if compact { 2. } else { 5. }))
             .rounded_md()
-            .hover(|v| v.bg(rgb(0xf0f4fa)))
+            .hover(|v| v.bg(Tone::MessageHover.color()))
             .child(picture)
             .child(
                 column()
@@ -3704,12 +3807,14 @@ impl Workspace {
                                     .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if mine { BLUE } else { INK }))
+                                    .text_color(
+                                        if mine { Tone::MyName } else { Tone::PeerName }.color(),
+                                    )
                                     .child(name.to_string()),
                             )
                             .child(
                                 secondary(local_time(at))
-                                    .text_color(rgb(DIM))
+                                    .text_color(Tone::Timestamp.color())
                                     .flex_shrink_0(),
                             ),
                     )
@@ -3887,12 +3992,14 @@ impl Workspace {
                                     .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if mine { BLUE } else { INK }))
+                                    .text_color(
+                                        if mine { Tone::MyName } else { Tone::PeerName }.color(),
+                                    )
                                     .child(message.name.clone()),
                             )
                             .child(
                                 secondary(local_time(message.sent_at))
-                                    .text_color(rgb(DIM))
+                                    .text_color(Tone::Timestamp.color())
                                     .flex_shrink_0(),
                             ),
                     )
@@ -3909,7 +4016,7 @@ impl Workspace {
                             ))
                             .min_w_0()
                             .text_size(px(15.))
-                            .text_color(rgb(INK))
+                            .text_color(Tone::Text.color())
                             .cursor_text()
                             .child(crate::chat_text::channel_text(
                                 &message.text,
@@ -3935,7 +4042,10 @@ impl Workspace {
                 .px_2()
                 .py(px(if compact { 2. } else { 5. }))
                 .rounded_md()
-                .bg(tint(PAPER, 0xf0f4fa, hover))
+                .bg(Tone::Chat
+                    .color()
+                    .blend(Tone::MessageHover.color().opacity(hover))
+                    .blend(rgb(BLUE_BG).opacity(self.motion.posts.emphasis(message.client_id))))
                 .children(highlight.map(|(_, _, revision)| {
                     let wash = div()
                         .absolute()
@@ -3944,7 +4054,7 @@ impl Workspace {
                         .bg(rgb(BLUE_BG))
                         .border_l_2()
                         .border_color(rgb(BLUE));
-                    if self.profile.preferences.page_animations && !cx.reduce_motion() {
+                    if self.motion.enabled {
                         wash.with_animation(
                             ("quote-flash", revision),
                             Animation::new(Duration::from_millis(1050)).with_max_fps(24.),
@@ -4225,7 +4335,11 @@ impl Workspace {
                 .px_3()
                 .py_0p5()
                 .rounded_full()
-                .bg(rgb(WASH))
+                .bg(tint(
+                    WASH,
+                    BLUE_BG,
+                    self.motion.posts.emphasis(message.client_id),
+                ))
                 .border_1()
                 .border_color(rgb(0xe5ecf4))
                 .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(text))
@@ -4401,6 +4515,8 @@ impl Workspace {
     fn message_list(&self, cx: &Context<Self>) -> Stateful<Div> {
         column()
             .id("messages")
+            .bg(Tone::Chat.color())
+            .text_color(Tone::Text.color())
             .flex_1()
             .min_h_0()
             .smooth_list(self, "messages", cx)
@@ -4416,7 +4532,7 @@ impl Workspace {
         if let Some((channel, id)) = self.editing_post
             && self.text_room() == Some(channel)
         {
-            return column()
+            let editor = column()
                 .p_3()
                 .bg(rgb(WASH))
                 .gap_1()
@@ -4453,6 +4569,11 @@ impl Workspace {
                             |this, _, _| this.editing_post = None,
                         )),
                 );
+            return column().flex_shrink_0().child(enter(
+                editor,
+                ("composer-edit", id as usize),
+                EntranceStyle::Rise,
+            ));
         }
         let file_blocked = self.file_block();
         let attach_disabled = file_blocked.is_some();
@@ -4530,12 +4651,10 @@ impl Workspace {
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgb(LINE))
-            .bg(rgb(PAPER))
+            .bg(Tone::Composer.color())
             .child(tools);
         if enabled {
-            let send_rev = self
-                .motion
-                .send_revision(self.profile.preferences.page_animations);
+            let send_rev = self.motion.send_revision(self.motion.enabled);
             let send_btn = animate_send_launch(
                 action(
                     "send",
@@ -4563,27 +4682,33 @@ impl Workspace {
         column()
             .flex_shrink_0()
             .children(
-                (enabled && self.emoji)
-                    .then(|| appear(self.emoji_picker(cx), "emoji-appear", 0., 5.)),
+                (enabled && self.motion.emoji.visible())
+                    .then(|| self.motion.emoji.fold(self.emoji_picker(cx))),
             )
-            .children(self.files.problem.as_ref().map(|problem| {
-                row()
-                    .px_4()
-                    .gap_1()
-                    .child(
-                        secondary(crate::i18n::system(problem))
-                            .text_color(rgb(RED))
-                            .flex_1(),
-                    )
-                    .child(icon_action(
-                        "dismiss-problem",
-                        crate::i18n::tr("关闭"),
-                        IconName::X,
-                        false,
-                        cx,
-                        |this, _, _| this.files.problem = None,
-                    ))
-            }))
+            .children(
+                self.files
+                    .problem
+                    .as_ref()
+                    .map(|problem| {
+                        row()
+                            .px_4()
+                            .gap_1()
+                            .child(
+                                secondary(crate::i18n::system(problem))
+                                    .text_color(rgb(RED))
+                                    .flex_1(),
+                            )
+                            .child(icon_action(
+                                "dismiss-problem",
+                                crate::i18n::tr("关闭"),
+                                IconName::X,
+                                false,
+                                cx,
+                                |this, _, _| this.files.problem = None,
+                            ))
+                    })
+                    .map(|row| enter(row, "attachment-error", EntranceStyle::Drop)),
+            )
             .children(self.inline_drafts(cx))
             .children(
                 enabled
@@ -4634,7 +4759,11 @@ impl Workspace {
                                 cx,
                                 |this, _, _| this.clear_reply(),
                             ));
-                        appear(bar, ("reply-appear", reply_id as usize), 0., 4.)
+                        enter(
+                            bar,
+                            ("reply-appear", reply_id as usize),
+                            EntranceStyle::Rise,
+                        )
                     }),
             )
             .child(view)
@@ -4885,7 +5014,9 @@ fn rail_item_styled(
                             .justify_center()
                             .rounded(px(radius))
                             .bg(if active {
-                                tint(BLUE, 0x2a69dc, level)
+                                Tone::ActiveServer
+                                    .color()
+                                    .blend(Tone::ActiveServer.foreground().opacity(0.07 * level))
                             } else {
                                 tint(0x263e60, 0x345d9d, level)
                             })
@@ -4905,7 +5036,7 @@ fn rail_item_styled(
                                     .rounded_full()
                                     .bg(rgb(color))
                                     .border_1()
-                                    .border_color(rgb(RAIL))
+                                    .border_color(Tone::Rail.color())
                             })),
                     )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -4925,14 +5056,14 @@ fn rail_item_styled(
                     .px(px(4.))
                     .justify_center()
                     .rounded_full()
-                    .bg(rgb(0xd93b48))
+                    .bg(Tone::Badge.color())
                     .border_1()
-                    .border_color(rgb(RAIL))
-                    .text_color(rgb(PAPER))
+                    .border_color(Tone::Rail.color())
+                    .text_color(Tone::Badge.foreground())
                     .text_size(px(10.))
                     .line_height(px(10.))
                     .font_weight(FontWeight::BOLD)
-                    .child(text)
+                    .child(enter(div().child(text), "badge-in", EntranceStyle::Accent))
             })),
     )
 }
@@ -5002,7 +5133,11 @@ fn server_mark(name: &str, active: bool) -> Div {
     div()
         .text_size(px(15.))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(if active { PAPER } else { 0xdce8ff }))
+        .text_color(if active {
+            Tone::ActiveServer.foreground()
+        } else {
+            rgb(0xdce8ff)
+        })
         .child(initials)
 }
 
@@ -5062,6 +5197,10 @@ fn dock_identity(name: &str, caption: &str) -> Div {
 }
 
 fn dock_identity_tinted(name: &str, caption: &str, caption_color: u32) -> Div {
+    identity_labels(name, caption, rgb(INK), rgb(caption_color))
+}
+
+fn identity_labels(name: &str, caption: &str, name_color: Rgba, caption_color: Rgba) -> Div {
     column()
         .min_w_0()
         .flex_1()
@@ -5069,14 +5208,14 @@ fn dock_identity_tinted(name: &str, caption: &str, caption_color: u32) -> Div {
             div()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(INK))
+                .text_color(name_color)
                 .truncate()
                 .child(name.to_owned()),
         )
         .child(
             div()
                 .text_size(px(11.))
-                .text_color(rgb(caption_color))
+                .text_color(caption_color)
                 .truncate()
                 .child(caption.to_owned()),
         )
@@ -5134,33 +5273,12 @@ fn status_dot(
     }
 }
 
-pub(crate) fn appear<E: IntoElement + Styled + 'static>(
-    element: E,
-    id: impl Into<ElementId>,
-    x: f32,
-    y: f32,
-) -> AnyElement {
-    element
-        .relative()
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(155)).with_easing(ease),
-            move |el, p| {
-                el.top(px(y * (1. - p)))
-                    .left(px(x * (1. - p)))
-                    .opacity(0.48 + 0.52 * p)
-            },
-        )
-        .into_any_element()
-}
-
 fn animate_slide_up<E: IntoElement + Styled + 'static>(
     element: E,
     id: Option<impl Into<ElementId>>,
-    distance: f32,
 ) -> AnyElement {
     match id {
-        Some(id) => appear(element, id, 0., distance),
+        Some(id) => enter(element, id, EntranceStyle::Rise).into_any_element(),
         None => element.into_any_element(),
     }
 }
@@ -5238,8 +5356,16 @@ fn unread_pill(count: usize) -> Div {
         .px(px(4.5))
         .justify_center()
         .rounded_full()
-        .bg(rgb(0x7c8b9e))
-        .text_color(rgb(PAPER))
+        .bg(if Tone::Badge.custom() {
+            Tone::Badge.color()
+        } else {
+            rgb(0x7c8b9e)
+        })
+        .text_color(if Tone::Badge.custom() {
+            Tone::Badge.foreground()
+        } else {
+            rgb(PAPER)
+        })
         .text_size(px(10.))
         .line_height(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
@@ -5614,14 +5740,18 @@ fn bubble_meta(name: &str, detail: String, mine: bool, error: bool) -> Div {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(if error { RED } else { DIM }))
+                    .text_color(if error {
+                        rgb(RED)
+                    } else {
+                        Tone::Timestamp.color()
+                    })
                     .child(detail),
             )
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(12.))
-                    .text_color(rgb(BLUE))
+                    .text_color(Tone::MyName.color())
                     .child(name.to_owned()),
             )
     } else {
@@ -5631,20 +5761,25 @@ fn bubble_meta(name: &str, detail: String, mine: bool, error: bool) -> Div {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(12.))
-                    .text_color(rgb(INK))
+                    .text_color(Tone::PeerName.color())
                     .child(name.to_owned()),
             )
-            .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(detail))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(Tone::Timestamp.color())
+                    .child(detail),
+            )
     }
 }
 
 fn static_reply_quote_card(reply: &MessageReply, on_soft_blue: bool) -> AnyElement {
     let (bg_color, bar_color, name_color, body_color) = if on_soft_blue {
         (
-            rgba(0x235fce16),
-            rgba(0x235fceaa),
-            rgba(0x172641ee),
-            rgba(0x53657fee),
+            rgb(BLUE).opacity(0.09),
+            rgb(BLUE).opacity(0.67),
+            rgb(INK),
+            rgb(MUTED),
         )
     } else {
         (
@@ -5708,13 +5843,23 @@ fn chat_bubble(
     reply: Option<AnyElement>,
 ) -> impl IntoElement {
     let (bubble_bg, bubble_border, bubble_fg, sel_bg) = if error {
-        (RED_BG, 0xf2b5be, RED, rgba(0xa8334038))
+        (rgb(RED_BG), 0xf2b5be, rgb(RED), rgb(RED).opacity(0.22))
     } else if pending {
-        (0xe8f1ff, 0xadc8fb, INK, rgba(0x235fce38))
+        (rgb(0xe8f1ff), 0xadc8fb, rgb(INK), rgb(BLUE).opacity(0.22))
     } else if mine {
-        (BLUE, 0x1e55bd, PAPER, rgba(0xffffff55))
+        (
+            Tone::Outgoing.color(),
+            0x1e55bd,
+            Tone::OutgoingText.color(),
+            Tone::OutgoingText.color().opacity(0.28),
+        )
     } else {
-        (CLOUD, 0xe1e9f4, INK, rgba(0x235fce38))
+        (
+            Tone::Incoming.color(),
+            0xe1e9f4,
+            Tone::IncomingText.color(),
+            rgb(BLUE).opacity(0.22),
+        )
     };
     column()
         .id(id)
@@ -5727,11 +5872,11 @@ fn chat_bubble(
         .rounded(px(14.))
         .when(mine, |b| b.rounded_tr(px(4.)))
         .when(!mine, |b| b.rounded_tl(px(4.)))
-        .bg(rgb(bubble_bg))
+        .bg(bubble_bg)
         .border_1()
         .border_color(rgb(bubble_border))
         .text_size(px(14.))
-        .text_color(rgb(bubble_fg))
+        .text_color(bubble_fg)
         .children(reply)
         .child(
             div().min_w_0().cursor_text().child(
@@ -5755,13 +5900,10 @@ mod transition_tests {
         let unmute = motion.mic.update(false, true).unwrap();
         assert!(unmute > first_mute);
 
-        motion.note_room_expanded(7, true);
-        let exp = motion.expanded_revision(7, true).unwrap();
-        assert_eq!(motion.expanded_revision(7, false), None);
-        motion.note_room_collapsed(7);
-        assert_eq!(motion.expanded_revision(7, true), None);
-        motion.note_room_expanded(7, true);
-        assert!(motion.expanded_revision(7, true).unwrap() > exp);
+        motion.toggle_branch(7, true);
+        assert_eq!(motion.branches[&7].amount(), 1.);
+        motion.toggle_branch(7, false);
+        assert_eq!(motion.branches.len(), 1);
 
         assert_eq!(motion.send_revision(true), None);
         motion.note_message_sent(true);

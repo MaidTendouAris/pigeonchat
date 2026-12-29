@@ -1216,7 +1216,13 @@ impl SubWindow {
                         ("section-enter", self.server_section as usize),
                     )),
             )
-            .children(show_file_draft_bar.then(|| self.render_file_draft_bar(ws, cx)));
+            .children(show_file_draft_bar.then(|| {
+                crate::motion::enter(
+                    self.render_file_draft_bar(ws, cx),
+                    "file-draft-in",
+                    crate::motion::EntranceStyle::Rise,
+                )
+            }));
 
         row()
             .items_stretch()

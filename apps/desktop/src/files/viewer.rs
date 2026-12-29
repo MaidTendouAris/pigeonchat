@@ -644,12 +644,13 @@ impl MediaViewer {
                         }
                     }))
                     .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(LINE))
-                            .child(div().w(relative(pct)).h_full().bg(rgb(BLUE)).rounded_full()),
+                        div().w_full().h(px(4.)).rounded_full().bg(rgb(LINE)).child(
+                            div()
+                                .w(relative(pct))
+                                .h_full()
+                                .bg(crate::appearance::ColorRole::Slider.color())
+                                .rounded_full(),
+                        ),
                     ),
             )
             .child(controls)

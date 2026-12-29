@@ -1,5 +1,6 @@
 use crate::appearance::rgb;
 use crate::scrolling::SmoothList as _;
+mod accent;
 mod audio_tools;
 mod connections;
 
@@ -127,6 +128,7 @@ impl SettingsPage {
 }
 
 pub struct SettingsControls {
+    pub(crate) accent: accent::AccentEditor,
     gain: Entity<SliderState>,
     volume: Entity<SliderState>,
     #[cfg(windows)]
@@ -240,6 +242,7 @@ impl SettingsControls {
         )
         .detach();
         Self {
+            accent: accent::AccentEditor::new(window, cx, prefs),
             #[cfg(windows)]
             transparency: overlay_slider(cx, prefs.overlay.background_transparency, false),
             #[cfg(windows)]
@@ -584,7 +587,7 @@ impl Workspace {
                         note
                     })
                     .children((mode == VoiceMode::PushToTalk).then(|| {
-                        row().gap_3().child(keycap(key_name(self.key()))).child(
+                        crate::motion::enter(row().gap_3().child(keycap(key_name(self.key()))).child(
                             action(
                                 "configure-ptt",
                                 crate::i18n::tr("设置按键"),
@@ -593,7 +596,7 @@ impl Workspace {
                                 |this, _, _| this.open_settings(SettingsPage::Hotkeys),
                             )
                             .small(),
-                        )
+                        ), "ptt-options-in", crate::motion::EntranceStyle::Drop)
                     })),
             )
             .child(self.microphone_test(cx))
@@ -766,9 +769,12 @@ impl Workspace {
                 div().flex_1().h_full().rounded_sm().bg(rgb(color))
             })))
             .children(activation.then(|| {
-                secondary(crate::i18n::tr(
-                    "蓝色刻度标出当前激活阈值，可拖动下方滑块微调",
-                ))
+                crate::motion::fade_in(
+                    secondary(crate::i18n::tr(
+                        "蓝色刻度标出当前激活阈值，可拖动下方滑块微调",
+                    )),
+                    "activation-in",
+                )
             }))
     }
 
@@ -1528,10 +1534,10 @@ impl Workspace {
                     Look::Outline
                 },
                 cx,
-                move |this, _, cx| {
+                move |this, window, cx| {
                     this.profile.preferences.appearance = mode;
                     this.persist();
-                    crate::appearance::apply(mode, cx);
+                    this.refresh_appearance(window, cx);
                 },
             )
         });
@@ -1573,7 +1579,9 @@ impl Workspace {
                 .child(tr("开机自启动"))
                 .children(choices)
         });
-        group(tr("窗口布局")).child(row().gap_2().flex_wrap().child(tr("主题")).children(themes)).children(startup)
+        group(tr("窗口布局")).child(row().gap_2().flex_wrap().child(tr("主题")).children(themes))
+            .child(self.accent_settings(cx))
+            .children(startup)
         .child(row().gap_2().flex_wrap().child("Language / 语言").children([
                 (pigeon_client::Language::System,crate::i18n::tr("跟随系统")),
                 (pigeon_client::Language::English,"English"),
@@ -2254,7 +2262,16 @@ fn nav_choice(
                 .flex_1()
                 .min_w_0()
                 .gap_2()
-                .child(icon(symbol, if selected { BLUE } else { DIM }, 15.))
+                .child(if selected {
+                    crate::motion::enter(
+                        div().child(icon(symbol, BLUE, 15.)),
+                        "settings-picked",
+                        crate::motion::EntranceStyle::Accent,
+                    )
+                    .into_any_element()
+                } else {
+                    div().child(icon(symbol, DIM, 15.)).into_any_element()
+                })
                 .child(
                     div()
                         .flex_1()

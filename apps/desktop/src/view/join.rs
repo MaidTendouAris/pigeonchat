@@ -15,7 +15,7 @@ fn welcome_banner(title: &'static str, compact: bool) -> Div {
         .h(px(height))
         .flex_shrink_0()
         .justify_center()
-        .bg(rgb(BLUE))
+        .bg(fill())
         .rounded_t_xl()
         .child(
             img(SKY.clone())
@@ -30,7 +30,7 @@ fn welcome_banner(title: &'static str, compact: bool) -> Div {
             column()
                 .px(px(if compact { 16. } else { 26. }))
                 .gap_1()
-                .text_color(rgb(PAPER))
+                .text_color(on_fill())
                 .child(
                     div()
                         .text_size(px(if compact { 19. } else { 26. }))
@@ -41,7 +41,7 @@ fn welcome_banner(title: &'static str, compact: bool) -> Div {
                 .when(!compact, |header| {
                     header.child(
                         div()
-                            .text_color(rgb(0xe1efff))
+                            .text_color(on_fill())
                             .text_size(px(13.))
                             .line_height(px(20.))
                             .child(tr("与好友一起聊天、畅玩游戏")),
@@ -325,13 +325,11 @@ impl Workspace {
         )
         .small()
         .disabled(self.is_attempting_connection())
-        .icon(if expanded {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        });
+        .icon(
+            icon(IconName::ChevronDown, DIM, 14.)
+                .rotate(radians(PI * self.motion.advanced.amount())),
+        );
         column()
-            .gap_2()
             .child(row().justify_between().gap_2().child(toggle).when(
                 (custom || default != DEFAULT_PORT) && !expanded,
                 |line| {
@@ -349,56 +347,66 @@ impl Workspace {
                     )
                 },
             ))
-            .when(expanded, |section| {
+            .when(self.motion.advanced.visible(), |section| {
                 section.child(
-                    column()
-                        .id("join-port")
-                        .test_support()
-                        .p_3()
-                        .gap_1()
-                        .bg(rgb(CLOUD))
-                        .rounded_lg()
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("端口")))
+                    self.motion.advanced.fold(
+                        column().pt_2().child(
+                            column()
+                                .id("join-port")
+                                .test_support()
+                                .p_3()
+                                .gap_1()
+                                .bg(rgb(CLOUD))
+                                .rounded_lg()
                                 .child(
-                                    div().w(px(108.)).child(
-                                        Input::new(&self.fields.port)
-                                            .aria_label(tr("端口"))
-                                            .cleanable(false)
-                                            .disabled(
-                                                self.backup_busy || self.is_attempting_connection(),
-                                            ),
-                                    ),
-                                )
-                                .when(custom, |line| {
-                                    line.child(
-                                        action(
-                                            "reset-join-port",
-                                            tr("恢复默认"),
-                                            Look::Ghost,
-                                            cx,
-                                            |this, window, cx| {
-                                                set(&this.fields.port, "", window, cx);
-                                                this.clear_join_secrets(window, cx);
-                                            },
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(tr("端口")),
                                         )
-                                        .small()
-                                        .disabled(
-                                            self.backup_busy || self.is_attempting_connection(),
-                                        ),
-                                    )
+                                        .child(
+                                            div().w(px(108.)).child(
+                                                Input::new(&self.fields.port)
+                                                    .aria_label(tr("端口"))
+                                                    .cleanable(false)
+                                                    .disabled(
+                                                        self.backup_busy
+                                                            || self.is_attempting_connection(),
+                                                    ),
+                                            ),
+                                        )
+                                        .when(custom, |line| {
+                                            line.child(
+                                                action(
+                                                    "reset-join-port",
+                                                    tr("恢复默认"),
+                                                    Look::Ghost,
+                                                    cx,
+                                                    |this, window, cx| {
+                                                        set(&this.fields.port, "", window, cx);
+                                                        this.clear_join_secrets(window, cx);
+                                                    },
+                                                )
+                                                .small()
+                                                .disabled(
+                                                    self.backup_busy
+                                                        || self.is_attempting_connection(),
+                                                ),
+                                            )
+                                        }),
+                                )
+                                .child(if invalid {
+                                    secondary(tr("端口须为 1–65535")).text_color(rgb(RED))
+                                } else {
+                                    secondary(localized!(
+                                        "留空使用默认端口 {default}。",
+                                        "Leave blank to use port {default}."
+                                    ))
                                 }),
-                        )
-                        .child(if invalid {
-                            secondary(tr("端口须为 1–65535")).text_color(rgb(RED))
-                        } else {
-                            secondary(localized!(
-                                "留空使用默认端口 {default}。",
-                                "Leave blank to use port {default}."
-                            ))
-                        }),
+                        ),
+                    ),
                 )
             })
     }

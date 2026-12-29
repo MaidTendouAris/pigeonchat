@@ -495,7 +495,7 @@ impl Workspace {
             .track_scroll(&p.scroll);
             popup = popup.child(list);
         }
-        view.child(popup)
+        view.child(crate::motion::fade_in(popup, "mention-enter"))
     }
 }
 

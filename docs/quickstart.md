@@ -16,7 +16,7 @@
 
 ## 准备环境
 
-- 桌面端使用 gpui-kit 1.0.0。安装 rustup 后，在项目目录运行 Cargo 会按 `rust-toolchain.toml` 使用 Rust 1.100.1，不影响其他项目的默认工具链。
+- 桌面端使用 gpui-kit 1.2.0。安装 rustup 后，在项目目录运行 Cargo 会按 `rust-toolchain.toml` 使用 Rust 1.100.1，不影响其他项目的默认工具链。
 - Windows 桌面端需要 Visual Studio 的「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake 和 Git。用 CMake 构建随包提供的 Opus，用 Rust 的 SQLite 绑定构建 SQLite。
 - Linux 无界面服务端需要 Rust 和可用的 C 编译工具链。只构建 `pigeon-server` 时，Cargo 会跳过桌面和音频包。
 

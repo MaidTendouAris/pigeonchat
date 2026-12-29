@@ -2066,3 +2066,52 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 邀请码已生成	Invites generated
 上一页	Previous page
 连接中…	Connecting…
+主题色	Accent color
+主题色号	Accent hex code
+自定义	Customize
+色相	Hue
+饱和度	Saturation
+明度	Lightness
+复制色号	Copy HEX
+已复制色号	Hex code copied
+# 聊天频道	# general
+请输入 3 位或 6 位十六进制色号，如 #5865F2。	Enter a 3- or 6-digit hex code, such as #5865F2.
+输入色号或拖动滑块即可更改主题色。文字颜色会自动调整。	Type a hex code or drag the sliders. Text colors adjust automatically.
+高级配色	Advanced colors
+控件	Controls
+导航	Navigation
+聊天	Chat
+主要按钮	Primary buttons
+滑块与进度条	Sliders and progress
+焦点边框	Focus ring
+分隔线	Dividers
+未读徽标	Unread badges
+服务器栏	Server rail
+选中服务器	Selected server
+频道栏背景	Channel sidebar
+选中频道	Selected channel
+成员栏背景	Member sidebar
+成员昵称	Member names
+聊天区背景	Chat background
+消息正文	Message text
+我的昵称	My name
+他人昵称	Other names
+消息时间	Timestamps
+聊天链接	Chat links
+提及背景	Mention background
+消息悬停	Message hover
+输入栏背景	Composer background
+发出的气泡	Outgoing bubble
+收到的气泡	Incoming bubble
+发出的文字	Outgoing text
+收到的文字	Incoming text
+恢复自动	Use automatic
+全部恢复自动	Reset all overrides
+确认清除本模式配色	Confirm reset for this mode
+按回车键或移开焦点应用三位色号。	Press Enter or leave the field to apply a three-digit code.
+文字与背景对比度偏低，可调整明度或恢复自动配色。	Low text contrast. Adjust lightness or use automatic colors.
+已单独设置，切换主题色时保留此颜色。	This color stays the same when the accent changes.
+当前为自动配色，输入色号或拖动滑块即可单独设置。	Automatic color. Type a hex code or drag a slider to override it.
+你好！	Hello!
+晚上好！	Good evening!
+恢复内置主题色，保留高级配色。	Restore the built-in accent and keep advanced colors.

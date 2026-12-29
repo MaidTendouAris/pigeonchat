@@ -66,7 +66,7 @@ fn main() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             i18n::apply(profile.preferences.language);
-            crate::appearance::apply(profile.preferences.appearance, cx);
+            crate::appearance::apply(&profile.preferences, cx);
             let silent = cfg!(windows)
                 && profile.preferences.startup
                 && profile.preferences.start_hidden

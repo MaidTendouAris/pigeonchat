@@ -2705,12 +2705,12 @@ impl SubWindow {
                     }))
                     .child(secondary(status)),
             )
-            .children(search.results.iter().map(|msg| {
+            .children(search.results.iter().enumerate().map(|(index, msg)| {
                 let text = msg.text.clone();
                 let channel = msg.channel;
                 let mid = msg.id;
                 let title = ws.channel(channel).map_or("", |c| c.channel.name.as_str());
-                card()
+                let result = card()
                     .id(("search-result", msg.id as usize))
                     .p_3()
                     .child(
@@ -2766,7 +2766,12 @@ impl SubWindow {
                                 )
                                 .small(),
                             ),
-                    )
+                    );
+                if index < 8 {
+                    crate::motion::fade_in(result, ("match-enter", mid as usize)).into_any_element()
+                } else {
+                    result.into_any_element()
+                }
             }))
             .children(search.more.then(|| {
                 win_action(
@@ -3265,10 +3270,9 @@ impl Render for SubWindow {
                     cx.stop_propagation();
                 }
             }))
-            .children(
-                self.notice_bar(cx)
-                    .map(|bar| crate::view::appear(bar, "notice-enter", 0., -4.)),
-            )
+            .children(self.notice_bar(cx).map(|bar| {
+                crate::motion::enter(bar, "notice-enter", crate::motion::EntranceStyle::Drop)
+            }))
             .child(crate::motion::fade_in(
                 column().flex_1().min_w_0().min_h_0().child(body),
                 "window-content",

@@ -285,6 +285,14 @@ pub struct Preferences {
     pub page_animations: bool,
     pub close_to_tray: bool,
     pub appearance: Appearance,
+    /// Desktop accent in 0xRRGGBB. None uses the built-in light/dark palette.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<u32>,
+    // Only explicitly chosen colors are stored. Other controls track the accent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub light_colors: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dark_colors: BTreeMap<String, u32>,
     pub startup: bool,
     pub start_hidden: bool,
     pub tray_hint_seen: bool,
@@ -319,6 +327,9 @@ impl Default for Preferences {
             page_animations: true,
             close_to_tray: true,
             appearance: Appearance::default(),
+            accent_color: None,
+            light_colors: BTreeMap::new(),
+            dark_colors: BTreeMap::new(),
             startup: false,
             start_hidden: false,
             tray_hint_seen: false,
@@ -337,6 +348,10 @@ impl Default for Preferences {
 
 impl Preferences {
     fn clamp(&mut self) {
+        self.accent_color = self.accent_color.filter(|&rgb| rgb <= 0xffffff);
+        for colors in [&mut self.light_colors, &mut self.dark_colors] {
+            colors.retain(|_, rgb| *rgb <= 0xffffff);
+        }
         self.input_gain = self.input_gain.min(200);
         self.application_volume = self.application_volume.min(200);
         self.output_volume = self.output_volume.min(100);
@@ -810,6 +825,32 @@ mod tests {
         store.save_server_passwords(&BTreeMap::new())?;
         assert!(!path.exists());
         assert!(store.server_passwords()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_colors_round_trip_without_requiring_new_fields_in_legacy_profiles() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ProfileStore::open(directory.path().to_owned())?;
+        fs::write(
+            directory.path().join("profile.json"),
+            r#"{"preferences":{"compact":true}}"#,
+        )?;
+        let mut profile = store.profile()?;
+        let prefs = &mut profile.preferences;
+        assert!(prefs.accent_color.is_none());
+        assert!(prefs.light_colors.is_empty() && prefs.dark_colors.is_empty());
+        prefs.accent_color = Some(0x99ff77);
+        prefs.light_colors.insert("chat".into(), 0xffffff);
+        prefs.dark_colors.insert("chat".into(), 0);
+        prefs.dark_colors.insert("invalid".into(), 0x1000000);
+        store.save(&profile)?;
+        let saved = store.profile()?.preferences;
+        assert!(saved.compact);
+        assert_eq!(saved.accent_color, Some(0x99ff77));
+        assert_eq!(saved.light_colors["chat"], 0xffffff);
+        assert_eq!(saved.dark_colors["chat"], 0);
+        assert!(!saved.dark_colors.contains_key("invalid"));
         Ok(())
     }
 

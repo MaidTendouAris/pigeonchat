@@ -1,9 +1,6 @@
 //! No HTML, remote previews or prefetching. Only validated HTTP(S) links leave the app.
-use crate::appearance::rgb;
-use crate::{
-    mentions,
-    view::{BLUE, BLUE_BG},
-};
+use crate::appearance::{ColorRole, rgb};
+use crate::{mentions, view::BLUE};
 use gpui_kit::{
     base::{
         SelectableText, TextSelection, TextSelectionHandle, TextSelectionRegistration,
@@ -256,7 +253,15 @@ impl RenderOnce for Spoiler {
         let visible = *flag.read(cx);
         crate::view::column()
             .gap_1()
-            .child(if visible { self.shown } else { self.hidden })
+            .child(if visible {
+                crate::motion::fade_in(
+                    crate::view::column().min_w_0().child(self.shown),
+                    ElementId::NamedChild(self.id.clone().into(), "reveal".into()),
+                )
+                .into_any_element()
+            } else {
+                self.hidden
+            })
             .child(
                 crate::view::row().child(
                     Button::new(self.id)
@@ -388,8 +393,24 @@ fn rich_text(parsed: Inline, id: ElementId, state: &Snapshot) -> AnyElement {
         marks.push((
             range,
             HighlightStyle {
-                color: Some(rgb(if mine { 0x925808 } else { BLUE }).into()),
-                background_color: Some(rgb(if mine { 0xffedbf } else { BLUE_BG }).into()),
+                color: Some(
+                    if mine {
+                        rgb(0x925808)
+                    } else if ColorRole::Mention.custom() {
+                        ColorRole::Mention.foreground()
+                    } else {
+                        rgb(BLUE)
+                    }
+                    .into(),
+                ),
+                background_color: Some(
+                    if mine {
+                        rgb(0xffedbf)
+                    } else {
+                        ColorRole::Mention.color()
+                    }
+                    .into(),
+                ),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
             },
@@ -399,7 +420,7 @@ fn rich_text(parsed: Inline, id: ElementId, state: &Snapshot) -> AnyElement {
         marks.push((
             range.clone(),
             HighlightStyle {
-                color: Some(rgb(BLUE).into()),
+                color: Some(ColorRole::Link.color().into()),
                 underline: Some(UnderlineStyle {
                     thickness: px(1.),
                     color: None,
@@ -419,7 +440,7 @@ fn rich_text(parsed: Inline, id: ElementId, state: &Snapshot) -> AnyElement {
     if links.is_empty() {
         return SelectableText::new(id, text.to_owned())
             .highlights(marks)
-            .selection_color(rgba(0x235fce38).into())
+            .selection_color(rgb(BLUE).opacity(0.22).into())
             .into_any_element();
     }
 
@@ -487,7 +508,7 @@ impl RenderOnce for LinkedText {
                             };
                             w.paint_quad(fill(
                                 Bounds::from_corners(point(a, y), point(b, y + height)),
-                                rgba(0x235fce38),
+                                rgb(BLUE).opacity(0.22),
                             ));
                             y += height;
                         }

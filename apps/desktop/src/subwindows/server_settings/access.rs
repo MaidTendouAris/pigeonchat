@@ -303,30 +303,34 @@ impl SubWindow {
                         .take(4)
                         .map(|(idx, code)| {
                             let code = code.clone();
-                            row()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_color(rgb(INK))
-                                        .child(code.clone()),
-                                )
-                                .child(
-                                    win_action(
-                                        ("copy-code", idx),
-                                        tr("复制"),
-                                        Look::Ghost,
-                                        cx,
-                                        move |this, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code.clone(),
-                                            ));
-                                            this.numeric.invite_notice =
-                                                Some(tr("邀请码已复制").into());
-                                        },
+                            crate::motion::enter(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_color(rgb(INK))
+                                            .child(code.clone()),
                                     )
-                                    .small(),
-                                )
+                                    .child(
+                                        win_action(
+                                            ("copy-code", idx),
+                                            tr("复制"),
+                                            Look::Ghost,
+                                            cx,
+                                            move |this, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code.clone(),
+                                                ));
+                                                this.numeric.invite_notice =
+                                                    Some(tr("邀请码已复制").into());
+                                            },
+                                        )
+                                        .small(),
+                                    ),
+                                ("invite-enter", idx),
+                                crate::motion::EntranceStyle::FromRight,
+                            )
                         }),
                 )
                 .children((codes.len() > 4).then(|| {

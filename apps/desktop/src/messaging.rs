@@ -197,14 +197,12 @@ impl Workspace {
                     ),
             )
             .children(self.voice_request_bar(cx))
-            .children(
-                self.whisper_banner()
-                    .map(|bar| crate::view::appear(bar, "whisper-enter", 0., -4.)),
-            )
-            .children(
-                self.poke_banner(cx)
-                    .map(|bar| crate::view::appear(bar, "poke-enter", 0., -4.)),
-            )
+            .children(self.whisper_banner().map(|bar| {
+                crate::motion::enter(bar, "whisper-enter", crate::motion::EntranceStyle::Drop)
+            }))
+            .children(self.poke_banner(cx).map(|bar| {
+                crate::motion::enter(bar, "poke-enter", crate::motion::EntranceStyle::Drop)
+            }))
             .children(
                 self.tools()
                     .filter(|t| !t.announcement.is_empty())

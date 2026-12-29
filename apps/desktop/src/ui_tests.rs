@@ -433,9 +433,19 @@ fn channel_management_and_bookmark_default_are_discoverable(cx: &mut TestAppCont
     });
     with_subwindow(visual, &model, &SubWindowKey::ChannelEditor, |w, cx| {
         assert!(w.find("popup-menu").visible());
+        // GPUI Kit 1.2 opens the list on the checked rate. Down advances
+        // from the displayed default of 28 kbps to the next option.
+        assert_eq!(
+            model
+                .read(cx)
+                .channel_form
+                .voice_kbps
+                .unwrap_or(pigeon_protocol::DEFAULT_VOICE_KBPS),
+            28
+        );
         w.press("down", cx);
         w.press("enter", cx);
-        assert_eq!(model.read(cx).channel_form.voice_kbps, Some(8));
+        assert_eq!(model.read(cx).channel_form.voice_kbps, Some(32));
     });
     visual.update(|window, cx| {
         model.update(cx, |this, cx| {
@@ -3330,8 +3340,20 @@ fn cache_capacity_setting_is_persistent_and_rejects_bad_input(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppContext) {
+    check_chat_wheel(cx, false);
+}
+
+#[gpui_kit::test]
+fn chat_wheel_keeps_interpolating_with_an_active_accessibility_tree(cx: &mut TestAppContext) {
+    check_chat_wheel(cx, true);
+}
+
+fn check_chat_wheel(cx: &mut TestAppContext, accessible: bool) {
     use gpui_kit::{ScrollDelta, ScrollEvent, point};
     let (model, visual, _dir, _rt) = client(cx);
+    if accessible {
+        visual.simulate_accessibility_activation();
+    }
     visual.simulate_resize(size(px(1080.), px(740.)));
     let (position, scroll) = visual.update(|w, cx| {
         model.update(cx, |ws, cx| {
@@ -3362,6 +3384,7 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
         });
         w.render_frame(cx);
         let handle = model.read(cx).scroll.clone();
+        assert_eq!(w.is_a11y_active(), accessible);
         assert!(handle.max_offset().y > px(200.));
         handle.set_offset(point(px(0.), px(-100.)));
         w.render_frame(cx);
@@ -3378,19 +3401,11 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
         (initial - px(-100.)).abs() < px(1.),
         "wheel jumped {initial:?}"
     );
-    visual.update(|w, cx| {
-        cx.background_executor()
-            .advance_clock(std::time::Duration::from_millis(35));
-        w.simulate_next_frame(cx);
-        w.render_frame(cx);
-    });
+    visual.update(|w, cx| motion_frame(w, cx, 35));
     let middle = scroll.offset().y;
     assert!(middle < initial, "no scroll {middle:?}");
     visual.update(|w, cx| {
-        cx.background_executor()
-            .advance_clock(std::time::Duration::from_millis(170));
-        w.simulate_next_frame(cx);
-        w.render_frame(cx);
+        motion_frame(w, cx, 170);
         assert!(scroll.offset().y < middle);
         model.update(cx, |ws, cx| {
             ws.profile.preferences.page_animations = false;
@@ -3401,6 +3416,41 @@ fn cache_chat_wheel_interpolates_and_respects_reduced_motion(cx: &mut TestAppCon
     let previous = scroll.offset().y;
     visual.simulate_event(step());
     assert!(scroll.offset().y < previous);
+}
+
+#[gpui_kit::test]
+fn sidebar_wheel_yields_to_pixel_input_mid_glide(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let (model, visual, _dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(740.)));
+    visual.simulate_accessibility_activation();
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            let channels = &mut ws.snapshot.as_mut().unwrap().channels;
+            for id in 3..=35 {
+                let mut room = channels[1].clone();
+                room.channel.id = id;
+                room.channel.position = id;
+                room.channel.name = format!("Room {id}");
+                channels.push(room);
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let row = ("room", 5usize);
+        let start = w.find(row).bounds().top();
+        w.scroll(row, ScrollDelta::Lines(point(0., -3.)), cx);
+        assert_eq!(w.find(row).bounds().top(), start);
+        motion_frame(w, cx, 35);
+        let mid = w.find(row).bounds().top();
+        assert!(mid < start);
+        // A trackpad takes over immediately, even with a wheel frame queued.
+        w.scroll(row, ScrollDelta::Pixels(point(px(0.), px(8.))), cx);
+        let precise = w.find(row).bounds().top();
+        assert_eq!(precise, mid + px(8.));
+        motion_frame(w, cx, 220);
+        assert_eq!(w.find(row).bounds().top(), precise);
+    });
 }
 
 #[gpui_kit::test]
@@ -3625,9 +3675,14 @@ fn report_accessible_actions_and_server_settings_scroll(cx: &mut TestAppContext)
             cx,
         );
         w.render_frame(cx);
+        assert_eq!(w.find("invite-create").bounds().top(), top);
+        motion_frame(w, cx, 32);
+        let middle = w.find("invite-create").bounds().top();
+        assert!(middle < top);
+        motion_frame(w, cx, 260);
         let button = w.find("invite-create");
         assert!(button.visible());
-        assert!(button.bounds().top() < top);
+        assert!(button.bounds().top() < middle);
         assert!(
             w.debug_a11y_tree_json()
                 .unwrap()
@@ -3773,6 +3828,159 @@ fn motion_frame(w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, millis: u64) {
         .advance_clock(std::time::Duration::from_millis(millis));
     w.simulate_next_frame(cx);
     w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn motion_member_drawer_reverses_and_settles_on_blur(cx: &mut TestAppContext) {
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(710.)));
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    let narrow = visual.update(|w, cx| {
+        assert!(w.is_window_active());
+        w.render_frame(cx);
+        let feed = w.find("message-feed").bounds();
+        assert_eq!(
+            w.find("channel-members").bounds().size.height,
+            feed.size.height
+        );
+        let narrow = feed.size.width;
+        w.click("toggle-channel-members", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("message-feed").bounds().size.width, narrow);
+        motion_frame(w, cx, 65);
+        let mid = w.find("message-feed").bounds().size.width;
+        assert!(mid > narrow);
+        w.click("toggle-channel-members", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("message-feed").bounds().size.width, mid);
+        motion_frame(w, cx, 260);
+        assert_eq!(w.find("message-feed").bounds().size.width, narrow);
+        w.click("toggle-channel-members", cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 50);
+        assert!(w.try_find("channel-members").is_some());
+        narrow
+    });
+    visual.deactivate_window();
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(!w.is_window_active());
+        assert!(!model.read(cx).focused);
+        assert!(w.try_find("channel-members").is_none());
+        assert!(w.find("message-feed").bounds().size.width > narrow);
+    });
+}
+
+#[gpui_kit::test]
+fn motion_chat_keeps_the_tail_pinned_during_reflow_and_changes(cx: &mut TestAppContext) {
+    use pigeon_protocol::ServerFrame;
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(710.)));
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            for msg in ws.messages.get_mut(&1).unwrap().values_mut() {
+                msg.text = "wrap the line when the drawer opens ".repeat(4);
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let scroll = model.read(cx).scroll.clone();
+        for toggle in [
+            "toggle-channel-members",
+            "emoji-picker",
+            "toggle-channel-members",
+            "emoji-picker",
+        ] {
+            w.click(toggle, cx);
+            w.render_frame(cx);
+            for ms in [36, 48, 80, 100] {
+                motion_frame(w, cx, ms);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y, "{toggle}");
+            }
+        }
+        let mut post = motion_post(30);
+        let key = post.client_id;
+        post.state.pinned = true;
+        model.update(cx, |ws, cx| {
+            ws.control(ServerFrame::MessageChanged { message: post });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        motion_frame(w, cx, 80);
+        assert!(model.read(cx).motion.posts.emphasis(key) > 0.5);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        motion_frame(w, cx, 320);
+        assert_eq!(model.read(cx).motion.posts.emphasis(key), 0.);
+    });
+
+    visual.deactivate_window();
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            assert!(!ws.focused);
+            ws.control(ServerFrame::Message {
+                message: motion_post(31),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let ws = model.read(cx);
+        assert!(!ws.scrolling.following());
+        assert_eq!(ws.scroll.offset().y, -ws.scroll.max_offset().y);
+    });
+}
+
+#[gpui_kit::test]
+fn motion_tree_and_emoji_interpolate_natural_heights(cx: &mut TestAppContext) {
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(710.)));
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let next = ("room", 2usize);
+        let first = w.find(next).bounds().top();
+        w.click(("expand-room", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(next).bounds().top(), first);
+        motion_frame(w, cx, 70);
+        let mid = w.find(next).bounds().top();
+        motion_frame(w, cx, 200);
+        let last = w.find(next).bounds().top();
+        assert!(last < mid && mid < first, "{first:?} {mid:?} {last:?}");
+        w.click(("expand-room", 1usize), cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 90);
+        let mid = w.find(next).bounds().top();
+        assert!(last < mid && mid < first, "{last:?} {mid:?} {first:?}");
+        motion_frame(w, cx, 240);
+        assert_eq!(w.find(next).bounds().top(), first);
+
+        let scroll = model.read(cx).scroll.clone();
+        let tall = scroll.bounds().size.height;
+        w.click("emoji-picker", cx);
+        w.render_frame(cx);
+        assert_eq!(scroll.bounds().size.height, tall);
+        motion_frame(w, cx, 90);
+        let mid = scroll.bounds().size.height;
+        motion_frame(w, cx, 240);
+        let short = scroll.bounds().size.height;
+        assert!(short < mid && mid < tall, "{tall:?} {mid:?} {short:?}");
+        w.click("emoji-picker", cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 65);
+        let mid = scroll.bounds().size.height;
+        assert!(short < mid && mid < tall);
+        cx.set_reduce_motion(true);
+        w.render_frame(cx);
+        assert_eq!(scroll.bounds().size.height, tall);
+        assert!(w.try_find(("emoji", 0usize)).is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -6179,6 +6387,226 @@ fn report_form_errors_stay_local_and_do_not_export_on_mismatch(cx: &mut TestAppC
             );
             assert_eq!(ws.center.unread, unread);
         })
+    });
+}
+
+#[gpui_kit::test]
+fn accent_presets_hex_sliders_and_reset_share_one_profile_color(cx: &mut TestAppContext) {
+    use crate::appearance::{fill, on_fill, packed, rgb};
+    use gpui_kit::{Focusable, MouseButton, component::Theme, point};
+    let (model, visual, dir, _runtime) = client(cx);
+    let store = ProfileStore::open(dir.path().to_owned()).unwrap();
+    let saved = || store.profile().unwrap().preferences.accent_color;
+    visual.simulate_resize(size(px(1130.), px(740.)));
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    let hex = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Appearance);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        motion_frame(w, cx, 260);
+        assert!(w.try_find("accent-hex").is_none());
+        w.click(("accent-preset", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(saved(), Some(0x5865f2));
+        assert_eq!(packed(fill()), 0x5865f2);
+        assert_eq!(packed(Theme::global(cx).button_primary.to_rgb()), 0x5865f2);
+        w.click("accent-custom", cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 270);
+        assert!(w.find("accent-hex").visible());
+        let field = model.read(cx).settings.accent.hex.clone();
+        assert_eq!(field.read(cx).value().as_str(), "#5865F2");
+        field.read(cx).focus_handle(cx).focus(w, cx);
+        w.press("secondary-a", cx);
+        w.input("bad-input", cx);
+        field
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(saved(), Some(0x5865f2));
+        w.press("secondary-a", cx);
+        w.input("fFef2a", cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(saved(), Some(0xffef2a));
+        assert_eq!(packed(fill()), 0xffef2a);
+        assert_eq!(packed(on_fill()), 0);
+        let light_link = rgb(crate::view::BLUE);
+        w.click(("theme", 2usize), cx);
+        w.render_frame(cx);
+        assert_eq!(saved(), Some(0xffef2a));
+        assert_ne!(light_link, rgb(crate::view::BLUE));
+        assert_eq!(packed(Theme::global(cx).button_primary.to_rgb()), 0xffef2a);
+        hex.read(cx).focus_handle(cx).focus(w, cx);
+        w.press("secondary-a", cx);
+        w.input("#f00", cx);
+        w.press("enter", cx);
+    });
+    let bar = visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(saved(), Some(0xff0000));
+        assert_eq!(hex.read(cx).value().as_str(), "#FF0000");
+        assert_eq!(
+            model.read(cx).settings.accent.sliders[0]
+                .read(cx)
+                .value()
+                .start(),
+            0.
+        );
+        w.find(("accent-slider", 0usize)).bounds()
+    });
+    let pos = |v| point(bar.left() + bar.size.width * v, bar.center().y);
+    visual.simulate_mouse_down(pos(0.25), MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(pos(0.36), Some(MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(pos(0.5), Some(MouseButton::Left), Default::default());
+    visual.run_until_parked();
+    assert_eq!(saved(), Some(0xff0000));
+    visual.update(|_, cx| {
+        assert_eq!(packed(fill()), 0x00ffff);
+        assert_eq!(hex.read(cx).value().as_str(), "#00FFFF");
+    });
+    visual.simulate_mouse_up(pos(0.5), MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    assert_eq!(saved(), Some(0x00ffff));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("accent-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("#00FFFF")
+        );
+        w.click("accent-reset", cx);
+        assert_eq!(saved(), None);
+        assert_eq!(packed(fill()), 0x99baff);
+        w.click(("theme", 1usize), cx);
+        assert_eq!(packed(fill()), crate::view::BLUE);
+        assert_eq!(hex.read(cx).value().as_str(), "#235FCE");
+    });
+}
+
+#[gpui_kit::test]
+fn advanced_accent_scopes_overrides_and_resets_to_the_active_mode(cx: &mut TestAppContext) {
+    use crate::appearance::{self, ColorRole as Tone, packed};
+    use gpui_kit::{Focusable, component::Theme};
+    let (model, visual, dir, _rt) = client(cx);
+    visual.simulate_resize(size(px(1190.), px(870.)));
+    visual.update(|w, _| w.activate_window());
+    visual.run_until_parked();
+    let store = ProfileStore::open(dir.path().to_owned()).unwrap();
+    let hex = visual.update(|_, cx| model.read(cx).settings.accent.hex.clone());
+    let enter = |value: &str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        hex.read(cx).focus_handle(cx).focus(w, cx);
+        w.press("secondary-a", cx);
+        w.input(value, cx);
+    };
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Appearance);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        motion_frame(w, cx, 260);
+        w.click(("theme", 1usize), cx);
+        w.click("accent-advanced", cx);
+        w.render_frame(cx);
+        motion_frame(w, cx, 260);
+        assert!(w.find("accent-hex").visible());
+        enter("#FFB511", w, cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(packed(Tone::Button.color()), 0xffb511);
+        assert_eq!(packed(Theme::global(cx).button_primary.to_rgb()), 0xffb511);
+        w.click(("accent-preset", 2usize), cx);
+        w.render_frame(cx);
+        assert_eq!(packed(appearance::fill()), 0x9254de);
+        assert_eq!(packed(Tone::Button.color()), 0xffb511);
+        assert_eq!(hex.read(cx).value().as_str(), "#FFB511");
+        w.click(("color-group", 2usize), cx);
+        w.render_frame(cx);
+        enter("#0C0E12", w, cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(packed(Tone::Chat.color()), 0x0c0e12);
+        assert!(!Tone::Text.contrast_warning());
+        w.click(("color-role", Tone::Text as usize), cx);
+        w.render_frame(cx);
+        enter("#0C0E12", w, cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(Tone::Text.contrast_warning());
+        w.click("accent-follow", cx);
+        w.render_frame(cx);
+        assert!(!Tone::Text.custom() && !Tone::Text.contrast_warning());
+        w.click(("theme", 2usize), cx);
+        w.render_frame(cx);
+        assert!(!Tone::Chat.custom() && !Tone::Button.custom());
+        assert_eq!(packed(Tone::Button.color()), 0x9254de);
+        assert_eq!(hex.read(cx).value().as_str(), "#F2F3F5");
+        enter("#C0FFEE", w, cx);
+    });
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let saved = store.profile().unwrap().preferences;
+        assert_eq!(saved.light_colors.len(), 2);
+        assert_eq!(saved.dark_colors[Tone::Text.key()], 0xc0ffee);
+        appearance::apply(&saved, cx);
+        assert_eq!(packed(Tone::Text.color()), 0xc0ffee);
+        w.click("accent-reset-mode", cx);
+        w.render_frame(cx);
+        assert!(Tone::Text.custom());
+        w.click("accent-reset-mode", cx);
+        w.render_frame(cx);
+        let saved = store.profile().unwrap().preferences;
+        assert!(saved.dark_colors.is_empty());
+        assert_eq!(saved.light_colors.len(), 2);
+        assert_eq!(saved.accent_color, Some(0x9254de));
+        w.click(("theme", 1usize), cx);
+        assert_eq!(packed(Tone::Chat.color()), 0x0c0e12);
+        assert_eq!(packed(Tone::Button.color()), 0xffb511);
+        w.click("accent-custom", cx);
+        w.render_frame(cx);
+        assert_eq!(hex.read(cx).value().as_str(), "#9254DE");
+        assert!(w.try_find("accent-reset-mode").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn accent_picker_fits_the_minimum_width_in_both_languages(cx: &mut TestAppContext) {
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(790.), px(510.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Appearance);
+            ws.profile.preferences.sidebar_width = 420;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("accent-custom", cx);
+        for language in [
+            pigeon_client::Language::SimplifiedChinese,
+            pigeon_client::Language::English,
+        ] {
+            crate::i18n::apply(language);
+            w.render_frame(cx);
+            for id in ["accent-custom", "accent-reset", "accent-hex", "accent-copy"] {
+                let area = w.find(id).bounds();
+                assert!(area.right() <= w.viewport_size().width, "{id}: {area:?}");
+            }
+            for i in 0..3usize {
+                let slider = w.find(("accent-slider", i)).bounds();
+                assert!(slider.size.width > px(80.), "{slider:?}");
+                assert!(slider.right() < w.viewport_size().width);
+            }
+        }
+        crate::i18n::apply(pigeon_client::Language::SimplifiedChinese);
     });
 }
 

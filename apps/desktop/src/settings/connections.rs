@@ -194,7 +194,11 @@ impl Workspace {
                     .bg(rgb(WASH))
                     .border_1()
                     .border_color(rgb(0xb6d2ff))
-                    .child(self.bookmark_editor(false, cx)),
+                    .child(crate::motion::enter(
+                        self.bookmark_editor(false, cx),
+                        "bookmark-create-enter",
+                        crate::motion::EntranceStyle::Drop,
+                    )),
             );
         }
 
@@ -658,13 +662,13 @@ impl Workspace {
             );
 
         if is_editing {
-            container = container.child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(self.bookmark_editor(true, cx)),
-            );
+            container = container.child(div().pt_3().border_t_1().border_color(rgb(LINE)).child(
+                crate::motion::enter(
+                    self.bookmark_editor(true, cx),
+                    "bookmark-edit-enter",
+                    crate::motion::EntranceStyle::Drop,
+                ),
+            ));
         }
 
         container

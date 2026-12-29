@@ -565,8 +565,8 @@ impl Workspace {
             }
         })
         .detach();
-        cx.observe_window_appearance(window, |this, _, cx| {
-            crate::appearance::apply(this.profile.preferences.appearance, cx)
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.refresh_appearance(window, cx);
         })
         .detach();
         let weak_close = cx.weak_entity();
@@ -740,17 +740,21 @@ impl Workspace {
             });
         })
         .detach();
+        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+            .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.focused = false;
                 this.audio_hover.close();
                 this.audio.set_ptt(this.key(), false);
                 this.audio.set_whisper(false);
                 if this.recording {
                     this.recording = false;
                     this.refresh_audio();
-                    cx.notify();
                 }
             }
+            // Replace repeating voice effects with their static versions on blur.
+            cx.notify();
         })
         .detach();
         cx.on_app_quit(|this, _| {
@@ -1062,15 +1066,20 @@ impl Workspace {
             {
                 self.overlay.voice_changed();
             }
-            changed |= voice_changed
-                || (self.panel == Panel::Settings
-                    && matches!(
-                        self.settings_page,
-                        SettingsPage::Input | SettingsPage::Output | SettingsPage::Diagnostics
-                    ));
-            #[cfg(windows)]
-            {
-                changed |= self.has_subwindow(&crate::subwindows::SubWindowKey::AppSharing);
+            // The tray hides the sharing window as well. Keep processing audio
+            // and the independent game overlay, but don't redraw either UI for meters.
+            if !self.hidden_to_tray {
+                changed |= voice_changed
+                    || (self.focused
+                        && self.panel == Panel::Settings
+                        && matches!(
+                            self.settings_page,
+                            SettingsPage::Input | SettingsPage::Output | SettingsPage::Diagnostics
+                        ));
+                #[cfg(windows)]
+                {
+                    changed |= self.has_subwindow(&crate::subwindows::SubWindowKey::AppSharing);
+                }
             }
             if let Some(c) = &self.files.control {
                 c.protect_voice(
@@ -1823,6 +1832,9 @@ impl Workspace {
                     }
                 }
                 if self.text_ready == Some(message.channel) {
+                    if updated.iter().any(|m| m.id == message.id) {
+                        self.note_post_change(&message);
+                    }
                     self.save_posts(&updated);
                 }
                 for result in &mut self.search.results {
@@ -1868,6 +1880,9 @@ impl Workspace {
                     }
                 }
                 if !updated.is_empty() && self.text_ready == Some(channel) {
+                    if let Some(msg) = updated.first().filter(|m| m.id == message_id) {
+                        self.note_post_change(msg);
+                    }
                     self.save_posts(&updated);
                 }
                 self.search
@@ -3289,10 +3304,24 @@ impl Workspace {
         self.scrolling.scroll_to_bottom(&self.scroll, false);
     }
 
+    fn note_post_change(&mut self, message: &pigeon_protocol::Message) {
+        if self.focused
+            && !self.hidden_to_tray
+            && self.profile.preferences.page_animations
+            && self.panel == Panel::Chat
+            && self.private_active.is_none()
+            && self.selected == Some(message.channel)
+        {
+            self.motion.posts.changed(message.client_id);
+        }
+    }
+
     pub fn smooth_jump_to_bottom(&mut self) {
         self.new_below = 0;
-        self.scrolling
-            .scroll_to_bottom(&self.scroll, self.profile.preferences.page_animations);
+        self.scrolling.scroll_to_bottom(
+            &self.scroll,
+            self.profile.preferences.page_animations && !self.hidden_to_tray,
+        );
     }
 
     pub(crate) fn receive_post(&mut self, id: Uuid, confirmed: bool) {
@@ -3302,22 +3331,32 @@ impl Workspace {
             self.follow_reflow();
             return;
         }
-        if self.panel == Panel::Chat && self.scrolling.at_bottom(&self.scroll) {
+        if self.focused && self.panel == Panel::Chat && self.scrolling.at_bottom(&self.scroll) {
             self.motion
                 .note_live_message(id, self.profile.preferences.page_animations);
         }
         self.incoming_line();
     }
 
+    // Automatic updates may arrive while the window is in the background.
+    // A direct send or click, however, can precede the focus polling tick.
+    fn follow_tail(&mut self) {
+        if self.focused {
+            self.smooth_jump_to_bottom();
+        } else {
+            self.jump_to_bottom();
+        }
+    }
+
     pub(crate) fn follow_reflow(&mut self) {
         if self.scrolling.at_bottom(&self.scroll) {
-            self.smooth_jump_to_bottom();
+            self.follow_tail();
         }
     }
 
     pub(crate) fn incoming_line(&mut self) {
         if self.scrolling.at_bottom(&self.scroll) {
-            self.smooth_jump_to_bottom();
+            self.follow_tail();
         } else {
             self.new_below += 1;
         }

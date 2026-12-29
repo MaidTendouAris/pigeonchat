@@ -2755,12 +2755,14 @@ impl Workspace {
         {
             return None;
         }
-        Some(crate::view::appear(
-            self.draft_box(p, cx),
-            "draft-appear",
-            0.,
-            4.,
-        ))
+        Some(
+            crate::motion::enter(
+                self.draft_box(p, cx),
+                "draft-appear",
+                crate::motion::EntranceStyle::Rise,
+            )
+            .into_any_element(),
+        )
     }
     pub(crate) fn draft_box_for(
         &self,
