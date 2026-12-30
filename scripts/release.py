@@ -65,6 +65,7 @@ def package():
         require(subprocess.check_output([cli, "--version"], text=True).strip()
                 == f"PigeonChat {VERSION} (protocol {PROTOCOL})", "CLI version mismatch")
         deps = subprocess.check_output(["ldd", cli], text=True)
+        print("Linux CLI dependencies", deps, sep="\n", flush=True)
         require(all(name not in deps for name in ("not found", "libopus.", "libasound.", "libX11.", "libwayland-")),
                 "Unexpected headless client dependency")
         common.append(cli)
