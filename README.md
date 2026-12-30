@@ -32,9 +32,9 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 以上截图来自 Windows 桌面端，使用本机示例服务器和虚构成员。点击图片可查看原图。
 
 > [!NOTE]
-> [v0.6.0](docs/releases/v0.6.0.md) 新增[自定义音效包](docs/sound-packs.md)、文字频道滚动条和自动加载历史消息。[桌面机器人与 Linux 无界面客户端](docs/bot-mcp.md)可按频道向 Codex 等外部 Agent 授权。机器人默认关闭，语音接收需每位用户主动同意。
+> [v0.6.1](docs/releases/v0.6.1.md) 细化事件提示音为 18 项一对一音效与开关，拆分自己/他人进出语音频道与服务器提示音，并支持在导入[自定义音效包](docs/sound-packs.md)后按项切换回退至内置默认音效。**已使用 0.6.0 服务端的社区可直接升级桌面端**，无需停服升级。
 >
-> **0.6.0 需搭配 0.6.x 服务端。** 社区暂未升级时请继续使用 [0.5.1 客户端](https://github.com/MaidTendouAris/pigeonchat/releases/tag/v0.5.1)。
+> **0.6.x 需搭配 0.6.x 服务端。** 社区暂未升级时请继续使用 [0.5.1 客户端](https://github.com/MaidTendouAris/pigeonchat/releases/tag/v0.5.1)。
 
 ## 快速开始
 

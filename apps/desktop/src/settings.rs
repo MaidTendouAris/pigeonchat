@@ -135,6 +135,8 @@ impl SettingsPage {
     }
 }
 
+type NotificationToggle = (&'static str, fn(&mut NotificationPreferences) -> &mut bool);
+
 pub struct SettingsControls {
     pub(crate) accent: accent::AccentEditor,
     gain: Entity<SliderState>,
@@ -889,160 +891,184 @@ impl Workspace {
                 "提示音使用当前播放设备，并受输出音量控制。耳机静音时仍可手动试听。",
             )));
 
-        let events = group(crate::i18n::tr("播放事件"))
-            .child(subgroup_label(crate::i18n::tr("服务器与频道动态"), false))
-            .child(notification_switch(
-                "sounds-own-server",
-                crate::i18n::tr("自己进入或退出服务器"),
-                prefs.own_server,
-                prefs.enabled,
+        let can_preview = prefs.volume > 0 && self.status.output_error.is_none();
+        let enabled_events = Sound::ALL
+            .into_iter()
+            .filter(|&sound| sound != Sound::OutputTest && self.sound_enabled(sound))
+            .count();
+        let total_events = Sound::COUNT - 1;
+        let events = card()
+            .gap_1p5()
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .pb_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child(crate::i18n::tr("事件与音效")),
+                    )
+                    .child(badge(
+                        localized!(
+                            "已启用 {enabled_events} / {total_events}",
+                            "{enabled_events} / {total_events} enabled"
+                        ),
+                        if prefs.enabled { BLUE } else { MUTED },
+                        if prefs.enabled { BLUE_BG } else { CLOUD },
+                    )),
+            )
+            .children((!can_preview).then(|| {
+                secondary(if self.status.output_error.is_some() {
+                    crate::i18n::tr("播放设备不可用，暂无法试听。")
+                } else {
+                    crate::i18n::tr("提示音音量为 0%，调高后可点击试听。")
+                })
+            }))
+            .child(subgroup_label(crate::i18n::tr("服务器动态"), false))
+            .child(self.sound_event_row(
+                Sound::ServerJoined,
+                crate::i18n::tr("自己进入服务器"),
+                Some(("sounds-server-joined", |prefs| &mut prefs.server_joined)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.own_server,
             ))
-            .child(notification_switch(
-                "sounds-own-channel",
-                crate::i18n::tr("自己切换频道"),
-                prefs.own_channel,
-                prefs.enabled,
+            .child(self.sound_event_row(
+                Sound::ServerLeft,
+                crate::i18n::tr("自己退出服务器"),
+                Some(("sounds-server-left", |prefs| &mut prefs.server_left)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.own_channel,
             ))
-            .child(notification_switch(
-                "sounds-peer-channel",
-                crate::i18n::tr("他人进入或退出我的频道"),
-                prefs.peer_channel,
-                prefs.enabled,
+            .child(self.sound_event_row(
+                Sound::PeerServerJoined,
+                crate::i18n::tr("他人进入服务器"),
+                Some(("sounds-peer-server-joined", |prefs| {
+                    &mut prefs.peer_server_joined
+                })),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.peer_channel,
             ))
-            .child(notification_switch(
-                "sounds-peer-server",
-                crate::i18n::tr("可见成员进入或退出服务器"),
-                prefs.peer_server,
-                prefs.enabled,
+            .child(self.sound_event_row(
+                Sound::PeerServerLeft,
+                crate::i18n::tr("他人退出服务器"),
+                Some(("sounds-peer-server-left", |prefs| {
+                    &mut prefs.peer_server_left
+                })),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.peer_server,
+            ))
+            .child(subgroup_label(crate::i18n::tr("语音频道动态"), true))
+            .child(self.sound_event_row(
+                Sound::ChannelJoined,
+                crate::i18n::tr("自己进入语音频道"),
+                Some(("sounds-channel-joined", |prefs| &mut prefs.channel_joined)),
+                can_preview,
+                cx,
+            ))
+            .child(self.sound_event_row(
+                Sound::ChannelLeft,
+                crate::i18n::tr("自己离开语音频道"),
+                Some(("sounds-channel-left", |prefs| &mut prefs.channel_left)),
+                can_preview,
+                cx,
+            ))
+            .child(self.sound_event_row(
+                Sound::PeerChannelJoined,
+                crate::i18n::tr("他人进入当前语音频道"),
+                Some(("sounds-peer-channel-joined", |prefs| {
+                    &mut prefs.peer_channel_joined
+                })),
+                can_preview,
+                cx,
+            ))
+            .child(self.sound_event_row(
+                Sound::PeerChannelLeft,
+                crate::i18n::tr("他人离开当前语音频道"),
+                Some(("sounds-peer-channel-left", |prefs| {
+                    &mut prefs.peer_channel_left
+                })),
+                can_preview,
+                cx,
             ))
             .child(subgroup_label(crate::i18n::tr("消息与互动"), true))
-            .child(notification_switch(
-                "sounds-pokes",
+            .child(self.sound_event_row(
+                Sound::Poke,
                 crate::i18n::tr("收到戳一戳"),
-                prefs.pokes,
-                prefs.enabled,
+                Some(("sounds-pokes", |prefs| &mut prefs.pokes)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.pokes,
             ))
-            .child(notification_switch(
-                "sounds-direct",
-                crate::i18n::tr("收到未读私聊消息"),
-                prefs.direct,
-                prefs.enabled,
+            .child(self.sound_event_row(
+                Sound::Direct,
+                crate::i18n::tr("收到未读私聊或留言"),
+                Some(("sounds-direct", |prefs| &mut prefs.direct)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.direct,
             ))
-            .child(notification_switch(
-                "sounds-mentions",
+            .child(self.sound_event_row(
+                Sound::Mention,
                 crate::i18n::tr("频道消息提及我"),
-                prefs.mentions,
-                prefs.enabled,
+                Some(("sounds-mentions", |prefs| &mut prefs.mentions)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.mentions,
             ))
-            .child(notification_switch(
-                "sounds-channel-messages",
+            .child(self.sound_event_row(
+                Sound::ChannelMessage,
                 crate::i18n::tr("文字频道新消息"),
-                prefs.channel_messages,
-                prefs.enabled,
+                Some(("sounds-channel-messages", |prefs| {
+                    &mut prefs.channel_messages
+                })),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.channel_messages,
             ))
-            .child(notification_switch(
-                "sounds-announcements",
+            .child(self.sound_event_row(
+                Sound::Announcement,
                 crate::i18n::tr("服务器公告更新"),
-                prefs.announcements,
-                prefs.enabled,
+                Some(("sounds-announcements", |prefs| &mut prefs.announcements)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.announcements,
             ))
             .child(subgroup_label(crate::i18n::tr("通话与语音控制"), true))
-            .child(notification_switch(
-                "sounds-voice_requests",
+            .child(self.sound_event_row(
+                Sound::VoiceRequest,
                 crate::i18n::tr("收到发言申请"),
-                prefs.voice_requests,
-                prefs.enabled,
+                Some(("sounds-voice_requests", |prefs| &mut prefs.voice_requests)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.voice_requests,
             ))
-            .child(notification_switch(
-                "sounds-whispers",
+            .child(self.sound_event_row(
+                Sound::Whisper,
                 crate::i18n::tr("收到定向喊话"),
-                prefs.whispers,
-                prefs.enabled,
+                Some(("sounds-whispers", |prefs| &mut prefs.whispers)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.whispers,
             ))
-            .child(notification_switch(
-                "sounds-mic",
-                crate::i18n::tr("麦克风静音或恢复"),
-                prefs.mic,
-                prefs.enabled,
+            .child(self.sound_event_row(
+                Sound::MicOff,
+                crate::i18n::tr("关闭麦克风"),
+                Some(("sounds-mic-off", |prefs| &mut prefs.mic_off)),
+                can_preview,
                 cx,
-                |prefs| &mut prefs.mic,
+            ))
+            .child(self.sound_event_row(
+                Sound::MicOn,
+                crate::i18n::tr("开启麦克风"),
+                Some(("sounds-mic-on", |prefs| &mut prefs.mic_on)),
+                can_preview,
+                cx,
+            ))
+            .child(subgroup_label(crate::i18n::tr("设备测试"), true))
+            .child(self.sound_event_row(
+                Sound::OutputTest,
+                crate::i18n::tr("输出测试"),
+                None,
+                can_preview,
+                cx,
             ));
 
-        let previews = group(crate::i18n::tr("试听"))
-            .children(
-                (prefs.volume == 0 || self.status.output_error.is_some()).then(|| {
-                    secondary(if self.status.output_error.is_some() {
-                        crate::i18n::tr("播放设备不可用，暂无法试听。")
-                    } else {
-                        crate::i18n::tr("提示音音量为 0%，调高后可点击试听。")
-                    })
-                }),
-            )
-            .child(
-                row().gap_2().flex_wrap().children(
-                    [
-                        (Sound::ServerJoined, crate::i18n::tr("进入服务器")),
-                        (Sound::ServerLeft, crate::i18n::tr("退出服务器")),
-                        (Sound::ChannelJoined, crate::i18n::tr("进入频道")),
-                        (Sound::ChannelLeft, crate::i18n::tr("退出频道")),
-                        (Sound::Poke, crate::i18n::tr("戳一戳")),
-                        (Sound::Direct, crate::i18n::tr("私聊")),
-                        (Sound::Mention, crate::i18n::tr("提及")),
-                        (Sound::ChannelMessage, crate::i18n::tr("文字频道消息")),
-                        (Sound::VoiceRequest, crate::i18n::tr("发言申请")),
-                        (Sound::Whisper, crate::i18n::tr("定向喊话")),
-                        (Sound::MicOff, crate::i18n::tr("关闭麦克风")),
-                        (Sound::MicOn, crate::i18n::tr("开启麦克风")),
-                        (Sound::Announcement, crate::i18n::tr("公告")),
-                        (Sound::OutputTest, crate::i18n::tr("输出测试")),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (sound, label))| {
-                        action(
-                            ("preview-sound", index),
-                            if self.sound_pack.custom(sound) {
-                                format!("✓ {label}")
-                            } else {
-                                label.to_owned()
-                            },
-                            Look::Outline,
-                            cx,
-                            move |this, _, _| {
-                                this.audio.preview_sound(
-                                    sound,
-                                    this.profile.preferences.notifications.volume,
-                                );
-                            },
-                        )
-                        .icon(IconName::Play)
-                        .small()
-                        .disabled(prefs.volume == 0 || self.status.output_error.is_some())
-                    }),
-                ),
-            );
         column()
             .gap_4()
             .child(
@@ -1053,7 +1079,106 @@ impl Workspace {
                 ),
             )
             .child(events)
-            .child(previews)
+    }
+
+    fn sound_event_row(
+        &self,
+        sound: Sound,
+        label: &'static str,
+        toggle: Option<NotificationToggle>,
+        can_preview: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let prefs = &self.profile.preferences.notifications;
+        let in_pack = self.sound_pack.in_pack(sound);
+        let uses_pack = self.sound_uses_pack(sound);
+        let fallback = self.sound_uses_default(sound);
+        let mut left = row()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .min_w_0()
+            .child(div().min_w_0().child(label));
+        if in_pack {
+            left = left.child(if uses_pack {
+                badge(crate::i18n::tr("音效包"), GREEN, GREEN_BG)
+            } else {
+                badge(crate::i18n::tr("已回退默认"), MUTED, CLOUD)
+            });
+        }
+        if toggle.is_none() {
+            left = left.child(badge(crate::i18n::tr("手动播放"), MUTED, CLOUD));
+        }
+
+        let mut controls = row().gap_2().flex_wrap().items_center().ml_auto();
+        if in_pack {
+            controls = controls.child(
+                row()
+                    .gap_1p5()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(CLOUD))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(crate::i18n::tr("回退默认")),
+                    )
+                    .child(
+                        Switch::new(("sound-fallback", sound.index()))
+                            .accessibility_label(localized!(
+                                "{label} · 回退默认",
+                                "{label} · Fallback to default"
+                            ))
+                            .checked(fallback)
+                            .on_change(cx.listener(move |this, use_default: &bool, _, cx| {
+                                this.set_sound_fallback(sound, *use_default);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        controls = controls.child(
+            Button::new(("preview-sound", sound.index()))
+                .outline()
+                .xsmall()
+                .icon(IconName::Play)
+                .label(crate::i18n::tr("试听"))
+                .accessibility_label(localized!("试听 {label}", "Preview {label}"))
+                .disabled(!can_preview)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.audio
+                        .preview_sound(sound, this.profile.preferences.notifications.volume);
+                })),
+        );
+        if let Some((switch_id, select)) = toggle {
+            let checked = self.sound_enabled(sound);
+            controls = controls.child(
+                Switch::new(switch_id)
+                    .accessibility_label(label)
+                    .checked(checked)
+                    .disabled(!prefs.enabled)
+                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        let prefs = &mut this.profile.preferences.notifications;
+                        *select(prefs) = *checked;
+                        if !prefs.enabled {
+                            this.audio.stop_event_sounds();
+                        }
+                        this.persist();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        row()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .child(left)
+            .child(controls)
     }
 
     fn devices(&self, input: bool, cx: &Context<Self>) -> Div {

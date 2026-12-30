@@ -283,6 +283,10 @@ impl Audio {
         self.cues.set_bank(sounds);
     }
 
+    pub fn is_sound_overridden(&self, sound: Sound) -> bool {
+        self.cues.has_override(sound)
+    }
+
     pub fn test_output(&self) {
         self.preview_sound(Sound::OutputTest, 100);
     }

@@ -2195,7 +2195,24 @@ Linux 显示的八位配对码	Eight-digit pairing code from Linux
 正在读取音效包…	Loading sound pack…
 内置音效	Built-in sounds
 自定义音效包	Sound pack
-导入 .pcsound 或 ZIP。带 ✓ 的试听项来自音效包，其余使用内置音效。	Import a .pcsound or ZIP file. Previews marked ✓ use the pack. Other sounds keep their defaults.
+导入 .pcsound 或 ZIP 音效包。已替换项目可单独切换回退至内置音效，其余沿用内置音效。	Import a .pcsound or ZIP sound pack. Replaced sounds can fall back to defaults individually; others use built-in cues.
 导入音效包	Import sound pack
 恢复内置音效	Restore built-in sounds
+全部使用音效包	Use all pack sounds
 音效包未能加载	Could not load sound pack
+事件与音效	Events and sounds
+服务器动态	Server activity
+语音频道动态	Voice channel activity
+设备测试	Device test
+自己进入服务器	You join a server
+自己退出服务器	You leave a server
+他人进入服务器	Visible member joins server
+他人退出服务器	Visible member leaves server
+自己进入语音频道	You join a voice channel
+自己离开语音频道	You leave a voice channel
+他人进入当前语音频道	Member joins your voice channel
+他人离开当前语音频道	Member leaves your voice channel
+音效包	Pack
+已回退默认	Default
+回退默认	Use default
+手动播放	Manual

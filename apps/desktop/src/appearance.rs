@@ -213,7 +213,6 @@ pub(crate) fn rgb(value: u32) -> Rgba {
             0x925808 => 0xffcc75,
             0xffedbf => 0x64441a,
             0xb9cbdf => 0x4a5363,
-            0xe4edf8 => 0x373c45,
             0xd7e6ff => 0x40547e,
             0xc9dcfc => 0x465e90,
             0x204fa8 | 0x1e55bd => 0x83aaff,

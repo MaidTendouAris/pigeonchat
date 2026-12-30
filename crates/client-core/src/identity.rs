@@ -6,7 +6,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     num::NonZeroU32,
@@ -79,23 +79,29 @@ pub enum NoiseReduction {
     VeryHigh,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotificationPreferences {
     pub enabled: bool,
     pub volume: u8,
-    pub own_server: bool,
-    pub own_channel: bool,
-    pub peer_server: bool,
-    pub peer_channel: bool,
+    pub server_joined: bool,
+    pub server_left: bool,
+    pub peer_server_joined: bool,
+    pub peer_server_left: bool,
+    pub channel_joined: bool,
+    pub channel_left: bool,
+    pub peer_channel_joined: bool,
+    pub peer_channel_left: bool,
     pub pokes: bool,
     pub direct: bool,
     pub mentions: bool,
     pub channel_messages: bool,
     pub voice_requests: bool,
     pub whispers: bool,
-    pub mic: bool,
+    pub mic_off: bool,
+    pub mic_on: bool,
     pub announcements: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub default_sounds: BTreeSet<String>,
 }
 
 impl Default for NotificationPreferences {
@@ -103,19 +109,109 @@ impl Default for NotificationPreferences {
         Self {
             enabled: true,
             volume: 65,
-            own_server: true,
-            own_channel: true,
-            peer_server: false,
-            peer_channel: true,
+            server_joined: true,
+            server_left: true,
+            peer_server_joined: false,
+            peer_server_left: false,
+            channel_joined: true,
+            channel_left: true,
+            peer_channel_joined: true,
+            peer_channel_left: true,
             pokes: true,
             direct: true,
             mentions: true,
             channel_messages: true,
             voice_requests: true,
             whispers: true,
-            mic: true,
+            mic_off: true,
+            mic_on: true,
             announcements: true,
+            default_sounds: BTreeSet::new(),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for NotificationPreferences {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            enabled: Option<bool>,
+            volume: Option<u8>,
+            // Legacy merged toggles migrated into granular fields on load.
+            own_server: Option<bool>,
+            own_channel: Option<bool>,
+            peer_server: Option<bool>,
+            peer_channel: Option<bool>,
+            mic: Option<bool>,
+            // Granular 1-to-1 event toggles.
+            server_joined: Option<bool>,
+            server_left: Option<bool>,
+            peer_server_joined: Option<bool>,
+            peer_server_left: Option<bool>,
+            channel_joined: Option<bool>,
+            channel_left: Option<bool>,
+            peer_channel_joined: Option<bool>,
+            peer_channel_left: Option<bool>,
+            pokes: Option<bool>,
+            direct: Option<bool>,
+            mentions: Option<bool>,
+            channel_messages: Option<bool>,
+            voice_requests: Option<bool>,
+            whispers: Option<bool>,
+            mic_off: Option<bool>,
+            mic_on: Option<bool>,
+            announcements: Option<bool>,
+            default_sounds: BTreeSet<String>,
+        }
+        let defaults = Self::default();
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            enabled: raw.enabled.unwrap_or(defaults.enabled),
+            volume: raw.volume.unwrap_or(defaults.volume),
+            server_joined: raw
+                .server_joined
+                .or(raw.own_server)
+                .unwrap_or(defaults.server_joined),
+            server_left: raw
+                .server_left
+                .or(raw.own_server)
+                .unwrap_or(defaults.server_left),
+            peer_server_joined: raw
+                .peer_server_joined
+                .or(raw.peer_server)
+                .unwrap_or(defaults.peer_server_joined),
+            peer_server_left: raw
+                .peer_server_left
+                .or(raw.peer_server)
+                .unwrap_or(defaults.peer_server_left),
+            channel_joined: raw
+                .channel_joined
+                .or(raw.own_channel)
+                .unwrap_or(defaults.channel_joined),
+            channel_left: raw
+                .channel_left
+                .or(raw.own_channel)
+                .unwrap_or(defaults.channel_left),
+            peer_channel_joined: raw
+                .peer_channel_joined
+                .or(raw.peer_channel)
+                .unwrap_or(defaults.peer_channel_joined),
+            peer_channel_left: raw
+                .peer_channel_left
+                .or(raw.peer_channel)
+                .unwrap_or(defaults.peer_channel_left),
+            pokes: raw.pokes.unwrap_or(defaults.pokes),
+            direct: raw.direct.unwrap_or(defaults.direct),
+            mentions: raw.mentions.unwrap_or(defaults.mentions),
+            channel_messages: raw.channel_messages.unwrap_or(defaults.channel_messages),
+            voice_requests: raw.voice_requests.unwrap_or(defaults.voice_requests),
+            whispers: raw.whispers.unwrap_or(defaults.whispers),
+            mic_off: raw.mic_off.or(raw.mic).unwrap_or(defaults.mic_off),
+            mic_on: raw.mic_on.or(raw.mic).unwrap_or(defaults.mic_on),
+            announcements: raw.announcements.unwrap_or(defaults.announcements),
+            default_sounds: raw.default_sounds,
+        })
     }
 }
 
@@ -371,6 +467,11 @@ impl Preferences {
             *state = state.clamp_to(240, 180);
         }
         self.notifications.volume = self.notifications.volume.min(100);
+        self.notifications.default_sounds.retain(|key| {
+            !key.is_empty()
+                && key.len() <= 64
+                && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        });
         self.overlay.background_transparency = self.overlay.background_transparency.min(100);
     }
 }
@@ -756,8 +857,17 @@ mod tests {
         assert_eq!(profile.preferences.overlay.background_transparency, 45);
         assert!(profile.preferences.overlay.voice && profile.preferences.overlay.messages);
         assert!(profile.preferences.notifications.enabled);
-        assert!(profile.preferences.notifications.own_server);
-        assert!(!profile.preferences.notifications.peer_server);
+        assert!(profile.preferences.notifications.server_joined);
+        assert!(profile.preferences.notifications.server_left);
+        assert!(!profile.preferences.notifications.peer_server_joined);
+        assert!(!profile.preferences.notifications.peer_server_left);
+        assert!(profile.preferences.notifications.channel_joined);
+        assert!(profile.preferences.notifications.channel_left);
+        assert!(profile.preferences.notifications.peer_channel_joined);
+        assert!(profile.preferences.notifications.peer_channel_left);
+        assert!(profile.preferences.notifications.mic_off);
+        assert!(profile.preferences.notifications.mic_on);
+        assert!(profile.preferences.notifications.default_sounds.is_empty());
         profile.preferences.voice_mode = VoiceMode::VoiceActivation;
         profile.preferences.output_volume = 62;
         profile.preferences.application_volume = 212;
@@ -784,6 +894,55 @@ mod tests {
         assert!(!saved.preferences.notifications.enabled);
         assert_eq!(saved.preferences.notifications.volume, 42);
         assert_eq!(saved.bookmarks[0].nickname.as_deref(), Some("Squad"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notification_toggles_migrate_and_default_fallbacks_persist() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ProfileStore::open(directory.path().to_owned())?;
+        fs::write(
+            directory.path().join("profile.json"),
+            r#"{
+              "preferences": {
+                "notifications": {
+                  "enabled": true,
+                  "volume": 120,
+                  "own_server": false,
+                  "own_channel": false,
+                  "peer_server": true,
+                  "peer_channel": false,
+                  "mic": false,
+                  "channel_left": true,
+                  "default_sounds": ["mention", "BAD KEY!", "peer_channel_joined"]
+                }
+              }
+            }"#,
+        )?;
+        let mut profile = store.profile()?;
+        let n = &profile.preferences.notifications;
+        assert_eq!(n.volume, 100);
+        assert!(!n.server_joined && !n.server_left);
+        assert!(n.peer_server_joined && n.peer_server_left);
+        assert!(!n.channel_joined && n.channel_left);
+        assert!(!n.peer_channel_joined && !n.peer_channel_left);
+        assert!(!n.mic_off && !n.mic_on);
+        assert_eq!(
+            n.default_sounds,
+            BTreeSet::from(["mention".to_owned(), "peer_channel_joined".to_owned()])
+        );
+        profile.preferences.notifications.mic_on = true;
+        profile
+            .preferences
+            .notifications
+            .default_sounds
+            .insert("output_test".into());
+        store.save(&profile)?;
+        let reloaded = store.profile()?;
+        assert_eq!(
+            reloaded.preferences.notifications,
+            profile.preferences.notifications
+        );
         Ok(())
     }
 

@@ -8,8 +8,12 @@ use std::{
 pub enum Sound {
     ServerJoined,
     ServerLeft,
+    PeerServerJoined,
+    PeerServerLeft,
     ChannelJoined,
     ChannelLeft,
+    PeerChannelJoined,
+    PeerChannelLeft,
     Poke,
     Direct,
     Mention,
@@ -34,6 +38,7 @@ struct MidiNote {
 enum Instrument {
     ElectricPiano,
     Marimba,
+    SoftChime,
     TactileSwitch,
     Kalimba,
     WaterPluck,
@@ -61,30 +66,82 @@ const fn note(midi: u8, start_ms: u16, length_ms: u16, velocity: u8) -> MidiNote
 }
 
 impl Sound {
-    const COUNT: usize = 14;
+    pub const COUNT: usize = 18;
 
-    const fn index(self) -> usize {
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::ServerJoined,
+        Self::ServerLeft,
+        Self::PeerServerJoined,
+        Self::PeerServerLeft,
+        Self::ChannelJoined,
+        Self::ChannelLeft,
+        Self::PeerChannelJoined,
+        Self::PeerChannelLeft,
+        Self::Poke,
+        Self::Direct,
+        Self::Mention,
+        Self::ChannelMessage,
+        Self::VoiceRequest,
+        Self::Whisper,
+        Self::MicOff,
+        Self::MicOn,
+        Self::Announcement,
+        Self::OutputTest,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ServerJoined => "server_joined",
+            Self::ServerLeft => "server_left",
+            Self::PeerServerJoined => "peer_server_joined",
+            Self::PeerServerLeft => "peer_server_left",
+            Self::ChannelJoined => "channel_joined",
+            Self::ChannelLeft => "channel_left",
+            Self::PeerChannelJoined => "peer_channel_joined",
+            Self::PeerChannelLeft => "peer_channel_left",
+            Self::Poke => "poke",
+            Self::Direct => "direct",
+            Self::Mention => "mention",
+            Self::ChannelMessage => "channel_message",
+            Self::VoiceRequest => "voice_request",
+            Self::Whisper => "whisper",
+            Self::MicOff => "mic_off",
+            Self::MicOn => "mic_on",
+            Self::Announcement => "announcement",
+            Self::OutputTest => "output_test",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|sound| sound.key() == key)
+    }
+
+    pub const fn index(self) -> usize {
         match self {
             Self::ServerJoined => 0,
             Self::ServerLeft => 1,
-            Self::ChannelJoined => 2,
-            Self::ChannelLeft => 3,
-            Self::Poke => 4,
-            Self::Direct => 5,
-            Self::Mention => 6,
-            Self::ChannelMessage => 7,
-            Self::VoiceRequest => 8,
-            Self::Whisper => 9,
-            Self::MicOff => 10,
-            Self::MicOn => 11,
-            Self::Announcement => 12,
-            Self::OutputTest => 13,
+            Self::PeerServerJoined => 2,
+            Self::PeerServerLeft => 3,
+            Self::ChannelJoined => 4,
+            Self::ChannelLeft => 5,
+            Self::PeerChannelJoined => 6,
+            Self::PeerChannelLeft => 7,
+            Self::Poke => 8,
+            Self::Direct => 9,
+            Self::Mention => 10,
+            Self::ChannelMessage => 11,
+            Self::VoiceRequest => 12,
+            Self::Whisper => 13,
+            Self::MicOff => 14,
+            Self::MicOn => 15,
+            Self::Announcement => 16,
+            Self::OutputTest => 17,
         }
     }
 
     // Polyphonic MIDI arrangements tailored by VoIP event family:
-    // - Server presence: warm electric piano chords
-    // - Channel navigation: snappy rosewood marimba call-and-response
+    // - Server presence: warm electric piano chords (self full, peer compact)
+    // - Channel navigation: snappy rosewood marimba for self, airy soft chime for peers
     // - Mic controls: tight tactile switches
     // - Social alerts: distinct kalimba, water-drop harp and celesta motifs
     // - Tactical & broadcast: vibraphone, sleek FM comms ping and tubular chime
@@ -120,6 +177,32 @@ impl Sound {
                     ]
                 },
             },
+            Self::PeerServerJoined => CueScore {
+                instrument: Instrument::ElectricPiano,
+                target_peak: 0.176,
+                room_mix: 0.13,
+                tail_ms: 22,
+                notes: const {
+                    &[
+                        note(72, 0, 130, 78),  // C5 subtle arrival
+                        note(79, 64, 195, 92), // G5 open fifth lift
+                        note(76, 64, 150, 36), // E5 light warmth
+                    ]
+                },
+            },
+            Self::PeerServerLeft => CueScore {
+                instrument: Instrument::ElectricPiano,
+                target_peak: 0.174,
+                room_mix: 0.13,
+                tail_ms: 22,
+                notes: const {
+                    &[
+                        note(79, 0, 120, 78),  // G5
+                        note(72, 64, 185, 86), // C5 gentle departure
+                        note(74, 0, 100, 34),  // D5 soft colour
+                    ]
+                },
+            },
             Self::ChannelJoined => CueScore {
                 instrument: Instrument::Marimba,
                 target_peak: 0.202,
@@ -142,6 +225,30 @@ impl Sound {
                     &[
                         note(76, 0, 135, 88),  // E5
                         note(71, 60, 180, 96), // B4
+                    ]
+                },
+            },
+            Self::PeerChannelJoined => CueScore {
+                instrument: Instrument::SoftChime,
+                target_peak: 0.184,
+                room_mix: 0.13,
+                tail_ms: 22,
+                notes: const {
+                    &[
+                        note(79, 0, 120, 80),  // G5 airy entry
+                        note(83, 52, 185, 96), // B5 bright major third
+                    ]
+                },
+            },
+            Self::PeerChannelLeft => CueScore {
+                instrument: Instrument::SoftChime,
+                target_peak: 0.180,
+                room_mix: 0.13,
+                tail_ms: 22,
+                notes: const {
+                    &[
+                        note(83, 0, 115, 80),  // B5
+                        note(79, 52, 175, 88), // G5 soft step down
                     ]
                 },
             },
@@ -290,22 +397,7 @@ impl Sound {
     }
 
     pub(crate) fn warm_all() {
-        for sound in [
-            Self::ServerJoined,
-            Self::ServerLeft,
-            Self::ChannelJoined,
-            Self::ChannelLeft,
-            Self::Poke,
-            Self::Direct,
-            Self::Mention,
-            Self::ChannelMessage,
-            Self::VoiceRequest,
-            Self::Whisper,
-            Self::MicOff,
-            Self::MicOn,
-            Self::Announcement,
-            Self::OutputTest,
-        ] {
+        for sound in Self::ALL {
             let _ = sound.samples();
         }
     }
@@ -392,6 +484,27 @@ impl Instrument {
                 strike_amp: 0.032,
                 strike_hz: 1050.0,
                 strike_decay: 280.0,
+            },
+            Self::SoftChime => Patch {
+                partials: const {
+                    &[
+                        partial(1.0, 1.00, 9.5),
+                        partial(2.0, 0.24, 16.0),
+                        partial(3.0, 0.08, 26.0),
+                    ]
+                },
+                attack_ms: 4.5,
+                detune_ratio: 1.0014,
+                detune_amp: 0.14,
+                pitch_bend_ratio: 0.0,
+                pitch_bend_decay: 1.0,
+                vibrato_hz: 0.0,
+                vibrato_depth: 0.0,
+                fm_index: 0.0,
+                fm_decay: 1.0,
+                strike_amp: 0.014,
+                strike_hz: 1800.0,
+                strike_decay: 320.0,
             },
             Self::TactileSwitch => Patch {
                 partials: const {
@@ -1004,11 +1117,15 @@ impl SoundPlayer {
 mod tests {
     use super::*;
 
-    const EVENT_SOUNDS: [Sound; 13] = [
+    const EVENT_SOUNDS: [Sound; 17] = [
         Sound::ServerJoined,
         Sound::ServerLeft,
+        Sound::PeerServerJoined,
+        Sound::PeerServerLeft,
         Sound::ChannelJoined,
         Sound::ChannelLeft,
+        Sound::PeerChannelJoined,
+        Sound::PeerChannelLeft,
         Sound::Poke,
         Sound::Direct,
         Sound::Mention,
@@ -1020,21 +1137,25 @@ mod tests {
         Sound::Announcement,
     ];
 
-    const ALL_SOUNDS: [(Sound, &str); 14] = [
+    const ALL_SOUNDS: [(Sound, &str); Sound::COUNT] = [
         (Sound::ServerJoined, "01-server-joined"),
         (Sound::ServerLeft, "02-server-left"),
-        (Sound::ChannelJoined, "03-channel-joined"),
-        (Sound::ChannelLeft, "04-channel-left"),
-        (Sound::Poke, "05-poke"),
-        (Sound::Direct, "06-direct"),
-        (Sound::Mention, "07-mention"),
-        (Sound::ChannelMessage, "08-channel-message"),
-        (Sound::VoiceRequest, "09-voice-request"),
-        (Sound::Whisper, "10-whisper"),
-        (Sound::MicOff, "11-mic-off"),
-        (Sound::MicOn, "12-mic-on"),
-        (Sound::Announcement, "13-announcement"),
-        (Sound::OutputTest, "14-output-test"),
+        (Sound::PeerServerJoined, "03-peer-server-joined"),
+        (Sound::PeerServerLeft, "04-peer-server-left"),
+        (Sound::ChannelJoined, "05-channel-joined"),
+        (Sound::ChannelLeft, "06-channel-left"),
+        (Sound::PeerChannelJoined, "07-peer-channel-joined"),
+        (Sound::PeerChannelLeft, "08-peer-channel-left"),
+        (Sound::Poke, "09-poke"),
+        (Sound::Direct, "10-direct"),
+        (Sound::Mention, "11-mention"),
+        (Sound::ChannelMessage, "12-channel-message"),
+        (Sound::VoiceRequest, "13-voice-request"),
+        (Sound::Whisper, "14-whisper"),
+        (Sound::MicOff, "15-mic-off"),
+        (Sound::MicOn, "16-mic-on"),
+        (Sound::Announcement, "17-announcement"),
+        (Sound::OutputTest, "18-output-test"),
     ];
 
     impl Instrument {
@@ -1042,6 +1163,7 @@ mod tests {
             match self {
                 Self::ElectricPiano => 4,
                 Self::Marimba => 12,
+                Self::SoftChime => 9,
                 Self::TactileSwitch => 115,
                 Self::Kalimba => 108,
                 Self::WaterPluck => 46,
@@ -1051,6 +1173,17 @@ mod tests {
                 Self::BroadcastChime => 14,
             }
         }
+    }
+
+    #[test]
+    fn sound_keys_and_indices_are_bijective() {
+        let mut keys = std::collections::HashSet::new();
+        for (idx, sound) in Sound::ALL.into_iter().enumerate() {
+            assert_eq!(sound.index(), idx);
+            assert!(keys.insert(sound.key()));
+            assert_eq!(Sound::from_key(sound.key()), Some(sound));
+        }
+        assert_eq!(Sound::from_key("unknown"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 - [快速开始](quickstart.md)适用于首次运行或本机联调。
 - [频道与消息](messaging.md)介绍 v3 升级、权限、未读、保留期限、媒体和流量上限。
 - [聊天媒体与离线成员](chat-media.md)说明服主配置、图片自动加载、音视频播放和离线留言。
-- [桌面音效包制作与导入](sound-packs.md)提供配置示例、14 个事件名和[可直接导入的音效包](examples/SoftClick.pcsound)。
+- [桌面音效包制作与导入](sound-packs.md)提供配置示例、18 个事件名和[可直接导入的音效包](examples/SoftClick.pcsound)。
 - [客户端手册](client.md)覆盖通话、聊天、文件传输、界面动效和[游戏内覆盖](client.md#游戏内覆盖)。
 - [桌面端更新](updates.md)说明自动检查、安装、回退和 GitHub Release 制作。
 - [服务端升级与回退](server-updates.md)说明双端版本匹配、服主登录提醒、签名发布、维护工具和手动升级。

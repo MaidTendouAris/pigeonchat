@@ -319,10 +319,10 @@ impl Workspace {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!(tr("没有本机设备")))?;
         let mut config = Config::load(&local.dir)?;
-        if let Some(name) = remove {
+        let notice = if let Some(name) = remove {
             config.agents.retain(|a| a.name != name);
             config.save(&local.dir)?;
-            self.notice = Some(tr("本机凭据已撤销").into());
+            tr("本机凭据已撤销")
         } else {
             let name = self.bot.agent.read(cx).value();
             anyhow::ensure!(
@@ -337,11 +337,10 @@ impl Workspace {
             )?;
             config.save(&local.dir)?;
             cx.write_to_clipboard(ClipboardItem::new_string(key));
-            self.notice = Some(
-                tr("新凭据已复制，仅显示一次。请保存为 PIGEONCHAT_MCP_TOKEN 并清空剪贴板。").into(),
-            );
-        }
+            tr("新凭据已复制，仅显示一次。请保存为 PIGEONCHAT_MCP_TOKEN 并清空剪贴板。")
+        };
         local.config = config;
+        self.inform(notice.into());
         Ok(())
     }
     fn draft_bot(&self, cx: &App) -> Grant {

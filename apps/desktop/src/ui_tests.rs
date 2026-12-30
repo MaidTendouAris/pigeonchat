@@ -335,8 +335,23 @@ fn activity_controls_are_available_and_notification_settings_persist(cx: &mut Te
         window.click("dock-settings", cx);
         window.click(("settings-page", SettingsPage::Notifications as usize), cx);
         assert!(window.find("sounds-enabled").visible());
-        window.click("sounds-peer-server", cx);
-        assert!(model.read(cx).profile.preferences.notifications.peer_server);
+        window.click("sounds-peer-server-joined", cx);
+        assert!(
+            model
+                .read(cx)
+                .profile
+                .preferences
+                .notifications
+                .peer_server_joined
+        );
+        assert!(
+            !model
+                .read(cx)
+                .profile
+                .preferences
+                .notifications
+                .peer_server_left
+        );
         window.click("sounds-enabled", cx);
         assert!(!model.read(cx).profile.preferences.notifications.enabled);
         window.click("settings-back", cx);
@@ -395,7 +410,8 @@ fn activity_controls_are_available_and_notification_settings_persist(cx: &mut Te
         .profile()
         .unwrap();
     assert!(!saved.preferences.notifications.enabled);
-    assert!(saved.preferences.notifications.peer_server);
+    assert!(saved.preferences.notifications.peer_server_joined);
+    assert!(!saved.preferences.notifications.peer_server_left);
 }
 
 #[gpui_kit::test]
@@ -1637,15 +1653,23 @@ fn settings_notifications_stack_vertically_and_identity_tabs_switch(cx: &mut Tes
         let import = window.find("import-sound-pack").bounds();
         assert!(import.top() >= window.find("sounds-enabled").bounds().bottom());
         assert!(import.right() <= window.viewport_size().width);
+        let channel_join = window.find("sounds-channel-joined").bounds();
+        let peer_channel_join = window.find("sounds-peer-channel-joined").bounds();
         let pokes = window.find("sounds-pokes").bounds();
         let direct = window.find("sounds-direct").bounds();
         let mentions = window.find("sounds-mentions").bounds();
-        let mic = window.find("sounds-mic").bounds();
+        let mic_off = window.find("sounds-mic-off").bounds();
+        let mic_on = window.find("sounds-mic-on").bounds();
+        assert!(peer_channel_join.top() >= channel_join.bottom());
+        assert!(pokes.top() >= peer_channel_join.bottom());
         assert!(direct.top() >= pokes.bottom());
         assert!(mentions.top() >= direct.bottom());
-        assert!(mic.top() >= mentions.bottom());
+        assert!(mic_off.top() >= mentions.bottom());
+        assert!(mic_on.top() >= mic_off.bottom());
+        assert!(peer_channel_join.right() <= window.viewport_size().width);
         assert!(direct.right() <= window.viewport_size().width);
-        assert!(mic.right() <= window.viewport_size().width);
+        assert!(mic_off.right() <= window.viewport_size().width);
+        assert!(mic_on.right() <= window.viewport_size().width);
 
         window.click(("settings-page", SettingsPage::Identity as usize), cx);
         assert!(window.find("export-id").visible());
@@ -6748,16 +6772,46 @@ fn text_scrollbar_drag_triggers_history_once_near_top(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn sound_pack_import_preview_and_reset(cx: &mut TestAppContext) {
+fn sound_pack_import_preview_fallback_and_reset(cx: &mut TestAppContext) {
     use pigeon_audio::Sound;
+    use std::io::Write as _;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let mut wav = std::io::Cursor::new(vec![]);
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+    for _ in 0..960 {
+        writer.write_sample(10_000i16).unwrap();
+    }
+    writer.finalize().unwrap();
+    let wav_bytes = wav.into_inner();
+    let mut z = ZipWriter::new(std::io::Cursor::new(vec![]));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    z.start_file("manifest.json", opts).unwrap();
+    z.write_all(
+        br#"{"version":1,"name":"Custom Pack","sounds":{"mention":"a.wav","mic_off":"a.wav","channel_joined":"a.wav","peer_channel_joined":"a.wav","output_test":"a.wav"}}"#,
+    )
+    .unwrap();
+    z.start_file("a.wav", opts).unwrap();
+    z.write_all(&wav_bytes).unwrap();
+    let custom_pack = z.finish().unwrap().into_inner();
+
     let (model, visual, temp, _runtime) = client(cx);
-    let source = temp.path().join("from-friend.pcsound");
+    let source = temp.path().join("custom.pcsound");
+    std::fs::write(&source, &custom_pack).unwrap();
+    let second = temp.path().join("from-friend.pcsound");
     std::fs::write(
-        &source,
+        &second,
         include_bytes!("../../../docs/examples/SoftClick.pcsound"),
     )
     .unwrap();
-    visual.simulate_resize(size(px(1100.), px(850.)));
+
+    visual.simulate_resize(size(px(1100.), px(1200.)));
     visual.update(|w, cx| {
         w.render_frame(cx);
         w.click("dock-settings", cx);
@@ -6766,6 +6820,32 @@ fn sound_pack_import_preview_and_reset(cx: &mut TestAppContext) {
             w.find("import-sound-pack").bounds().left()
                 >= w.find("sounds-enabled").bounds().right()
         );
+        // All 18 sounds have matching preview controls; 17 event sounds have 1-to-1 switches.
+        for sound in Sound::ALL {
+            assert!(w.find(("preview-sound", sound.index())).visible());
+            assert!(w.try_find(("sound-fallback", sound.index())).is_none());
+        }
+        for switch_id in [
+            "sounds-server-joined",
+            "sounds-server-left",
+            "sounds-peer-server-joined",
+            "sounds-peer-server-left",
+            "sounds-channel-joined",
+            "sounds-channel-left",
+            "sounds-peer-channel-joined",
+            "sounds-peer-channel-left",
+            "sounds-pokes",
+            "sounds-direct",
+            "sounds-mentions",
+            "sounds-channel-messages",
+            "sounds-announcements",
+            "sounds-voice_requests",
+            "sounds-whispers",
+            "sounds-mic-off",
+            "sounds-mic-on",
+        ] {
+            assert!(w.find(switch_id).visible());
+        }
         w.click("import-sound-pack", cx);
     });
     assert!(visual.did_prompt_for_paths());
@@ -6776,12 +6856,236 @@ fn sound_pack_import_preview_and_reset(cx: &mut TestAppContext) {
     visual.run_until_parked();
     visual.update(|w, cx| {
         w.render_frame(cx);
-        assert!(model.read(cx).sound_pack.custom(Sound::Mention));
-        assert!(!model.read(cx).sound_pack.custom(Sound::Poke));
-        let saved = model.read(cx).store.sound_pack_path();
-        assert!(saved.exists());
-        w.click("reset-sound-pack", cx);
-        assert!(!model.read(cx).sound_pack.custom(Sound::Mention));
-        assert!(!saved.exists() && source.exists());
+        let ws = model.read(cx);
+        for sound in [
+            Sound::Mention,
+            Sound::MicOff,
+            Sound::ChannelJoined,
+            Sound::PeerChannelJoined,
+            Sound::OutputTest,
+        ] {
+            assert!(ws.sound_pack.in_pack(sound));
+            assert!(ws.sound_uses_pack(sound));
+            assert!(ws.audio.is_sound_overridden(sound));
+            assert!(w.find(("sound-fallback", sound.index())).visible());
+        }
+        assert!(!ws.sound_pack.in_pack(Sound::Poke));
+        assert!(!ws.audio.is_sound_overridden(Sound::Poke));
+        assert!(
+            w.try_find(("sound-fallback", Sound::Poke.index()))
+                .is_none()
+        );
+        assert!(w.try_find("clear-sound-fallbacks").is_none());
+
+        // Toggle per-sound fallback on Mention and OutputTest without affecting MicOff or PeerChannelJoined.
+        w.click(("sound-fallback", Sound::Mention.index()), cx);
+        w.click(("sound-fallback", Sound::OutputTest.index()), cx);
+        w.render_frame(cx);
+        let ws = model.read(cx);
+        assert!(ws.sound_pack.in_pack(Sound::Mention));
+        assert!(ws.sound_uses_default(Sound::Mention));
+        assert!(!ws.sound_uses_pack(Sound::Mention));
+        assert!(!ws.audio.is_sound_overridden(Sound::Mention));
+        assert!(!ws.audio.is_sound_overridden(Sound::OutputTest));
+        assert!(ws.audio.is_sound_overridden(Sound::MicOff));
+        assert!(ws.audio.is_sound_overridden(Sound::ChannelJoined));
+        assert!(ws.audio.is_sound_overridden(Sound::PeerChannelJoined));
+        assert!(w.find("clear-sound-fallbacks").visible());
+
+        // Verify narrow English layout with active fallback switches never overflows horizontally.
+        model.update(cx, |this, cx| {
+            this.profile.preferences.language = pigeon_client::Language::English;
+            crate::i18n::apply(pigeon_client::Language::English);
+            cx.notify();
+        });
     });
+    visual.simulate_resize(size(px(790.), px(1200.)));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find(("sound-fallback", Sound::Mention.index()))
+                .bounds()
+                .right()
+                <= w.viewport_size().width
+        );
+        assert!(w.find("sounds-peer-channel-joined").bounds().right() <= w.viewport_size().width);
+        model.update(cx, |this, cx| {
+            this.profile.preferences.language = pigeon_client::Language::SimplifiedChinese;
+            crate::i18n::apply(pigeon_client::Language::SimplifiedChinese);
+            cx.notify();
+        });
+    });
+    visual.simulate_resize(size(px(1100.), px(1200.)));
+
+    // Fallback selection persists to profile.json and survives pack restoration on restart.
+    let persisted = ProfileStore::open(temp.path().to_owned())
+        .unwrap()
+        .profile()
+        .unwrap();
+    assert!(
+        persisted
+            .preferences
+            .notifications
+            .default_sounds
+            .contains("mention")
+    );
+    assert!(
+        persisted
+            .preferences
+            .notifications
+            .default_sounds
+            .contains("output_test")
+    );
+    visual.update(|w, cx| {
+        model.update(cx, |this, cx| {
+            let path = this.store.sound_pack_path();
+            this.sound_pack = crate::settings::packs::PackState::restore(path, w, cx);
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let ws = model.read(cx);
+        assert!(!ws.audio.is_sound_overridden(Sound::Mention));
+        assert!(!ws.audio.is_sound_overridden(Sound::OutputTest));
+        assert!(ws.audio.is_sound_overridden(Sound::MicOff));
+        assert!(ws.audio.is_sound_overridden(Sound::PeerChannelJoined));
+
+        // Clear all fallbacks restores all pack items immediately.
+        w.click("clear-sound-fallbacks", cx);
+        w.render_frame(cx);
+        let ws = model.read(cx);
+        assert!(ws.audio.is_sound_overridden(Sound::Mention));
+        assert!(ws.audio.is_sound_overridden(Sound::OutputTest));
+        assert!(
+            ws.profile
+                .preferences
+                .notifications
+                .default_sounds
+                .is_empty()
+        );
+
+        // Set a fallback again, then import a new pack and verify old fallbacks are cleared.
+        w.click(("sound-fallback", Sound::Mention.index()), cx);
+        assert!(!model.read(cx).audio.is_sound_overridden(Sound::Mention));
+        w.click("import-sound-pack", cx);
+    });
+    assert!(visual.did_prompt_for_paths());
+    visual.simulate_path_prompt_response(|_| Some(vec![second.clone()]));
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        let ws = model.read(cx);
+        assert!(ws.sound_pack.in_pack(Sound::Mention));
+        assert!(ws.audio.is_sound_overridden(Sound::Mention));
+        assert!(!ws.sound_pack.in_pack(Sound::PeerChannelJoined));
+        assert!(
+            ws.profile
+                .preferences
+                .notifications
+                .default_sounds
+                .is_empty()
+        );
+
+        // Reset removes active.pcsound and clears custom overrides.
+        let saved = ws.store.sound_pack_path();
+        assert!(saved.exists());
+        w.click(("sound-fallback", Sound::Mention.index()), cx);
+        w.click("reset-sound-pack", cx);
+        let ws = model.read(cx);
+        assert!(!ws.sound_pack.in_pack(Sound::Mention));
+        assert!(!ws.audio.is_sound_overridden(Sound::Mention));
+        assert!(
+            ws.profile
+                .preferences
+                .notifications
+                .default_sounds
+                .is_empty()
+        );
+        assert!(!saved.exists() && source.exists() && second.exists());
+    });
+}
+
+#[gpui_kit::test]
+fn presence_and_mic_sound_routing_splits_self_and_peer_events(cx: &mut TestAppContext) {
+    use crate::workspace::{resolve_presence_sound, sound_enabled};
+    use pigeon_audio::Sound;
+    use pigeon_client::NotificationPreferences;
+    use pigeon_protocol::Presence;
+
+    let mut prefs = NotificationPreferences::default();
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerJoined, true, false),
+        Sound::ServerJoined
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerLeft, true, false),
+        Sound::ServerLeft
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ChannelJoined, true, false),
+        Sound::ChannelJoined
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ChannelLeft, true, false),
+        Sound::ChannelLeft
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ChannelJoined, false, true),
+        Sound::PeerChannelJoined
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ChannelLeft, false, true),
+        Sound::PeerChannelLeft
+    );
+    // Peer connecting/disconnecting inside current channel falls back to peer channel cue when peer server cue is off.
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerJoined, false, true),
+        Sound::PeerChannelJoined
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerLeft, false, true),
+        Sound::PeerChannelLeft
+    );
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerJoined, false, false),
+        Sound::PeerServerJoined
+    );
+    assert!(!sound_enabled(&prefs, Sound::PeerServerJoined));
+    prefs.peer_server_joined = true;
+    assert_eq!(
+        resolve_presence_sound(&prefs, Presence::ServerJoined, false, true),
+        Sound::PeerServerJoined
+    );
+    assert!(sound_enabled(&prefs, Sound::PeerServerJoined));
+    assert!(!sound_enabled(&prefs, Sound::PeerServerLeft));
+
+    // Toggling self vs peer voice channel and mic on/off controls works independently in UI.
+    let (model, visual, temp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1100.), px(1200.)));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("dock-settings", cx);
+        w.click(("settings-page", SettingsPage::Notifications as usize), cx);
+        w.click("sounds-channel-left", cx);
+        w.click("sounds-peer-channel-joined", cx);
+        w.click("sounds-mic-off", cx);
+        let ws = model.read(cx);
+        assert!(ws.sound_enabled(Sound::ChannelJoined));
+        assert!(!ws.sound_enabled(Sound::ChannelLeft));
+        assert!(!ws.sound_enabled(Sound::PeerChannelJoined));
+        assert!(ws.sound_enabled(Sound::PeerChannelLeft));
+        assert!(!ws.sound_enabled(Sound::MicOff));
+        assert!(ws.sound_enabled(Sound::MicOn));
+    });
+    let saved = ProfileStore::open(temp.path().to_owned())
+        .unwrap()
+        .profile()
+        .unwrap()
+        .preferences
+        .notifications;
+    assert!(saved.channel_joined && !saved.channel_left);
+    assert!(!saved.peer_channel_joined && saved.peer_channel_left);
+    assert!(!saved.mic_off && saved.mic_on);
 }

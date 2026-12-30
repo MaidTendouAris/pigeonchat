@@ -16,22 +16,6 @@ use zip::ZipArchive;
 
 const MAX_ARCHIVE: u64 = 32 * 1024 * 1024;
 const MAX_WAV: u64 = 4 * 1024 * 1024;
-const KEYS: &[(&str, Sound)] = &[
-    ("server_joined", Sound::ServerJoined),
-    ("server_left", Sound::ServerLeft),
-    ("channel_joined", Sound::ChannelJoined),
-    ("channel_left", Sound::ChannelLeft),
-    ("poke", Sound::Poke),
-    ("direct", Sound::Direct),
-    ("mention", Sound::Mention),
-    ("channel_message", Sound::ChannelMessage),
-    ("voice_request", Sound::VoiceRequest),
-    ("whisper", Sound::Whisper),
-    ("mic_off", Sound::MicOff),
-    ("mic_on", Sound::MicOn),
-    ("announcement", Sound::Announcement),
-    ("output_test", Sound::OutputTest),
-];
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -164,7 +148,7 @@ fn decode_archive(data: &[u8]) -> Result<Pack> {
     let mut bank = SoundBank::new();
     let mut waves: HashMap<String, Arc<[f32]>> = HashMap::new();
     for (key, path) in manifest.sounds {
-        let Some(&(_, kind)) = KEYS.iter().find(|(k, _)| *k == key) else {
+        let Some(kind) = Sound::from_key(&key) else {
             continue;
         };
         ensure!(
@@ -207,13 +191,13 @@ fn load(source: &Path, destination: Option<&Path>) -> Result<Pack> {
 #[derive(Default)]
 pub(crate) struct PackState {
     title: Option<String>,
-    custom: Vec<Sound>,
+    bank: SoundBank,
     busy: bool,
     error: Option<String>,
 }
 impl PackState {
-    pub(crate) fn custom(&self, s: Sound) -> bool {
-        self.custom.contains(&s)
+    pub(crate) fn in_pack(&self, s: Sound) -> bool {
+        self.bank.contains_key(&s)
     }
     pub(crate) fn restore(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         if !path.exists() {
@@ -231,13 +215,14 @@ impl PackState {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let fresh_import = destination.is_some();
         let executor = cx.background_executor().clone();
         cx.spawn_in(w, async move |weak, cx| {
             let result = executor
                 .spawn(async move { load(&source, destination.as_deref()) })
                 .await;
             let _ = weak.update_in(cx, |ws, _, cx| {
-                ws.apply_sound_pack(result);
+                ws.apply_sound_pack(result, fresh_import);
                 cx.notify();
             });
         })
@@ -245,14 +230,79 @@ impl PackState {
     }
 }
 impl Workspace {
-    fn apply_sound_pack(&mut self, result: Result<Pack>) {
+    pub(crate) fn sound_uses_default(&self, sound: Sound) -> bool {
+        self.profile
+            .preferences
+            .notifications
+            .default_sounds
+            .contains(sound.key())
+    }
+    pub(crate) fn sound_uses_pack(&self, sound: Sound) -> bool {
+        self.sound_pack.in_pack(sound) && !self.sound_uses_default(sound)
+    }
+    fn sync_sound_bank(&self) {
+        let fallbacks = &self.profile.preferences.notifications.default_sounds;
+        let active: SoundBank = self
+            .sound_pack
+            .bank
+            .iter()
+            .filter(|(sound, _)| !fallbacks.contains(sound.key()))
+            .map(|(&sound, clip)| (sound, clip.clone()))
+            .collect();
+        self.audio.set_sound_bank(active);
+    }
+    pub(crate) fn set_sound_fallback(&mut self, sound: Sound, fallback: bool) {
+        let fallbacks = &mut self.profile.preferences.notifications.default_sounds;
+        let changed = if fallback {
+            fallbacks.insert(sound.key().to_owned())
+        } else {
+            fallbacks.remove(sound.key())
+        };
+        if changed {
+            self.sync_sound_bank();
+            self.persist();
+        }
+    }
+    pub(crate) fn clear_sound_fallbacks(&mut self) {
+        if !self
+            .profile
+            .preferences
+            .notifications
+            .default_sounds
+            .is_empty()
+        {
+            self.profile
+                .preferences
+                .notifications
+                .default_sounds
+                .clear();
+            self.sync_sound_bank();
+            self.persist();
+        }
+    }
+    fn apply_sound_pack(&mut self, result: Result<Pack>, clear_fallbacks: bool) {
         self.sound_pack.busy = false;
         match result {
             Ok(pack) => {
                 self.sound_pack.title = Some(pack.title);
-                self.sound_pack.custom = pack.bank.keys().copied().collect();
-                self.audio.set_sound_bank(pack.bank);
+                self.sound_pack.bank = pack.bank;
                 self.sound_pack.error = None;
+                if clear_fallbacks
+                    && !self
+                        .profile
+                        .preferences
+                        .notifications
+                        .default_sounds
+                        .is_empty()
+                {
+                    self.profile
+                        .preferences
+                        .notifications
+                        .default_sounds
+                        .clear();
+                    self.persist();
+                }
+                self.sync_sound_bank();
             }
             Err(error) => self.sound_pack.error = Some(format!("{error:#}")),
         }
@@ -299,14 +349,46 @@ impl Workspace {
         }
         self.audio.set_sound_bank(Default::default());
         self.sound_pack = PackState::default();
+        if !self
+            .profile
+            .preferences
+            .notifications
+            .default_sounds
+            .is_empty()
+        {
+            self.profile
+                .preferences
+                .notifications
+                .default_sounds
+                .clear();
+            self.persist();
+        }
     }
     pub(super) fn sound_pack_card(&self, cx: &Context<Self>) -> Div {
         let pack = &self.sound_pack;
-        let count = pack.custom.len();
+        let total = Sound::COUNT;
+        let pack_count = pack.bank.len();
+        let fallback_count = pack
+            .bank
+            .keys()
+            .filter(|&&s| self.sound_uses_default(s))
+            .count();
+        let active_count = pack_count.saturating_sub(fallback_count);
         let status = if pack.busy {
             tr("正在读取音效包…")
         } else {
             pack.title.as_deref().unwrap_or(tr("内置音效"))
+        };
+        let summary = if fallback_count > 0 {
+            localized!(
+                "生效 {active_count} / {total}（{fallback_count} 项回退默认）",
+                "{active_count} / {total} active ({fallback_count} default)"
+            )
+        } else {
+            localized!(
+                "已替换 {active_count} / {total}",
+                "{active_count} / {total} replaced"
+            )
         };
         card()
             .gap_2()
@@ -327,13 +409,10 @@ impl Workspace {
                             .truncate()
                             .child(status.to_owned()),
                     )
-                    .child(secondary(localized!(
-                        "已替换 {count} / 14",
-                        "{count} / 14 replaced"
-                    ))),
+                    .child(secondary(summary)),
             )
             .child(secondary(tr(
-                "导入 .pcsound 或 ZIP。带 ✓ 的试听项来自音效包，其余使用内置音效。",
+                "导入 .pcsound 或 ZIP 音效包。已替换项目可单独切换回退至内置音效，其余沿用内置音效。",
             )))
             .child(
                 row()
@@ -358,7 +437,17 @@ impl Workspace {
                             |ws, _, _| ws.reset_sound_pack(),
                         )
                         .disabled(pack.busy || pack.title.is_none() && pack.error.is_none()),
-                    ),
+                    )
+                    .children((fallback_count > 0).then(|| {
+                        action(
+                            "clear-sound-fallbacks",
+                            tr("全部使用音效包"),
+                            Look::Outline,
+                            cx,
+                            |ws, _, _| ws.clear_sound_fallbacks(),
+                        )
+                        .disabled(pack.busy)
+                    })),
             )
             .children(
                 pack.error
@@ -431,6 +520,37 @@ mod tests {
         assert_eq!(clip.len(), 4800);
         assert_eq!(clip[500], 0.25);
         assert_eq!(clip[0], 0.);
+    }
+    #[test]
+    fn split_self_and_peer_channel_and_server_keys_decode_independently() {
+        let mut wav = Cursor::new(vec![]);
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+        for _ in 0..960 {
+            writer.write_sample(8192i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let data = archive(
+            "manifest.json",
+            r#"{"version":1,"name":"Split","sounds":{"server_joined":"a.wav","peer_server_joined":"a.wav","channel_joined":"a.wav","peer_channel_joined":"a.wav","peer_channel_left":"a.wav","output_test":"a.wav"}}"#,
+            Some(("a.wav", &wav.into_inner())),
+        );
+        let p = decode_archive(&data).unwrap();
+        assert_eq!(p.bank.len(), 6);
+        assert!(p.bank.contains_key(&Sound::ServerJoined));
+        assert!(p.bank.contains_key(&Sound::PeerServerJoined));
+        assert!(p.bank.contains_key(&Sound::ChannelJoined));
+        assert!(p.bank.contains_key(&Sound::PeerChannelJoined));
+        assert!(p.bank.contains_key(&Sound::PeerChannelLeft));
+        assert!(p.bank.contains_key(&Sound::OutputTest));
+        assert!(!p.bank.contains_key(&Sound::ServerLeft));
+        assert!(!p.bank.contains_key(&Sound::PeerServerLeft));
+        assert!(!p.bank.contains_key(&Sound::ChannelLeft));
     }
     #[test]
     fn invalid_paths_versions_missing_wav_and_unknown_events_are_rejected() {

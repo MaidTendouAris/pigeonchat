@@ -41,6 +41,13 @@ impl CueBus {
         *self.overrides.lock().expect("sound bank") = sounds;
     }
 
+    pub fn has_override(&self, sound: Sound) -> bool {
+        self.overrides
+            .lock()
+            .expect("sound bank")
+            .contains_key(&sound)
+    }
+
     pub fn attach(&self, producer: Producer<CueCommand>) {
         *self.tx.lock().expect("cue bus lock") = Some(producer);
     }

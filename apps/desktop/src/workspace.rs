@@ -28,6 +28,56 @@ use uuid::Uuid;
 
 pub const DEFAULT_PTT: u16 = 0x77;
 
+pub(crate) fn sound_enabled(prefs: &pigeon_client::NotificationPreferences, sound: Sound) -> bool {
+    match sound {
+        Sound::ServerJoined => prefs.server_joined,
+        Sound::ServerLeft => prefs.server_left,
+        Sound::PeerServerJoined => prefs.peer_server_joined,
+        Sound::PeerServerLeft => prefs.peer_server_left,
+        Sound::ChannelJoined => prefs.channel_joined,
+        Sound::ChannelLeft => prefs.channel_left,
+        Sound::PeerChannelJoined => prefs.peer_channel_joined,
+        Sound::PeerChannelLeft => prefs.peer_channel_left,
+        Sound::Poke => prefs.pokes,
+        Sound::Direct => prefs.direct,
+        Sound::Mention => prefs.mentions,
+        Sound::ChannelMessage => prefs.channel_messages,
+        Sound::VoiceRequest => prefs.voice_requests,
+        Sound::Whisper => prefs.whispers,
+        Sound::MicOff => prefs.mic_off,
+        Sound::MicOn => prefs.mic_on,
+        Sound::Announcement => prefs.announcements,
+        Sound::OutputTest => true,
+    }
+}
+
+pub(crate) fn resolve_presence_sound(
+    prefs: &pigeon_client::NotificationPreferences,
+    event: Presence,
+    local: bool,
+    in_channel: bool,
+) -> Sound {
+    if local {
+        match event {
+            Presence::ServerJoined => Sound::ServerJoined,
+            Presence::ServerLeft => Sound::ServerLeft,
+            Presence::ChannelJoined => Sound::ChannelJoined,
+            Presence::ChannelLeft => Sound::ChannelLeft,
+        }
+    } else {
+        match event {
+            Presence::ServerJoined if in_channel && !prefs.peer_server_joined => {
+                Sound::PeerChannelJoined
+            }
+            Presence::ServerLeft if in_channel && !prefs.peer_server_left => Sound::PeerChannelLeft,
+            Presence::ServerJoined => Sound::PeerServerJoined,
+            Presence::ServerLeft => Sound::PeerServerLeft,
+            Presence::ChannelJoined => Sound::PeerChannelJoined,
+            Presence::ChannelLeft => Sound::PeerChannelLeft,
+        }
+    }
+}
+
 pub fn main_min_size() -> Size<Pixels> {
     size(
         px(f32::from(WindowState::MIN_WIDTH)),
@@ -2257,16 +2307,13 @@ impl Workspace {
                 {
                     self.record_voice_notice(voice_room, name, kind, true);
                 }
-                let event = if in_channel && !self.profile.preferences.notifications.peer_server {
-                    match event {
-                        Presence::ServerJoined => Presence::ChannelJoined,
-                        Presence::ServerLeft => Presence::ChannelLeft,
-                        event => event,
-                    }
-                } else {
-                    event
-                };
-                self.play_presence(event, false);
+                let sound = resolve_presence_sound(
+                    &self.profile.preferences.notifications,
+                    event,
+                    false,
+                    in_channel,
+                );
+                self.play_sound(sound);
             }
             ServerFrame::Poked { name, text } => {
                 self.center.push(localized!(
@@ -2291,44 +2338,9 @@ impl Workspace {
     }
 
     fn play_presence(&self, event: Presence, local: bool) {
-        let settings = &self.profile.preferences.notifications;
-        let (sound, enabled) = match event {
-            Presence::ServerJoined => (
-                Sound::ServerJoined,
-                if local {
-                    settings.own_server
-                } else {
-                    settings.peer_server
-                },
-            ),
-            Presence::ServerLeft => (
-                Sound::ServerLeft,
-                if local {
-                    settings.own_server
-                } else {
-                    settings.peer_server
-                },
-            ),
-            Presence::ChannelJoined => (
-                Sound::ChannelJoined,
-                if local {
-                    settings.own_channel
-                } else {
-                    settings.peer_channel
-                },
-            ),
-            Presence::ChannelLeft => (
-                Sound::ChannelLeft,
-                if local {
-                    settings.own_channel
-                } else {
-                    settings.peer_channel
-                },
-            ),
-        };
-        if enabled {
-            self.play_sound(sound);
-        }
+        let sound =
+            resolve_presence_sound(&self.profile.preferences.notifications, event, local, false);
+        self.play_sound(sound);
     }
 
     pub(crate) fn should_hide_on_close(&self) -> bool {
@@ -2394,9 +2406,13 @@ impl Workspace {
         cx.quit();
     }
 
+    pub(crate) fn sound_enabled(&self, sound: Sound) -> bool {
+        sound_enabled(&self.profile.preferences.notifications, sound)
+    }
+
     pub(crate) fn play_sound(&self, sound: Sound) {
         let settings = &self.profile.preferences.notifications;
-        if settings.enabled && settings.volume > 0 && !self.deafened {
+        if settings.enabled && settings.volume > 0 && !self.deafened && self.sound_enabled(sound) {
             self.audio.play_sound(sound, settings.volume);
         }
     }
@@ -4478,13 +4494,11 @@ impl Workspace {
     pub fn toggle_mic(&mut self) {
         self.mic_muted = !self.mic_muted;
         self.audio_flags();
-        if self.profile.preferences.notifications.mic {
-            self.play_sound(if self.mic_muted {
-                Sound::MicOff
-            } else {
-                Sound::MicOn
-            });
-        }
+        self.play_sound(if self.mic_muted {
+            Sound::MicOff
+        } else {
+            Sound::MicOn
+        });
     }
 
     pub fn audio_flags(&mut self) {

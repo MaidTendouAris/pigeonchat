@@ -62,7 +62,6 @@ const RAIL_WIDTH: f32 = 66.;
 const MEMBER_PANE_WIDTH: f32 = 212.;
 const CONTENT_MIN_WIDTH: f32 = 345.;
 const TREE_LINE: u32 = 0xb9cbdf;
-const TREE_GROUP: u32 = 0xe4edf8;
 const TREE_CURRENT: u32 = 0xdaf4ea;
 
 #[derive(Default)]
@@ -2206,8 +2205,6 @@ impl Workspace {
         let member_height = if compact { 23. } else { 27. };
         let background = if current {
             rgb(TREE_CURRENT)
-        } else if category {
-            rgb(TREE_GROUP)
         } else {
             Tone::Sidebar.color()
         };
@@ -2248,7 +2245,7 @@ impl Workspace {
                             .icon(
                                 icon(
                                     IconName::ChevronRight,
-                                    if category { BLUE } else { DIM },
+                                    if category && selected { BLUE } else { DIM },
                                     13.,
                                 )
                                 .rotate(radians(
@@ -2303,7 +2300,7 @@ impl Workspace {
                                     && (Tone::CurrentChannel.custom() || Tone::Sidebar.custom())
                                 {
                                     Tone::CurrentChannel.foreground()
-                                } else if current || category {
+                                } else if current {
                                     rgb(INK)
                                 } else {
                                     Tone::ChannelName.color()
@@ -2409,7 +2406,7 @@ impl Workspace {
                                 },
                                 if current {
                                     GREEN
-                                } else if category || selected {
+                                } else if selected {
                                     BLUE
                                 } else {
                                     DIM
@@ -2421,7 +2418,7 @@ impl Workspace {
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
-                                    .when(current || category, |this| {
+                                    .when(current || (category && selected), |this| {
                                         this.font_weight(FontWeight::BOLD)
                                     })
                                     .child(item.channel.name.clone()),
