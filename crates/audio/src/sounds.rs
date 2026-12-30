@@ -1,10 +1,10 @@
 use pigeon_protocol::RATE;
 use std::{
     f32::consts::{PI, TAU},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sound {
     ServerJoined,
     ServerLeft,
@@ -283,12 +283,10 @@ impl Sound {
         }
     }
 
-    pub(crate) fn samples(self) -> &'static [f32] {
-        static CACHE: [OnceLock<Box<[f32]>>; Sound::COUNT] =
+    pub(crate) fn samples(self) -> &'static Arc<[f32]> {
+        static CACHE: [OnceLock<Arc<[f32]>>; Sound::COUNT] =
             [const { OnceLock::new() }; Sound::COUNT];
-        CACHE[self.index()]
-            .get_or_init(|| render_cue(self.score()).into_boxed_slice())
-            .as_ref()
+        CACHE[self.index()].get_or_init(|| render_cue(self.score()).into())
     }
 
     pub(crate) fn warm_all() {
@@ -764,21 +762,19 @@ fn remove_dc(buffer: &mut [f32]) {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum CueCommand {
     Play {
         sound: Sound,
-        samples: &'static [f32],
+        samples: Arc<[f32]>,
         volume: u8,
         preview: bool,
     },
     StopEvents,
 }
 
-#[derive(Clone, Copy)]
 struct Clip {
     sound: Sound,
-    samples: &'static [f32],
+    samples: Arc<[f32]>,
     volume: f32,
     preview: bool,
     phase: f64,
@@ -846,7 +842,7 @@ impl SoundPlayer {
         let rate = output_rate.max(8_000);
         let fade_samples = ((u64::from(rate) * 6 / 1000) as u16).max(16);
         Self {
-            clips: [None; MAX_CLIPS],
+            clips: [const { None }; MAX_CLIPS],
             len: 0,
             step: f64::from(RATE) / f64::from(rate),
             fade_samples,
@@ -864,7 +860,7 @@ impl SoundPlayer {
     }
 
     fn clear_clips(&mut self) {
-        self.clips = [None; MAX_CLIPS];
+        self.clips = [const { None }; MAX_CLIPS];
         self.len = 0;
     }
 
@@ -873,7 +869,7 @@ impl SoundPlayer {
             return;
         }
         for i in 1..self.len {
-            self.clips[i - 1] = self.clips[i];
+            self.clips[i - 1] = self.clips[i].take();
         }
         self.len -= 1;
         self.clips[self.len] = None;
@@ -884,7 +880,7 @@ impl SoundPlayer {
             return;
         }
         for i in (index + 1)..self.len {
-            self.clips[i - 1] = self.clips[i];
+            self.clips[i - 1] = self.clips[i].take();
         }
         self.len -= 1;
         self.clips[self.len] = None;
@@ -916,13 +912,13 @@ impl SoundPlayer {
 
     #[cfg(test)]
     pub fn play(&mut self, sound: Sound, volume: u8, preview: bool) {
-        self.play_samples(sound, sound.samples(), volume, preview);
+        self.play_samples(sound, sound.samples().clone(), volume, preview);
     }
 
     pub(crate) fn play_samples(
         &mut self,
         sound: Sound,
-        samples: &'static [f32],
+        samples: Arc<[f32]>,
         volume: u8,
         preview: bool,
     ) {
@@ -931,7 +927,11 @@ impl SoundPlayer {
                 self.begin_interrupt_fade();
             }
             self.clear_clips();
-        } else if self.len > 0 && self.clips[self.len - 1].is_some_and(|last| last.sound == sound) {
+        } else if self.len > 0
+            && self.clips[self.len - 1]
+                .as_ref()
+                .is_some_and(|last| last.sound == sound)
+        {
             return;
         }
         if self.len >= MAX_CLIPS {
@@ -951,12 +951,12 @@ impl SoundPlayer {
         if self.len == 0 {
             return;
         }
-        if self.clips[0].is_some_and(|clip| !clip.preview) {
+        if self.clips[0].as_ref().is_some_and(|clip| !clip.preview) {
             self.begin_interrupt_fade();
         }
         let mut write = 0;
         for read in 0..self.len {
-            if let Some(clip) = self.clips[read]
+            if let Some(clip) = self.clips[read].take()
                 && clip.preview
             {
                 self.clips[write] = Some(clip);
@@ -1144,7 +1144,7 @@ mod tests {
         player.play(Sound::ServerJoined, 65, false);
         player.stop_events();
         assert_eq!(player.len, 1);
-        assert!(player.clips[0].unwrap().preview);
+        assert!(player.clips[0].as_ref().unwrap().preview);
     }
 
     #[test]

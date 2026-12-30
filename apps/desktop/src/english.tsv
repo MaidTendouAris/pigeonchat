@@ -2115,3 +2115,87 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 你好！	Hello!
 晚上好！	Good evening!
 恢复内置主题色，保留高级配色。	Restore the built-in accent and keep advanced colors.
+MCP 与机器人	MCP & bots
+管理机器人、设备配对与本机 Agent 授权。	Manage bots, paired devices and local agent access.
+BOT 请求收听	BOT listening requested
+机器人	Bots
+保留当前名称，默认「助手」	Leave blank to keep the name (default Helper)
+本机 MCP · 仅允许回环访问	Local MCP · loopback only
+本机 MCP 端口	Local MCP port
+本机端口，默认 32580	Local port (default 32580)
+本机凭据已撤销	Local credential revoked
+本机桌面	This desktop
+本频道有 Bot 请求接收语音。默认拒绝，可在机器人设置中单独允许。	A bot requested voice input. Audio stays private unless you allow it in bot settings.
+测试连接	Test connection
+撤回授权	Withdraw consent
+复制连接配置	Copy configuration
+复制社区证书指纹	Copy server fingerprint
+更换头像	Change avatar
+管理请求 · 60 秒内有效	Review request · expires in 60 seconds
+核对设备	Check device
+恢复	Resume
+机器人名称	Bot name
+解除绑定	Unlink
+拒绝	Deny
+可用频道	Allowed channels
+聊天助手	Chat assistant
+聊天助手只接收明确提及它的新消息，可引用回复。自定义权限请逐项选择。	The chat assistant receives new mentions and can quote them in replies. Choose individual permissions below.
+没有本机设备	No local device
+每个 Agent 使用独立名称	Unique name for each agent
+默认不转发你的声音。允许后，语音可能会交给外部服务。离开频道后自动失效。	Your audio is private by default. If you allow access, external services may process it. Access ends when you leave.
+批准本次操作	Approve once
+启动本机	Start locally
+启用机器人	Enable bots
+请核对设备指纹，确认后旧设备将立即下线	Verify the fingerprint. Approval disconnects the previous device.
+请先核对设备	Check the device first
+请先启动本机机器人	Start the local bot first
+请至少选择一个授权频道	Select at least one channel
+确认保存资料和所选权限	Save profile and permissions
+确认解除并下线	Unlink and disconnect
+确认授权此设备	Authorize this device
+设备配置与当前社区不匹配	Device belongs to a different server
+社区功能上限 · 点击立即生效，默认仅服主和管理员可用	Server limits · applied immediately. Owners and admins only by default.
+社区机器人策略	Server bot policy
+社区未启用机器人，或你的角色不具备创建权限。	Bots are disabled or your role cannot create bots.
+生成并复制凭据	Generate and copy credential
+刷新状态	Refresh
+添加 Linux 设备	Add a Linux device
+停止本机	Stop locally
+通用	Generic
+我的语音未授权	Voice access denied
+先连接一个社区，再设置机器人。	Connect to a server to configure bots.
+新凭据仅允许上方所选功能与频道。同名凭据将立即失效。	New credentials are limited to the selected capabilities and channels. Reusing a name revokes the previous credential.
+新凭据已复制，仅显示一次。请保存为 PIGEONCHAT_MCP_TOKEN 并清空剪贴板。	Credential copied once. Save it as PIGEONCHAT_MCP_TOKEN and clear the clipboard.
+选择头像	Choose avatar
+选择运行设备	Choose a device
+已允许接收我的语音	Voice access allowed
+已暂停	Paused
+允许接收我的语音	Allow my voice
+允许普通成员使用	Allow members
+在 Linux 上执行 pigeonchat -nogui --pair，确认同一社区后输入配对码。	Run pigeonchat -nogui --pair on Linux and verify the server before entering the pairing code.
+在本机运行	Run locally
+在线	Online
+在运行设备上使用 pigeonchat --mcp-config 创建或撤销 Agent 凭据。	Use pigeonchat --mcp-config on the host to issue or revoke agent credentials.
+正在读取机器人权限…	Checking bot permissions…
+正在建立独立连接…	Connecting bot session…
+只读助手	Read only
+助手	Helper
+最近操作	Recent activity
+Agent 名称	Agent name
+Bot 请求管理操作，请在设置 → MCP 与机器人中审核（60 秒内有效）	A bot requested an action. Review it in Settings → MCP & bots within 60 seconds.
+Linux 显示的八位配对码	Eight-digit pairing code from Linux
+读取历史	Read history
+主动发言与互动	Send and interact
+全部频道事件	Full channel events
+附件	Attachments
+管理（需确认）	Moderation (approval required)
+接收授权音频	Consented audio input
+输出测试	Output test
+选择 .pcsound 或 .zip 音效包	Choose a .pcsound or .zip sound pack
+正在读取音效包…	Loading sound pack…
+内置音效	Built-in sounds
+自定义音效包	Sound pack
+导入 .pcsound 或 ZIP。带 ✓ 的试听项来自音效包，其余使用内置音效。	Import a .pcsound or ZIP file. Previews marked ✓ use the pack. Other sounds keep their defaults.
+导入音效包	Import sound pack
+恢复内置音效	Restore built-in sounds
+音效包未能加载	Could not load sound pack

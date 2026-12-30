@@ -394,6 +394,7 @@ pub(crate) struct Cache {
     pub used: u64,
     pub failed: bool,
     page: Option<Page>,
+    pub(crate) approached: Option<(i64, i64)>,
     pub looking: HashMap<Uuid, Uuid>,
     ranges: Option<Vec<TextState>>,
     dims_scope: Option<String>,
@@ -506,6 +507,7 @@ impl Cache {
             failed: thread.is_err(),
             thread: thread.ok(),
             page: None,
+            approached: None,
             looking: HashMap::new(),
             ranges: None,
             dims_scope: None,
@@ -526,13 +528,18 @@ impl Cache {
     }
     pub fn reset_session(&mut self) {
         self.page = None;
+        self.approached = None;
         self.looking.clear();
         self.ranges = None;
         self.dims_scope = None;
         self.voice_loaded.clear();
     }
+    pub(crate) fn reading_page(&self) -> bool {
+        self.page.is_some()
+    }
     pub fn close_room(&mut self) {
         self.page = None;
+        self.approached = None;
         self.looking.clear()
     }
     pub fn cancel_media(&mut self, id: Uuid) {
@@ -722,7 +729,7 @@ impl Workspace {
             }),
         );
         if let Some(token) = id
-            && !messages.is_empty()
+            && (before.is_some() || !messages.is_empty())
         {
             self.cache.page = Some(Page {
                 disk_started: None,

@@ -3,6 +3,7 @@ use crate::scrolling::SmoothList as _;
 mod accent;
 mod audio_tools;
 mod connections;
+pub(crate) mod packs;
 
 use crate::{
     menus,
@@ -43,6 +44,7 @@ pub enum SettingsPage {
     Overlay,
     Appearance,
     Connections,
+    Bots,
     Server,
     Identity,
     Diagnostics,
@@ -64,7 +66,10 @@ impl SettingsPage {
                 Self::Appearance,
             ],
         ),
-        ("书签与服务器", &[Self::Connections, Self::Server]),
+        (
+            "书签与服务器",
+            &[Self::Connections, Self::Server, Self::Bots],
+        ),
         (
             "安全与诊断",
             &[Self::Identity, Self::Diagnostics, Self::Updates],
@@ -81,6 +86,7 @@ impl SettingsPage {
             Self::Overlay => crate::i18n::tr("游戏内覆盖"),
             Self::Appearance => crate::i18n::tr("界面"),
             Self::Connections => crate::i18n::tr("书签与连接"),
+            Self::Bots => crate::i18n::tr("MCP 与机器人"),
             Self::Server => crate::i18n::tr("当前服务器"),
             Self::Identity => crate::i18n::tr("本机身份"),
             Self::Diagnostics => crate::i18n::tr("通话诊断"),
@@ -100,6 +106,7 @@ impl SettingsPage {
             Self::Connections => {
                 crate::i18n::tr("管理服务器书签、自动重连与密码保存偏好，以及已信任证书。")
             }
+            Self::Bots => crate::i18n::tr("管理机器人、设备配对与本机 Agent 授权。"),
             Self::Server => {
                 crate::i18n::tr("查看当前服务器证书、领取服主权限，管理密码与文件传输。")
             }
@@ -119,6 +126,7 @@ impl SettingsPage {
             Self::Overlay => IconName::Gamepad2,
             Self::Appearance => IconName::PanelsTopLeft,
             Self::Connections => IconName::Bookmark,
+            Self::Bots => IconName::Cpu,
             Self::Server => IconName::Network,
             Self::Identity => IconName::Shield,
             Self::Diagnostics => IconName::Activity,
@@ -478,6 +486,7 @@ impl Workspace {
             SettingsPage::Overlay => self.overlay_settings(cx),
             SettingsPage::Appearance => self.appearance_settings(cx),
             SettingsPage::Connections => self.connection_settings(cx),
+            SettingsPage::Bots => self.bot_settings(cx),
             SettingsPage::Server => self.server_settings(cx),
             SettingsPage::Identity => self.identity_settings(cx),
             SettingsPage::Diagnostics => self.diagnostics_settings(cx),
@@ -1007,13 +1016,18 @@ impl Workspace {
                         (Sound::MicOff, crate::i18n::tr("关闭麦克风")),
                         (Sound::MicOn, crate::i18n::tr("开启麦克风")),
                         (Sound::Announcement, crate::i18n::tr("公告")),
+                        (Sound::OutputTest, crate::i18n::tr("输出测试")),
                     ]
                     .into_iter()
                     .enumerate()
                     .map(|(index, (sound, label))| {
                         action(
                             ("preview-sound", index),
-                            label,
+                            if self.sound_pack.custom(sound) {
+                                format!("✓ {label}")
+                            } else {
+                                label.to_owned()
+                            },
                             Look::Outline,
                             cx,
                             move |this, _, _| {
@@ -1031,7 +1045,13 @@ impl Workspace {
             );
         column()
             .gap_4()
-            .child(settings)
+            .child(
+                div().flex().flex_wrap().gap_4().children(
+                    [settings, self.sound_pack_card(cx)]
+                        .into_iter()
+                        .map(|panel| panel.flex_basis(px(334.)).flex_grow(1.).min_w_0()),
+                ),
+            )
             .child(events)
             .child(previews)
     }

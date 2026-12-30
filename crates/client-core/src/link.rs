@@ -223,6 +223,9 @@ impl Worker {
             {
                 Ok((mut peer, mut state)) => {
                     self.invite = None;
+                    if self.identity.1.is_some() {
+                        self.identity.1 = Some(None);
+                    }
                     delay = 1;
                     match self.restore(&mut peer, &mut state).await {
                         Ok(()) => {
@@ -357,6 +360,7 @@ impl Worker {
         let (mut files, control) = crate::transfer::Engine::new(
             peer,
             self.identity.clone(),
+            me.clone(),
             self.pin.clone().unwrap_or_default(),
             self.events.clone(),
         );

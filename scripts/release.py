@@ -48,7 +48,7 @@ def package():
     shutil.copy2(server, DIST / SERVERS[target])
     shutil.copy2(updater, DIST / SERVERS[target].replace("-server-", "-update-"))
     common = [server, updater, Path("LICENSE"), Path("docs/server-updates.md"),
-              Path("docs/r2.md"), Path("docs/release-key.pub")]
+              Path("docs/r2.md"), Path("docs/release-key.pub"), Path("docs/bot-mcp.md")]
     if win:
         desktop = native / "pigeon-desktop.exe"
         require(subprocess.check_output([desktop, "--version"], text=True).strip()
@@ -56,12 +56,23 @@ def package():
         shutil.copy2(desktop, DIST / DESKTOP)
         (DIST / (DESKTOP + ".sha256")).write_bytes(f"{sha(desktop)}  {DESKTOP}\n".encode())
         with zipfile.ZipFile(DIST / WIN_ZIP, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in common + [desktop, Path("docs/updates.md"), Path("docs/Sonora-LICENSE.txt")]:
+            for path in common + [desktop, Path("docs/updates.md"), Path("docs/Sonora-LICENSE.txt"),
+                                  Path("docs/sound-packs.md")]:
                 archive.write(path, path.name)
+            archive.write("docs/examples/SoftClick.pcsound", "examples/SoftClick.pcsound")
     else:
+        cli = native / "pigeonchat"
+        require(subprocess.check_output([cli, "--version"], text=True).strip()
+                == f"PigeonChat {VERSION} (protocol {PROTOCOL})", "CLI version mismatch")
+        deps = subprocess.check_output(["ldd", cli], text=True)
+        require(all(name not in deps for name in ("not found", "libopus.", "libasound.", "libX11.", "libwayland-")),
+                "Unexpected headless client dependency")
+        common.append(cli)
         with tarfile.open(DIST / LINUX_TAR, "w:gz") as archive:
             for path in common:
                 archive.add(path, arcname=path.name)
+        with tarfile.open(DIST / LINUX_TAR, "r:gz") as archive:
+            require(archive.getmember("pigeonchat").mode & 0o111, "Missing executable CLI")
     for path in sorted(DIST.iterdir()):
         print(sha(path), path.name)
 

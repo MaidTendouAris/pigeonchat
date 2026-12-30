@@ -1260,6 +1260,25 @@ impl SubWindow {
                     .gap_2()
                     .flex_wrap()
                     .child(section_title(IconName::Info, crate::i18n::tr("服务器概览")))
+                    .child(
+                        win_action(
+                            "server-bots",
+                            crate::i18n::tr("机器人"),
+                            Look::Outline,
+                            cx,
+                            |this, _, cx| {
+                                let ws = this.workspace.clone();
+                                let _ = this.main_window.update(cx, |_, window, cx| {
+                                    ws.update(cx, |ws, cx| {
+                                        ws.open_settings(SettingsPage::Bots);
+                                        cx.notify();
+                                    });
+                                    window.activate_window();
+                                });
+                            },
+                        )
+                        .small(),
+                    )
                     .child(match existing_bookmark {
                         Some(bookmark) => win_action(
                             "server-edit-bookmark",

@@ -4,6 +4,7 @@
 mod i18n;
 mod appearance;
 mod avatars;
+mod bot;
 mod cache;
 mod chat_text;
 mod community;
@@ -33,6 +34,22 @@ use pigeon_client::ProfileStore;
 use workspace::Workspace;
 
 fn main() -> Result<()> {
+    if std::env::args_os().skip(1).any(|a| {
+        matches!(
+            a.to_str(),
+            Some(
+                "-nogui"
+                    | "--nogui"
+                    | "--pair"
+                    | "--setup"
+                    | "--status"
+                    | "--logs"
+                    | "--mcp-config"
+            )
+        )
+    }) {
+        return pigeon_bot::cli::run();
+    }
     anyhow::ensure!(
         env!("CARGO_PKG_VERSION") == pigeon_protocol::APP_VERSION,
         "Desktop and protocol builds differ"

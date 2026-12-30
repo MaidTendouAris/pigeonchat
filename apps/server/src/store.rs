@@ -1,3 +1,4 @@
+mod devices;
 mod interaction;
 use crate::password::ServerPassword;
 use anyhow::{Context, Result, bail, ensure};
@@ -70,6 +71,7 @@ pub struct Store {
     history_days: u16,
 }
 
+#[derive(Clone)]
 pub struct StoredMember {
     pub role: Role,
     pub muted: bool,
@@ -150,6 +152,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS bans(
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, reason TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS bot_devices(owner TEXT PRIMARY KEY REFERENCES users(id),device TEXT UNIQUE NOT NULL,binding TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS mentions(post INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,target TEXT NOT NULL,PRIMARY KEY(post,target));
+             CREATE INDEX IF NOT EXISTS mentions_target ON mentions(target,post);
              CREATE TABLE IF NOT EXISTS audit(
                  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
                  actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL
@@ -679,7 +684,7 @@ impl Store {
     pub(crate) fn recent_members(&self) -> Result<Vec<pigeon_protocol::OfflineMember>> {
         let cutoff = now() - pigeon_protocol::LAST_SEEN_MAX_SECS;
         let mut q = self.db.prepare(
-            "SELECT id,name,last_seen,role,muted FROM users WHERE NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
+            "SELECT id,name,last_seen,role,muted FROM users WHERE id NOT LIKE 'bot:%' AND NOT EXISTS(SELECT 1 FROM bans WHERE bans.id=users.id)
             ORDER BY last_seen DESC,id LIMIT 192",
         )?;
         Ok(q.query_map([], |row| {
@@ -1356,6 +1361,15 @@ impl Store {
         if let Err(error) = result {
             let _ = fs::remove_file(destination);
             return Err(error.into());
+        }
+        let copy = Connection::open(destination)?;
+        if copy.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='bot_devices')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            // A restored backup cannot resurrect an unbound remote credential.
+            copy.execute("DELETE FROM bot_devices", [])?;
         }
         Ok(())
     }

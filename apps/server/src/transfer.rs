@@ -20,6 +20,7 @@ use tokio::{io::AsyncReadExt, runtime::Handle, sync::oneshot};
 use uuid::Uuid;
 
 pub(crate) struct User {
+    pub device: Option<String>,
     pub session: u64,
     pub reading: Option<ChannelId>,
     pub files: bool,
@@ -455,6 +456,10 @@ impl Manager {
             p.check(f)?
         }
         let room = f.target.room();
+        ensure!(
+            room.is_some() || !pigeon_protocol::bot::is_bot(actor),
+            "仅支持频道附件"
+        );
         let ok = |right| p.allows(right, actor, u.role, room);
         ensure!(ok(Right::Send), "没有发送文件的权限");
         ensure!(
@@ -530,6 +535,9 @@ impl Manager {
         let f = &card.file;
         let p = &self.policy;
         let room = f.target.room();
+        if room.is_none() && pigeon_protocol::bot::is_bot(actor) {
+            return false;
+        }
         let ok = |right| p.allows(right, actor, u.role, room);
         if p.classify(&f.name, f.size, room.is_some()).is_err()
             || !ok(Right::Receive)
@@ -757,7 +765,7 @@ impl Manager {
         if !u.channel_media && p.channel_media.take().is_some() {
             p.channel = false;
         }
-        let activity = if u.role >= Role::Admin && inspect {
+        let activity = if u.role >= Role::Admin && inspect && !pigeon_protocol::bot::is_bot(actor) {
             let (used, reserved) = self.vault.counters();
             let mut a = self.budget.activity(&self.vault);
             if u.role == Role::Owner {
@@ -814,7 +822,7 @@ impl Manager {
     fn request(&mut self, actor: &str, r: FileRequest) -> Result<()> {
         use FileRequest::*;
         let u = self.view.get(actor)?;
-        let owner = u.role == Role::Owner;
+        let owner = u.role == Role::Owner && !pigeon_protocol::bot::is_bot(actor);
         match r {
             Inspect => {
                 self.status(actor, true);
@@ -1089,14 +1097,15 @@ impl Manager {
                     .iter()
                     .find(|t| t.ticket == ticket)
                     .context("任务已结束")?;
-                let manage =
-                    self.policy
+                let manage = !pigeon_protocol::bot::is_bot(actor)
+                    && self
+                        .policy
                         .allows(Right::Manage, actor, u.role, t.card.file.target.room())
-                        && t.card
-                            .file
-                            .target
-                            .room()
-                            .is_none_or(|r| u.visible.contains(&r));
+                    && t.card
+                        .file
+                        .target
+                        .room()
+                        .is_none_or(|r| u.visible.contains(&r));
                 ensure!(
                     t.participants().any(|id| actor == id && t.bound(u, id)) || owner || manage,
                     "无权取消"
@@ -1257,7 +1266,22 @@ impl Manager {
         self.tasks.push_back(t);
         Ok(())
     }
-    fn attach(&mut self, id: &str, ticket: Uuid, pipe: Pipe) {
+    fn attach(&mut self, key: &str, ticket: Uuid, pipe: Pipe) {
+        // The proof identifies a signing device. A bot file belongs to the
+        // current attached account and session, never to the device as a user.
+        let id = if self.view.users.contains_key(key) {
+            key
+        } else {
+            let Some((id, _)) = self
+                .view
+                .users
+                .iter()
+                .find(|(_, u)| u.device.as_deref() == Some(key))
+            else {
+                return;
+            };
+            id.as_str()
+        };
         let Ok(u) = self.view.get(id) else { return };
         let Some(t) = self.tasks.iter().find(|t| t.ticket == ticket) else {
             return;

@@ -1634,6 +1634,9 @@ fn settings_notifications_stack_vertically_and_identity_tabs_switch(cx: &mut Tes
             cx.notify();
         });
         window.render_frame(cx);
+        let import = window.find("import-sound-pack").bounds();
+        assert!(import.top() >= window.find("sounds-enabled").bounds().bottom());
+        assert!(import.right() <= window.viewport_size().width);
         let pokes = window.find("sounds-pokes").bounds();
         let direct = window.find("sounds-direct").bounds();
         let mentions = window.find("sounds-mentions").bounds();
@@ -4103,7 +4106,10 @@ fn history_prepends_keep_the_reading_boundary_and_hover_actions_local(cx: &mut T
         });
         w.render_frame(cx);
         let after = w.find(("message-row", 11usize)).bounds();
-        assert!((after.top() - first.top()).abs() <= first.size.height);
+        assert!(
+            (after.top() - first.top()).abs() <= px(1.),
+            "anchor {first:?} -> {after:?}"
+        );
         assert!(w.try_find(("msg-quick-copy", 11usize)).is_none());
         w.hover(("message-row", 11usize), cx);
         motion_frame(w, cx, 130);
@@ -6659,5 +6665,123 @@ fn report_voice_bindings_theme_and_conflicts(cx: &mut TestAppContext) {
             crate::appearance::rgb(crate::view::PAPER),
             gpui_kit::rgb(crate::view::PAPER)
         );
+    });
+}
+
+#[gpui_kit::test]
+fn bot_controls_are_available_in_settings(cx: &mut TestAppContext) {
+    let (model, visual, _temp, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1120.), px(690.)));
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("dock-settings", cx);
+        window.click(("settings-page", SettingsPage::Bots as usize), cx);
+        model.update(cx, |ws, cx| {
+            use pigeon_protocol::bot::{ALL, Notice, Policy};
+            let s = ws.snapshot.as_mut().unwrap();
+            s.members.iter_mut().find(|m| m.id == s.me).unwrap().role = Role::Owner;
+            ws.handle_bot(Notice::Status {
+                policy: Policy {
+                    enabled: true,
+                    members: true,
+                    capabilities: ALL,
+                },
+                binding: None,
+                online: false,
+                audit: vec![],
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("bot-refresh").visible());
+        window.click(("bot-presets", 1usize), cx);
+        assert_eq!(
+            model.read(cx).bot.grant.capabilities,
+            pigeon_protocol::bot::HISTORY
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn text_scrollbar_drag_triggers_history_once_near_top(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(1080.), px(720.)));
+    let scroll = visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            motion_chat(ws);
+            ws.profile.preferences.page_animations = false;
+            ws.history_more.insert(1, true);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        motion_frame(w, cx, 30);
+        assert!(w.try_find("older").is_none());
+        assert!(model.read(cx).cache.approached.is_none());
+        model.read(cx).scroll.clone()
+    });
+    let bounds = scroll.bounds();
+    let start = point(bounds.right() - px(5.), bounds.bottom() - px(16.));
+    let end = point(start.x, bounds.top() + px(2.));
+    visual.simulate_mouse_move(start, None, Modifiers::default());
+    visual.update(|w, cx| motion_frame(w, cx, 32));
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    visual.update(|w, cx| {
+        motion_frame(w, cx, 35);
+        motion_frame(w, cx, 40);
+        assert!(
+            crate::scrolling::near_history_start(&scroll),
+            "offset {:?} / {:?}",
+            scroll.offset(),
+            scroll.max_offset()
+        );
+        assert_eq!(model.read(cx).cache.approached, Some((1, 1)));
+        motion_frame(w, cx, 35);
+        assert_eq!(model.read(cx).cache.approached, Some((1, 1)));
+        scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+        w.render_frame(cx);
+        motion_frame(w, cx, 40);
+        assert!(model.read(cx).cache.approached.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn sound_pack_import_preview_and_reset(cx: &mut TestAppContext) {
+    use pigeon_audio::Sound;
+    let (model, visual, temp, _runtime) = client(cx);
+    let source = temp.path().join("from-friend.pcsound");
+    std::fs::write(
+        &source,
+        include_bytes!("../../../docs/examples/SoftClick.pcsound"),
+    )
+    .unwrap();
+    visual.simulate_resize(size(px(1100.), px(850.)));
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("dock-settings", cx);
+        w.click(("settings-page", SettingsPage::Notifications as usize), cx);
+        assert!(
+            w.find("import-sound-pack").bounds().left()
+                >= w.find("sounds-enabled").bounds().right()
+        );
+        w.click("import-sound-pack", cx);
+    });
+    assert!(visual.did_prompt_for_paths());
+    visual.simulate_path_prompt_response(|opts| {
+        assert!(opts.files && !opts.multiple);
+        Some(vec![source.clone()])
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(model.read(cx).sound_pack.custom(Sound::Mention));
+        assert!(!model.read(cx).sound_pack.custom(Sound::Poke));
+        let saved = model.read(cx).store.sound_pack_path();
+        assert!(saved.exists());
+        w.click("reset-sound-pack", cx);
+        assert!(!model.read(cx).sound_pack.custom(Sound::Mention));
+        assert!(!saved.exists() && source.exists());
     });
 }

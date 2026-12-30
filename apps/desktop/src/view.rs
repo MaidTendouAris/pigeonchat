@@ -2604,7 +2604,7 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_size(px(13.))
-                    .child(member.name.clone()),
+                    .child(pigeon_protocol::bot::display_name(&member.id, &member.name)),
             )
             .children(
                 self.tools()
@@ -2710,7 +2710,16 @@ impl Workspace {
         let (state, state_color, connecting) = match self.connection {
             Connection::Online => {
                 self.current_room()?;
-                (crate::i18n::tr("语音已连接"), GREEN, false)
+                if self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.tools.as_ref())
+                    .is_some_and(|t| !t.bot_listeners.is_empty())
+                {
+                    (crate::i18n::tr("BOT 请求收听"), RED, false)
+                } else {
+                    (crate::i18n::tr("语音已连接"), GREEN, false)
+                }
             }
             Connection::Connecting => (crate::i18n::tr("正在连接服务器"), BLUE, true),
             Connection::Retry(_) => (crate::i18n::tr("正在重新连接"), RED, true),
@@ -3112,6 +3121,18 @@ impl Workspace {
         } else {
             &room.channel.topic
         };
+        let detail;
+        let topic = if self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.tools.as_ref())
+            .is_some_and(|t| t.bot_channels.contains(&id))
+        {
+            detail = format!("BOT 可访问 · 消息可能交给外部服务 · {topic}");
+            &detail
+        } else {
+            topic
+        };
         let panel = main_panel().bg(rgb(PAPER)).child(
             row()
                 .flex_shrink_0()
@@ -3347,24 +3368,6 @@ impl Workspace {
                     )
                 }),
             )
-            .children(
-                self.history_more
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(false)
-                    .then(|| {
-                        row().justify_center().pb_2().child(
-                            action(
-                                "older",
-                                crate::i18n::tr("加载较早消息"),
-                                Look::Outline,
-                                cx,
-                                move |this, _, _| this.history(id),
-                            )
-                            .small(),
-                        )
-                    }),
-            )
             .children((!has_log).then(|| self.welcome(room, cx)))
             .children(
                 self.timeline(
@@ -3392,7 +3395,11 @@ impl Workspace {
                             } else {
                                 self.motion.posts.row(message.client_id, bubble)
                             };
-                            (message.sent_at, post.into_any_element())
+                            (
+                                message.sent_at,
+                                self.scrolling
+                                    .measure_post(message.id, post.into_any_element()),
+                            )
                         })
                         .chain(
                             notices
@@ -3736,10 +3743,67 @@ impl Workspace {
             .children(is_text.then(|| self.offline_rows(cx)).flatten())
     }
 
+    fn history_scrollbar(&self, cx: &Context<Self>) -> Div {
+        use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+        let bar = Scrollbar::vertical(&self.scroll)
+            .id("channel-history-scrollbar")
+            .mode(ScrollbarMode::Always)
+            .styles(|s| {
+                s.track(|s| s.bg(transparent_black()))
+                    .thumb(|s| {
+                        s.bg(rgb(MUTED).opacity(0.48))
+                            .width(px(6.))
+                            .radius(px(4.))
+                            .min_length(px(34.))
+                    })
+                    .thumb_hover(|s| s.bg(rgb(MUTED).opacity(0.8)).width(px(8.)))
+                    .thumb_active(|s| s.bg(rgb(BLUE)).width(px(8.)))
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .child(bar)
+            .children(self.earlier_cursor().map(|cursor| {
+                let owner = cx.entity().downgrade();
+                let scroll = self.scroll.clone();
+                let requested = self.cache.approached == Some(cursor);
+                // Observe the post-layout offset, including thumb drags, trackpad
+                // input, wheel animation and viewports taller than a full page.
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        if scroll.children_count() == 0 || scroll.bounds().size.height <= px(0.) {
+                            return;
+                        }
+                        let near = crate::scrolling::near_history_start(&scroll);
+                        if near == requested {
+                            return;
+                        }
+                        w.on_next_frame(move |_, cx| {
+                            let _ = owner.update(cx, |ws, cx| {
+                                if crate::scrolling::near_history_start(&ws.scroll) == near {
+                                    ws.fetch_earlier(cursor, near);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+            }))
+    }
+
     fn message_viewport(&self, list: impl IntoElement, cx: &Context<Self>) -> Div {
         let unread = self.new_below;
         let latest = &self.motion.latest;
-        let content = column().flex_1().min_h_0().min_w_0().child(list);
+        let content = column()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .children(self.scrolling.restore_position(&self.scroll))
+            .child(list);
         column()
             .relative()
             .flex_1()
@@ -3747,6 +3811,7 @@ impl Workspace {
             .min_w_0()
             .overflow_hidden()
             .child(self.page_transition.feed(content))
+            .children(self.text_room().map(|_| self.history_scrollbar(cx)))
             .children(latest.visible().then(|| {
                 let button = Button::new("jump-latest")
                     .small()
@@ -3879,7 +3944,10 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(MUTED))
                     .flex_shrink_0()
-                    .child(reply.name.clone()),
+                    .child(pigeon_protocol::bot::display_name(
+                        &reply.sender,
+                        &reply.name,
+                    )),
             )
             .child(
                 div()
@@ -3995,7 +4063,10 @@ impl Workspace {
                                     .text_color(
                                         if mine { Tone::MyName } else { Tone::PeerName }.color(),
                                     )
-                                    .child(message.name.clone()),
+                                    .child(pigeon_protocol::bot::display_name(
+                                        &message.sender,
+                                        &message.name,
+                                    )),
                             )
                             .child(
                                 secondary(local_time(message.sent_at))
@@ -4164,7 +4235,10 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(MUTED))
                         .flex_shrink_0()
-                        .child(reply.name.clone()),
+                        .child(pigeon_protocol::bot::display_name(
+                            &reply.sender,
+                            &reply.name,
+                        )),
                 )
                 .child(
                     div()
@@ -5470,6 +5544,9 @@ pub(crate) fn lifetime_name(lifetime: ChannelLifetime) -> &'static str {
 }
 
 fn member_caption(member: &Member) -> &'static str {
+    if pigeon_protocol::bot::is_bot(&member.id) {
+        return "BOT";
+    }
     if member.away.is_some() {
         crate::i18n::tr("已离开")
     } else {
@@ -5817,7 +5894,10 @@ fn static_reply_quote_card(reply: &MessageReply, on_soft_blue: bool) -> AnyEleme
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(name_color)
                         .truncate()
-                        .child(reply.name.clone()),
+                        .child(pigeon_protocol::bot::display_name(
+                            &reply.sender,
+                            &reply.name,
+                        )),
                 )
                 .child(
                     div()

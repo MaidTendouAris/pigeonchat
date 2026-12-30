@@ -66,6 +66,9 @@ fn render_avatar(avatar: &Avatar) -> Option<RenderImage> {
 
 impl Workspace {
     pub fn choose_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_image(false, window, cx)
+    }
+    pub(crate) fn pick_image(&mut self, bot: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.snapshot.as_ref().filter(|state| state.member_tools) else {
             return;
         };
@@ -101,6 +104,7 @@ impl Workspace {
                     return;
                 }
                 match result {
+                    Ok(avatar) if bot => this.bot.grant.avatar = Some(avatar),
                     Ok(avatar) => this.request(
                         Command::SetAvatar {
                             avatar: Some(avatar),

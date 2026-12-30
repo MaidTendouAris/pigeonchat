@@ -1,3 +1,4 @@
+mod devices;
 use crate::{
     outbound::Outbound,
     protection::{Bucket, Protection},
@@ -336,6 +337,7 @@ impl SessionTelemetry {
 }
 
 pub struct Community {
+    bots: devices::Devices,
     access: AccessSettings,
     active_transport: TextTransport,
     max_sessions: u32,
@@ -368,6 +370,8 @@ pub struct Community {
 }
 
 struct Session {
+    bot: Option<devices::Active>,
+    bot_consent: HashSet<u64>,
     reading: Option<ChannelId>,
     reads: HashMap<ChannelId, i64>,
     sent: WindowLimit,
@@ -432,6 +436,20 @@ impl Session {
         }
     }
     fn send(&self, event: ServerFrame) {
+        if self.bot.is_some()
+            && !matches!(
+                event,
+                ServerFrame::Bot { .. }
+                    | ServerFrame::Result { .. }
+                    | ServerFrame::Files { .. }
+                    | ServerFrame::SearchResults { .. }
+                    | ServerFrame::InvitesCreated { .. }
+                    | ServerFrame::InviteInventory { .. }
+                    | ServerFrame::Disconnected { .. }
+            )
+        {
+            return;
+        }
         if self.outbound.try_send(event).is_err() {
             self.connection.close(4u8.into(), "控制消息积压".as_bytes());
         }
@@ -483,6 +501,7 @@ impl Community {
             Vec::new()
         };
         Ok(Self {
+            bots: devices::Devices::load(&store)?,
             access: store.access()?,
             active_transport: store.access()?.text_transport,
             max_sessions: store.max_sessions()?,
@@ -563,6 +582,7 @@ impl Community {
     ) -> Result<(u64, Arc<SessionCounters>)> {
         ensure!(!self.draining, "服务器正在维护，请稍后再连接");
         let Credentials {
+            device,
             id,
             key,
             name,
@@ -582,28 +602,39 @@ impl Community {
             self.online.len() < self.max_sessions as usize || self.online.contains_key(&id),
             "服务器人数已满"
         );
-        let profile = self.store.admit_identity(
-            &id,
-            &key,
-            &name,
-            invite.as_deref(),
-            self.access.invite_only,
-            || {
-                ensure!(!self.disk_low, "磁盘空间不足，已暂停新身份注册");
-                let quota = f64::from(self.guard.config.new_guests_per_minute);
-                if !self
-                    .registrations
-                    .take(Instant::now(), quota / 60., quota, 1.)
-                {
-                    self.guard
-                        .counters
-                        .guest_limited
-                        .fetch_add(1, Ordering::Relaxed);
-                    anyhow::bail!("服务器新身份注册繁忙，请稍后重试");
-                }
-                Ok(())
-            },
-        )?;
+        let newcomer =
+            device.is_none() && !self.bots.bindings.is_empty() && !self.store.known(&id)?;
+        let bot = if device.is_some() {
+            Some(self.active_bot(&id)?)
+        } else {
+            None
+        };
+        let profile = if let Some(b) = &bot {
+            b.profile.clone()
+        } else {
+            self.store.admit_identity(
+                &id,
+                &key,
+                &name,
+                invite.as_deref(),
+                self.access.invite_only,
+                || {
+                    ensure!(!self.disk_low, "磁盘空间不足，已暂停新身份注册");
+                    let quota = f64::from(self.guard.config.new_guests_per_minute);
+                    if !self
+                        .registrations
+                        .take(Instant::now(), quota / 60., quota, 1.)
+                    {
+                        self.guard
+                            .counters
+                            .guest_limited
+                            .fetch_add(1, Ordering::Relaxed);
+                        anyhow::bail!("服务器新身份注册繁忙，请稍后重试");
+                    }
+                    Ok(())
+                },
+            )?
+        };
         if self.chat.mail {
             self.directory = self.store.recent_members()?;
         }
@@ -637,6 +668,8 @@ impl Community {
         self.online.insert(
             id.clone(),
             Session {
+                bot,
+                bot_consent: HashSet::new(),
                 reading: None,
                 reads,
                 sent: Default::default(),
@@ -692,6 +725,22 @@ impl Community {
         match previous {
             Some(session) => self.channel_presence(&id, session.user.room, room),
             None => self.server_presence(&self.online[&id].user, Presence::ServerJoined),
+        }
+        self.send_access(&id);
+        if newcomer {
+            for peer in self.online.values().filter(|p| {
+                p.bot
+                    .as_ref()
+                    .is_some_and(|b| b.grant.has(bot::FEED) && !b.subscriptions.is_empty())
+            }) {
+                self.notice(
+                    &peer.user.id,
+                    bot::Notice::MemberJoined {
+                        member: id.clone(),
+                        name: self.online[&id].user.name.clone(),
+                    },
+                );
+            }
         }
         Ok((voice_id, counters))
     }
@@ -890,7 +939,13 @@ impl Community {
         ordered.sort_unstable_by_key(|channel| (channel.position, channel.id));
         let channels: Vec<_> = ordered
             .into_iter()
-            .filter(|channel| self.permitted(role, channel.id, Action::View))
+            .filter(|channel| {
+                self.permitted(role, channel.id, Action::View)
+                    && session
+                        .bot
+                        .as_ref()
+                        .is_none_or(|b| b.grant.allows(channel.id))
+            })
             .map(|channel| {
                 let mut details = channel.clone();
                 if !session.activity {
@@ -915,7 +970,13 @@ impl Community {
         let mut members: Vec<_> = self
             .online
             .values()
-            .filter(|other| self.can_see_member(role, other.user.room))
+            .filter(|other| {
+                self.can_see_member(role, other.user.room)
+                    && session
+                        .bot
+                        .as_ref()
+                        .is_none_or(|b| other.user.room.is_none_or(|r| b.grant.allows(r)))
+            })
             .map(|other| {
                 let mut member = other.user.clone();
                 if !session.member_tools {
@@ -932,7 +993,7 @@ impl Community {
         let tools = session.tools.then(|| {
             let mut tools = CommunityTools {
                 sync_history: true,
-                offline: if session.channel_media {
+                offline: if session.channel_media && session.bot.is_none() {
                     self.offline(role).cloned().collect()
                 } else {
                     Vec::new()
@@ -957,6 +1018,25 @@ impl Community {
             };
             for member in &members {
                 let other = &self.online[&member.id];
+                if session.bot.is_none()
+                    && let Some(b) = &other.bot
+                {
+                    for id in &b.grant.channels {
+                        if channels.iter().any(|c| c.channel.id == *id)
+                            && !tools.bot_channels.contains(id)
+                        {
+                            tools.bot_channels.push(*id);
+                        }
+                    }
+                    if session.user.room.is_some() && session.user.room == member.room {
+                        if b.listening {
+                            tools.bot_listeners.push(member.id.clone());
+                        }
+                        if session.bot_consent.contains(&member.voice_id) {
+                            tools.bot_consent.push(member.id.clone());
+                        }
+                    }
+                }
                 if other.priority {
                     tools.priority.push(member.voice_id);
                 }
@@ -964,6 +1044,7 @@ impl Community {
                     tools.commanders.push(member.voice_id);
                 }
                 if other.tools
+                    && other.bot.is_none()
                     && member.id != session.user.id
                     && self.can_see_member(member.role, session.user.room)
                 {
@@ -979,7 +1060,12 @@ impl Community {
         let files = session.files.then(|| {
             self.online
                 .values()
-                .filter(|peer| peer.files && self.can_see_member(session.user.role, peer.user.room))
+                .filter(|peer| {
+                    peer.files
+                        && self.can_see_member(session.user.role, peer.user.room)
+                        && session.bot.is_none()
+                        && peer.bot.is_none()
+                })
                 .map(|p| p.user.id.clone())
                 .collect()
         });
@@ -991,7 +1077,7 @@ impl Community {
             history_days: self.store.retention(),
             unread: channels
                 .iter()
-                .filter(|v| v.channel.text_only && v.can_join)
+                .filter(|v| session.bot.is_none() && v.channel.text_only && v.can_join)
                 .map(|v| self.text_state(session, v.channel.id))
                 .collect(),
             files,
@@ -1011,6 +1097,7 @@ impl Community {
     }
 
     fn broadcast_snapshot(&mut self) {
+        self.revalidate_bots();
         self.file_revision += 1;
         if let Err(error) = self.expire_empty_channels() {
             eprintln!("could not expire temporary channels: {error}");
@@ -1144,6 +1231,25 @@ impl Community {
     fn index_room(&mut self, id: &str, from: Option<ChannelId>, to: Option<ChannelId>) {
         if from == to {
             return;
+        }
+        if let Some(s) = self.online.get(id) {
+            for peer in self
+                .online
+                .values()
+                .filter(|p| s.bot_consent.contains(&p.user.voice_id))
+            {
+                self.notice(&peer.user.id, bot::Notice::SpeakerRevoked);
+            }
+        }
+        if let Some(s) = self.online.get_mut(id) {
+            s.bot_consent.clear();
+            if let Some(b) = &mut s.bot {
+                b.listening = false;
+                let v = s.user.voice_id;
+                for other in self.online.values_mut() {
+                    other.bot_consent.remove(&v);
+                }
+            }
         }
         if let Some(old) = from
             && let Some(members) = self.voice_rooms.get_mut(&old)
@@ -1437,7 +1543,9 @@ impl Community {
         let session = &self.online[actor];
         let role = session.user.role;
         ensure!(
-            session.tools && session.reading == Some(room) && self.readable(role, room),
+            session.tools
+                && (session.bot.is_some() || session.reading == Some(room))
+                && self.readable(role, room),
             "请先打开文字频道"
         );
         if matches!(scope, SearchScope::Server | SearchScope::Channel) {
@@ -1472,7 +1580,7 @@ impl Community {
         }
         let outcome = result.and_then(|(event, epoch)| {
             ensure!(
-                self.chat.revision==epoch && matches!(&event,ServerFrame::SearchResults{channel,messages,..} if self.online[actor].reading==Some(*channel) && self.readable(self.online[actor].user.role,*channel) && messages.iter().all(|m|self.readable(self.online[actor].user.role,m.channel))),
+                self.chat.revision==epoch && matches!(&event,ServerFrame::SearchResults{channel,messages,..} if (self.online[actor].reading==Some(*channel)||self.online[actor].bot.as_ref().is_some_and(|b|b.grant.has(bot::HISTORY)&&b.grant.allows(*channel))) && self.readable(self.online[actor].user.role,*channel) && messages.iter().all(|m|self.readable(self.online[actor].user.role,m.channel))),
                 "频道状态已变化，请重新检索"
             );
             if let ServerFrame::SearchResults{messages,..}=&event {
@@ -1586,6 +1694,7 @@ impl Community {
             && matches!(
                 command,
                 Command::Say { .. }
+                    | Command::Mention { .. }
                     | Command::SendMail { .. }
                     | Command::SetAvatar { .. }
                     | Command::CreateInvites { .. }
@@ -1598,7 +1707,13 @@ impl Community {
             );
             return false;
         }
-        true
+        match self.authorize_command(actor, request, command) {
+            Ok(execute) => execute,
+            Err(e) => {
+                self.complete_request(actor, request, Err(e));
+                false
+            }
+        }
     }
 
     pub(super) fn request(
@@ -1612,12 +1727,19 @@ impl Community {
         if !self.is_current(actor, voice_id) {
             return;
         }
-        let result = proof.and_then(|proof| self.execute(actor, id, command, proof));
+        let result = proof.and_then(|proof| {
+            if bot::is_bot(actor) {
+                self.check_bot_command(actor, &command)?;
+            }
+            self.execute(actor, id, command, proof)
+        });
         self.complete_request(actor, id, result);
     }
 
     pub(super) fn is_owner_session(&self, actor: &str, voice_id: u64) -> bool {
-        self.is_current(actor, voice_id) && self.online[actor].user.role == Role::Owner
+        self.is_current(actor, voice_id)
+            && !bot::is_bot(actor)
+            && self.online[actor].user.role == Role::Owner
     }
 
     pub(super) fn password_request(
@@ -1653,6 +1775,9 @@ impl Community {
             }
             Err(error) => Some(error.to_string()),
         };
+        if bot::is_bot(actor) && error.is_some() {
+            let _ = self.store.note(actor, "bot_failed", &id.to_string());
+        }
         self.send_to(actor, ServerFrame::Result { id, error });
     }
 
@@ -1684,6 +1809,7 @@ impl Community {
         if matches!(
             command,
             Command::Whisper { .. }
+                | Command::Mention { .. }
                 | Command::Say { .. }
                 | Command::ChangeMessage { .. }
                 | Command::SendMail { .. }
@@ -1693,9 +1819,42 @@ impl Community {
                 .unwrap()
                 .sent
                 .take(self.chat.burst)?;
+            if let Some(owner) = self.online[actor].bot.as_ref().map(|b| b.owner.clone())
+                && let Some(session) = self.online.get_mut(&owner)
+            {
+                session.sent.take(self.chat.burst)?;
+            }
             self.chat_load.take(150)?;
         }
+        let mut mentions = Vec::new();
+        let command = match command {
+            Command::Mention {
+                channel,
+                text,
+                reply_to,
+                members,
+            } => {
+                ensure!(
+                    members.len() <= 16
+                        && members.iter().all(|m| self
+                            .online
+                            .get(m)
+                            .is_some_and(|s| self.can_see_member(role, s.user.room)
+                                && text.contains(&format!("@{}", s.user.name)))),
+                    "提及目标已改变"
+                );
+                mentions = members;
+                Command::Say {
+                    channel,
+                    text,
+                    reply_to,
+                }
+            }
+            Command::Bot { op } => return self.bot_action(actor, request, *op),
+            c => c,
+        };
         match command {
+            Command::Bot { .. } | Command::Mention { .. } => unreachable!(),
             Command::ListInvites { before } => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
                 self.send_to(
@@ -1734,7 +1893,8 @@ impl Community {
                 mut change,
             } => {
                 ensure!(
-                    self.readable(role, channel) && self.online[actor].reading == Some(channel),
+                    self.readable(role, channel)
+                        && (bot::is_bot(actor) || self.online[actor].reading == Some(channel)),
                     "请先打开文字频道"
                 );
                 if matches!(change, MessageChange::Pin(_)) {
@@ -1756,6 +1916,7 @@ impl Community {
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
+                let reaction = matches!(&change, MessageChange::React(_));
                 let message =
                     self.store
                         .change_post(actor, channel, message_id, change, |msg| {
@@ -1764,6 +1925,14 @@ impl Community {
                                 page_size(std::slice::from_ref(msg)) * recipients.len(),
                             )
                         })?;
+                let event = if !reaction {
+                    "message.edited"
+                } else if message.state.reactions.contains_key(actor) {
+                    "reaction.added"
+                } else {
+                    "reaction.removed"
+                };
+                self.notify_post(&message, event, &[]);
                 for id in recipients {
                     self.send_to(
                         &id,
@@ -2059,7 +2228,8 @@ impl Community {
             } => {
                 ensure!(
                     self.readable(role, channel)
-                        && (before.is_none() || self.online[actor].reading == Some(channel)),
+                        && (before.is_none()
+                            || (bot::is_bot(actor) || self.online[actor].reading == Some(channel))),
                     "无权读取文字频道或语音频道无历史"
                 );
                 self.online.get_mut(actor).unwrap().pages.take(12)?;
@@ -2119,7 +2289,7 @@ impl Community {
                 let text = text_value(&text, 1, self.chat.characters as usize)?;
                 if self.readable(role, channel) {
                     ensure!(
-                        self.online[actor].reading == Some(channel),
+                        (bot::is_bot(actor) || self.online[actor].reading == Some(channel)),
                         "请先打开文字频道"
                     );
                     let cost = self
@@ -2139,6 +2309,8 @@ impl Community {
                         .store
                         .say(actor, &who.name, request, channel, text, reply_to)?
                     {
+                        self.store.save_mentions(message.id, &mentions)?;
+                        self.notify_post(&message, "message.created", &mentions);
                         let ids = self.index.entry(channel).or_default();
                         ids.push_back((message.id, message.sent_at));
                         while ids.len() > self.chat.per_channel as usize {
@@ -2167,6 +2339,11 @@ impl Community {
                                 state: self.text_state(session, channel),
                             });
                         }
+                    }
+                    if bot::is_bot(actor)
+                        && let Some(id) = self.store.post_id(actor, request)?
+                    {
+                        self.notice(actor, bot::Notice::Published { request, id });
                     }
                 } else {
                     ensure!(
@@ -2229,6 +2406,7 @@ impl Community {
                 };
                 ensure!(!already_recalled, "该消息已撤回");
                 let is_self = sender == actor;
+                ensure!(is_self || !bot::is_bot(actor), "Bot 仅可撤回自己的消息");
                 let by_admin = !is_self;
                 ensure!(
                     is_self || (role >= Role::Admin && role > sender_role),
@@ -2243,6 +2421,18 @@ impl Community {
                         .values()
                         .filter(|s| self.readable(s.user.role, channel))
                     {
+                        if session
+                            .bot
+                            .as_ref()
+                            .is_some_and(|b| b.subscriptions.contains(&channel))
+                        {
+                            session.send(ServerFrame::Bot {
+                                notice: Box::new(bot::Notice::Recall {
+                                    channel,
+                                    id: message_id,
+                                }),
+                            });
+                        }
                         if session.reading == Some(channel) {
                             session.send(ServerFrame::MessageRecalled {
                                 channel,
@@ -2655,6 +2845,10 @@ impl Community {
                 let (name, _, is_online) = self.moderate_known(&who, &member)?;
                 let reason = text_value(&reason, 0, 80)?;
                 self.store.ban(actor, &member, &name, reason)?;
+                if let Some(b) = self.bots.bindings.remove(&member) {
+                    self.stop_device(&b.id);
+                    self.store.save_device(&member, None)?;
+                }
                 self.directory.retain(|item| item.id != member);
                 if is_online {
                     self.eject(&member, &format!("此身份已被封禁。{reason}"));
@@ -2664,6 +2858,16 @@ impl Community {
             }
             Command::Unban { member } => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
+                let member = if bot::is_bot(actor) {
+                    self.store
+                        .bans()?
+                        .into_iter()
+                        .find(|b| bot::member_handle(actor, &b.id) == member)
+                        .context("请选择当前封禁列表中的用户")?
+                        .id
+                } else {
+                    member
+                };
                 self.store.unban(actor, role, &member)?;
                 if self.chat.mail {
                     self.directory = self.store.recent_members()?;
@@ -3163,8 +3367,16 @@ impl Community {
             .fetch_add(voice_len, Ordering::Relaxed);
         self.last_voice = Some(now);
         frame.speaker |= voice_id;
-        let listening =
-            |target: &&Session| target.user.voice_id != voice_id && !target.user.deafened;
+        let listening = |target: &&Session| {
+            target.user.voice_id != voice_id
+                && !target.user.deafened
+                && target.bot.as_ref().is_none_or(|b| {
+                    !directed
+                        && b.listening
+                        && source.bot.is_none()
+                        && source.bot_consent.contains(&target.user.voice_id)
+                })
+        };
         let recipients: Vec<_> = if directed {
             self.online
                 .values()
@@ -3278,7 +3490,9 @@ impl Community {
                     .channels
                     .keys()
                     .copied()
-                    .filter(|r| self.readable(role, *r))
+                    .filter(|r| {
+                        self.readable(role, *r) && s.bot.as_ref().is_none_or(|b| b.grant.allows(*r))
+                    })
                     .collect();
                 if view
                     .users
@@ -3290,6 +3504,7 @@ impl Community {
                 (
                     id.clone(),
                     crate::transfer::User {
+                        device: s.bot.as_ref().map(|b| b.key.clone()),
                         session: s.user.voice_id,
                         reading: s.reading,
                         files: s.files,
@@ -3303,7 +3518,9 @@ impl Community {
                             .keys()
                             .copied()
                             .filter(|r| {
-                                self.readable(role, *r) && self.permitted(role, *r, Action::Chat)
+                                self.readable(role, *r)
+                                    && s.bot.as_ref().is_none_or(|b| b.grant.allows(*r))
+                                    && self.permitted(role, *r, Action::Chat)
                             })
                             .collect(),
                         read,

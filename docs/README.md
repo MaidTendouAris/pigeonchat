@@ -4,6 +4,7 @@
 - [快速开始](quickstart.md)适用于首次运行或本机联调。
 - [频道与消息](messaging.md)介绍 v3 升级、权限、未读、保留期限、媒体和流量上限。
 - [聊天媒体与离线成员](chat-media.md)说明服主配置、图片自动加载、音视频播放和离线留言。
+- [桌面音效包制作与导入](sound-packs.md)提供配置示例、14 个事件名和[可直接导入的音效包](examples/SoftClick.pcsound)。
 - [客户端手册](client.md)覆盖通话、聊天、文件传输、界面动效和[游戏内覆盖](client.md#游戏内覆盖)。
 - [桌面端更新](updates.md)说明自动检查、安装、回退和 GitHub Release 制作。
 - [服务端升级与回退](server-updates.md)说明双端版本匹配、服主登录提醒、签名发布、维护工具和手动升级。
@@ -17,3 +18,4 @@
 - [桌面端验收修复](acceptance-fixes.md)记录 2026-12-19 报告的修复、验证与复测边界。
 - [开发与验收](development.md)包含本机与真实设备的验证步骤，以及 [Windows 游戏内覆盖测试和 CPU 用量测量](development.md#windows-游戏内覆盖验收)。
 - [路线图](roadmap.md)列出 TeamSpeak 3 功能对齐范围及待验收项目。
+- [Bot 与 Linux 无界面客户端](bot-mcp.md)介绍 0.6.x 实验功能、桌面端配对、Agent 授权和语音安全。另见[设计规划](bot-mcp-plan.md)和[协议交接](server-0.6.0-handoff.md)。

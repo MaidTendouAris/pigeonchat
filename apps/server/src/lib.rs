@@ -445,6 +445,7 @@ impl TlsIdentity {
 }
 
 struct Credentials {
+    device: Option<Option<String>>,
     id: MemberId,
     key: Vec<u8>,
     name: String,
@@ -505,7 +506,8 @@ async fn authenticate(
         },
     )
     .await?;
-    let (
+    let (frame, auth_bytes) = receive_limited(input, 8192).await?;
+    let (public_key, signature, name, password, invite, initial_channel, device) = match frame {
         ClientFrame::Authenticate {
             public_key,
             signature,
@@ -513,21 +515,46 @@ async fn authenticate(
             password,
             invite,
             initial_channel,
-        },
-        auth_bytes,
-    ) = receive_limited(input, 8192).await?
-    else {
-        bail!("缺少身份认证");
+        } => (
+            public_key,
+            signature,
+            name,
+            password,
+            invite,
+            initial_channel,
+            None,
+        ),
+        ClientFrame::BotAuthenticate {
+            public_key,
+            signature,
+            name,
+            password,
+            pair,
+        } => (
+            public_key,
+            signature,
+            name,
+            password,
+            None,
+            None,
+            Some(pair),
+        ),
+        _ => bail!("缺少身份认证"),
     };
+    let mut payload = connection.auth_payload(&nonce)?;
+    if let Some(code) = &device {
+        payload = bot::device_proof(payload, code.as_deref())
+    }
     ensure!(
         public_key.len() == 32 && signature.len() == 64,
         "身份签名格式无效"
     );
     signature::UnparsedPublicKey::new(&signature::ED25519, &public_key)
-        .verify(&connection.auth_payload(&nonce)?, &signature)
+        .verify(&payload, &signature)
         .map_err(|_| anyhow::anyhow!("身份签名无法验证"))?;
     let id = hex::encode(digest::digest(&digest::SHA256, &public_key));
     Ok(Credentials {
+        device,
         id,
         key: public_key,
         name: name_value(&name, MAX_NAME)?.into(),
@@ -723,15 +750,48 @@ async fn serve_control(
             }
         }
     }
+    let mut permit = Some(permit);
+    let mut expires = expires;
+    if let Some(Some(code)) = &credentials.device {
+        let pair = community.lock().unwrap().pair(
+            code.clone(),
+            bot::Device {
+                label: credentials.name.clone(),
+                fingerprint: credentials.id.clone(),
+            },
+        );
+        let receiver = match pair {
+            Ok(r) => r,
+            Err(e) => {
+                connection.close(3u8.into(), e.to_string().as_bytes());
+                return Ok(());
+            }
+        };
+        drop(permit.take());
+        let approved = tokio::select! {
+            _=connection.closed()=>false,
+            reply=tokio::time::timeout(Duration::from_secs(300),receiver)=>matches!(reply,Ok(Ok(true))),
+        };
+        community.lock().unwrap().cancel_pair(code, &credentials.id);
+        if !approved {
+            connection.close(3u8.into(), "配对被取消或已过期".as_bytes());
+            return Ok(());
+        }
+        expires = tokio::time::Instant::now() + deadline;
+    }
     let (tx, mut rx) = outbound::channel(guard.clone());
-    let id = credentials.id.clone();
-    let negotiated = credentials.files;
+    let mut id = credentials.id.clone();
+    let mut negotiated = credentials.files;
     let admitted = {
         let mut community = community.lock().expect("community lock");
         if tokio::time::Instant::now() >= expires {
             Err(anyhow::anyhow!("身份认证超时"))
         } else if community.password == checked {
-            community.admit(credentials, connection.clone(), tx)
+            community.prepare_login(&mut credentials).and_then(|()| {
+                id = credentials.id.clone();
+                negotiated = credentials.files;
+                community.admit(credentials, connection.clone(), tx)
+            })
         } else {
             Err(anyhow::anyhow!("服务器密码已更改，请重试"))
         }
@@ -739,7 +799,9 @@ async fn serve_control(
     let (voice_id, counters) = match admitted {
         Ok(pair) => pair,
         Err(error) => {
-            if error.is::<store::InvalidInvite>() {
+            if error.is::<store::InvalidInvite>()
+                && let Some(ref permit) = permit
+            {
                 permit.failed();
             }
             guard.counters.rejected.fetch_add(1, Relaxed);

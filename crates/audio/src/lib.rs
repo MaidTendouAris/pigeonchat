@@ -15,6 +15,9 @@ use playout::Mixer;
 use processing::Processor;
 pub use processing::{EchoReference, NoiseSuppressionLevel, ProcessingOptions};
 pub use sounds::Sound;
+/// Immutable mono cue overrides at the engine's 48 kHz sample rate.
+/// The audio callback never opens files, parses packs, or locks the bank.
+pub type SoundBank = std::collections::HashMap<Sound, std::sync::Arc<[f32]>>;
 use std::{
     collections::HashSet,
     sync::{
@@ -274,6 +277,10 @@ impl Audio {
             s.scanning = false;
             s.scan_error = Some(e.to_string());
         }
+    }
+
+    pub fn set_sound_bank(&self, sounds: SoundBank) {
+        self.cues.set_bank(sounds);
     }
 
     pub fn test_output(&self) {

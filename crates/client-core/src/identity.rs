@@ -17,7 +17,7 @@ use std::{
 const BACKUP_MAGIC: &[u8] = b"PCID\x01";
 
 #[derive(Clone)]
-pub struct Identity(Arc<Ed25519KeyPair>);
+pub struct Identity(Arc<Ed25519KeyPair>, pub(crate) Option<Option<String>>);
 
 impl Identity {
     pub fn generate() -> Result<Self> {
@@ -27,7 +27,13 @@ impl Identity {
     fn parse(key: &[u8]) -> Result<Self> {
         let key = Ed25519KeyPair::from_pkcs8(key)
             .map_err(|_| anyhow::anyhow!("无效的 PigeonChat 身份私钥"))?;
-        Ok(Self(Arc::new(key)))
+        Ok(Self(Arc::new(key), None))
+    }
+
+    /// A device always uses the distinct, server-authorized Bot login path.
+    pub fn device(mut self, pair: Option<String>) -> Self {
+        self.1 = Some(pair);
+        self
     }
 
     pub fn public_key(&self) -> &[u8] {
@@ -454,6 +460,14 @@ pub struct ProfileStore {
 impl ProfileStore {
     pub fn update_path(&self) -> PathBuf {
         self.directory.join("desktop-updates.json")
+    }
+
+    pub fn sound_pack_path(&self) -> PathBuf {
+        self.directory.join("active.pcsound")
+    }
+
+    pub fn bot_profiles(&self) -> PathBuf {
+        self.directory.join("bots")
     }
 
     pub fn cache_path(&self) -> PathBuf {

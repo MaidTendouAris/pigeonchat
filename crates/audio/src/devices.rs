@@ -21,6 +21,7 @@ use std::{
 /// Lock-free cue delivery bridge from UI/control callers directly to the active
 /// output callback, decoupled from the 20 ms voice worker loop and voice flushes.
 pub struct CueBus {
+    overrides: Mutex<crate::SoundBank>,
     tx: Mutex<Option<Producer<CueCommand>>>,
     output_volume: Arc<AtomicU8>,
     deafened: Arc<AtomicBool>,
@@ -30,9 +31,14 @@ impl CueBus {
     pub fn new(output_volume: u8) -> Self {
         Self {
             tx: Mutex::new(None),
+            overrides: Default::default(),
             output_volume: Arc::new(AtomicU8::new(output_volume)),
             deafened: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_bank(&self, sounds: crate::SoundBank) {
+        *self.overrides.lock().expect("sound bank") = sounds;
     }
 
     pub fn attach(&self, producer: Producer<CueCommand>) {
@@ -59,7 +65,13 @@ impl CueBus {
             return;
         }
         // Resolve the cached waveform off the real-time audio callback thread.
-        let samples = sound.samples();
+        let samples = self
+            .overrides
+            .lock()
+            .expect("sound bank")
+            .get(&sound)
+            .cloned()
+            .unwrap_or_else(|| sound.samples().clone());
         let mut slot = self.tx.lock().expect("cue bus lock");
         if let Some(tx) = slot.as_mut() {
             let _ = tx.push(CueCommand::Play {
@@ -712,6 +724,25 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_switch_keeps_queued_clips_and_falls_back_per_event() {
+        let bus = CueBus::new(100);
+        let (tx, mut rx) = RingBuffer::new(8);
+        bus.attach(tx);
+        let custom: Arc<[f32]> = vec![0.25; 256].into();
+        bus.set_bank([(Sound::Mention, custom.clone())].into());
+        bus.play(Sound::Mention, 70, false);
+        bus.play(Sound::Poke, 80, true);
+        bus.set_bank(Default::default());
+        bus.play(Sound::Mention, 90, true);
+        for expected in [&custom, Sound::Poke.samples(), Sound::Mention.samples()] {
+            let CueCommand::Play { samples, .. } = rx.pop().unwrap() else {
+                panic!("missing play")
+            };
+            assert!(Arc::ptr_eq(expected, &samples));
+        }
+    }
 
     #[test]
     fn echo_reference_matches_played_mono_with_underruns_and_resampling() {

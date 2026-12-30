@@ -181,7 +181,7 @@ impl Store {
         Ok(msg)
     }
 }
-fn read_post(row: &rusqlite::Row<'_>) -> Result<Message> {
+pub(super) fn read_post(row: &rusqlite::Row<'_>) -> Result<Message> {
     let reply_json: Option<String> = row.get(8)?;
     Ok(Message {
         id: row.get(0)?,

@@ -142,17 +142,26 @@ impl Peer {
                     Box::new(rx) as ControlReader,
                 )
             };
-            let (server_build, snapshot) = timed(authenticate(
-                &connection,
-                &mut send_stream,
-                &mut recv_stream,
-                identity,
-                name,
-                password,
-                initial_channel,
-                invite,
-            ))
+            let pairing = identity.1.as_ref().is_some_and(Option::is_some);
+            let (server_build, snapshot) = tokio::time::timeout(
+                if pairing {
+                    Duration::from_secs(310)
+                } else {
+                    CONNECT_TIMEOUT
+                },
+                authenticate(
+                    &connection,
+                    &mut send_stream,
+                    &mut recv_stream,
+                    identity,
+                    name,
+                    password,
+                    initial_channel,
+                    invite,
+                ),
+            )
             .await
+            .map_err(|_| ConnectError::Network("等待身份确认超时".into()))?
             .map_err(|e| classify(&connection, e))?;
             return Ok((
                 Self {
@@ -423,19 +432,34 @@ async fn authenticate(
         anyhow::bail!("服务器未发送身份挑战")
     };
     let server = require_matching_server(server)?;
-    let signature = identity.sign(&connection.auth_payload(&nonce)?);
-    send(
-        out,
-        &ClientFrame::Authenticate {
-            public_key: identity.public_key().to_vec(),
-            signature,
-            name: name.into(),
-            password: password.map(str::to_owned),
-            invite: invite.map(str::to_owned),
-            initial_channel,
-        },
-    )
-    .await?;
+    let payload = connection.auth_payload(&nonce)?;
+    if let Some(pair) = &identity.1 {
+        send(
+            out,
+            &ClientFrame::BotAuthenticate {
+                public_key: identity.public_key().to_vec(),
+                signature: identity.sign(&bot::device_proof(payload, pair.as_deref())),
+                name: name.to_owned(),
+                password: password.map(str::to_owned),
+                pair: pair.clone(),
+            },
+        )
+        .await?;
+    } else {
+        let signature = identity.sign(&payload);
+        send(
+            out,
+            &ClientFrame::Authenticate {
+                public_key: identity.public_key().to_vec(),
+                signature,
+                name: name.into(),
+                password: password.map(str::to_owned),
+                invite: invite.map(str::to_owned),
+                initial_channel,
+            },
+        )
+        .await?;
+    }
     let ServerFrame::Snapshot { state } = receive_server(input).await? else {
         anyhow::bail!("服务器未返回频道状态")
     };

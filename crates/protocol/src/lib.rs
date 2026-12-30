@@ -6,6 +6,7 @@ pub mod wire;
 use uuid::Uuid;
 pub use wire::{ControlReader, ControlWriter, SessionConnection};
 
+pub mod bot;
 pub mod files;
 
 #[cfg(windows)]
@@ -517,6 +518,12 @@ pub struct OfflineMember {
 /// Session-specific additions. Only visible rooms and voice IDs may be included.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommunityTools {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_channels: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_listeners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_consent: Vec<String>,
     #[serde(default)]
     pub sync_history: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -689,6 +696,13 @@ pub struct MemberConnectionInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
+    BotAuthenticate {
+        public_key: Vec<u8>,
+        signature: Vec<u8>,
+        name: String,
+        password: Option<String>,
+        pair: Option<String>,
+    },
     Hello {
         version: u16,
         #[serde(default)]
@@ -727,6 +741,15 @@ pub enum ClientFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
+    Bot {
+        op: Box<bot::Request>,
+    },
+    Mention {
+        channel: ChannelId,
+        text: String,
+        reply_to: Option<i64>,
+        members: Vec<MemberId>,
+    },
     ListInvites {
         before: Option<i64>,
     },
@@ -965,6 +988,9 @@ pub enum ChannelOrder {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    Bot {
+        notice: Box<bot::Notice>,
+    },
     InviteInventory {
         inventory: InviteInventory,
     },

@@ -252,6 +252,7 @@ impl AppSharingModeRestore {
 }
 
 pub struct Workspace {
+    pub(crate) bot: crate::bot::BotPanel,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) updates: crate::updates::Updates,
     pub(crate) files: crate::files::Files,
@@ -265,13 +266,14 @@ pub struct Workspace {
     bookmark_nickname: bool,
     pub identity: Identity,
     pub audio: Audio,
+    pub(crate) sound_pack: crate::settings::packs::PackState,
     pub status: Status,
     #[cfg(windows)]
     sharing_mode_restore: Option<AppSharingModeRestore>,
     #[cfg(windows)]
     pub(crate) overlay: crate::overlay::Overlay,
     link: Option<Link>,
-    dial: SessionOptions,
+    pub(crate) dial: SessionOptions,
     dial_used_saved_password: bool,
     pub connection: Connection,
     pub snapshot: Option<Snapshot>,
@@ -864,6 +866,12 @@ impl Workspace {
         };
 
         Self {
+            sound_pack: crate::settings::packs::PackState::restore(
+                store.sound_pack_path(),
+                window,
+                cx,
+            ),
+            bot: crate::bot::BotPanel::new(window, cx),
             files: Default::default(),
             updates: crate::updates::Updates::new(store.update_path()),
             runtime,
@@ -1566,21 +1574,26 @@ impl Workspace {
                 self.room_files_changed();
             }
         }
+        if !first_page
+            && self.panel == Panel::Chat
+            && !messages.is_empty()
+            && let Some(first) = self
+                .messages
+                .get(&channel)
+                .and_then(|log| log.values().next())
+        {
+            let index = usize::from(self.has_older_media())
+                + usize::from(self.files.chat_offset > 0)
+                + self.chat_file_count_before(first.sent_at);
+            self.scrolling.prepend(&self.scroll, first.id, index);
+        }
         let log = self.messages.entry(channel).or_default();
         if first_page {
             log.clear();
         }
-        let previous_len = log.len();
-        let had_older = self.history_more.insert(channel, more).unwrap_or(false);
+        self.history_more.insert(channel, more);
         for message in messages {
             log.entry(message.id).or_insert(message);
-        }
-        if !first_page && log.len() > previous_len && self.panel == Panel::Chat {
-            // Keep the previous reading boundary in view when a page is
-            // prepended. Account for the disappearing "load earlier" row.
-            let delta = log.len() - previous_len + usize::from(more);
-            self.scrolling
-                .prepend(&self.scroll, delta.saturating_sub(usize::from(had_older)));
         }
         if self.messages.len() > 16 {
             let voice_room = self.current_room();
@@ -2272,6 +2285,7 @@ impl Workspace {
                 self.member_info
                     .insert(info.member.clone(), (*info, std::time::Instant::now()));
             }
+            ServerFrame::Bot { notice } => self.handle_bot(*notice),
             ServerFrame::Challenge { .. } | ServerFrame::Disconnected { .. } => {}
         }
     }
@@ -2559,6 +2573,7 @@ impl Workspace {
         self.reply_to.clear();
         self.recalled_drafts.clear();
         self.highlight_message = None;
+        self.bot.clear();
         self.snapshot = None;
         self.invite_batch = None;
         self.inventory = None;
@@ -3286,6 +3301,9 @@ impl Workspace {
         }
         self.panel = Panel::Settings;
         self.settings_page = page;
+        if page == SettingsPage::Bots && self.snapshot.is_some() {
+            self.refresh_bot();
+        }
         self.confirm = None;
     }
 
@@ -3690,12 +3708,35 @@ impl Workspace {
         true
     }
 
-    pub fn history(&mut self, room: ChannelId) {
-        let before = self
-            .messages
-            .get(&room)
-            .and_then(|log| log.keys().next().copied());
-        self.load_history(room, before);
+    pub(crate) fn earlier_cursor(&self) -> Option<(ChannelId, i64)> {
+        if self.panel != Panel::Chat
+            || self.hidden_to_tray
+            || self.cache.reading_page()
+            || self.text_loading.is_some()
+        {
+            return None;
+        }
+        let room = self.text_room()?;
+        if self.text_ready != Some(room) || !self.history_more.get(&room).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        Some((room, *self.messages.get(&room)?.keys().next()?))
+    }
+    pub(crate) fn fetch_earlier(&mut self, cursor: (ChannelId, i64), near: bool) {
+        if self.earlier_cursor() != Some(cursor) {
+            return;
+        }
+        // Only retry a failed or unchanged page after another approach to the top.
+        if !near {
+            self.cache.approached = None;
+            return;
+        }
+        if self.cache.approached == Some(cursor) || self.scrolling.following() {
+            return;
+        }
+        self.cache.approached = Some(cursor);
+        self.load_history(cursor.0, Some(cursor.1));
     }
 
     pub fn select_channel(&mut self, id: ChannelId, window: &mut Window, cx: &mut App) {
@@ -4230,9 +4271,6 @@ impl Workspace {
         if is_text && self.files.chat_offset > 0 {
             prefix += 1;
         }
-        if self.history_more.get(&channel).copied().unwrap_or(false) {
-            prefix += 1;
-        }
         let target_at = target.sent_at;
         let mut before_count = 0usize;
         for msg in log.values() {
@@ -4313,10 +4351,27 @@ impl Workspace {
             if self.channel(channel).is_none_or(|view| !view.can_chat) {
                 return;
             }
-            Command::Say {
-                channel,
-                text: text.clone(),
-                reply_to: reply.as_ref().map(|r| r.id),
+            let members: Vec<_> = self
+                .bot
+                .tags
+                .iter()
+                .filter(|(ch, _, label)| *ch == channel && text.contains(label))
+                .map(|(_, id, _)| id.clone())
+                .collect();
+            let reply_to = reply.as_ref().map(|r| r.id);
+            if members.is_empty() {
+                Command::Say {
+                    channel,
+                    text: text.clone(),
+                    reply_to,
+                }
+            } else {
+                Command::Mention {
+                    channel,
+                    text: text.clone(),
+                    reply_to,
+                    members,
+                }
             }
         } else {
             return;
@@ -4327,6 +4382,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|link| link.request(id, command))
         {
+            self.bot.tags.clear();
             if let Some(ch) = channel {
                 self.reply_to.remove(&ch);
             }

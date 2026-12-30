@@ -12,8 +12,73 @@ use std::{
 type ListKey = (&'static str, usize);
 const CHAT: ListKey = ("messages", 0);
 
+pub(crate) fn near_history_start(handle: &ScrollHandle) -> bool {
+    let max = handle.max_offset().y;
+    let threshold = (handle.bounds().size.height * 0.4)
+        .min(px(260.))
+        .min(max * 0.45);
+    -handle.offset().y <= threshold
+}
+
 #[derive(Default)]
-pub(crate) struct Scrolling(RefCell<HashMap<ListKey, Rc<Track>>>);
+pub(crate) struct Scrolling(
+    RefCell<HashMap<ListKey, Rc<Track>>>,
+    RefCell<Option<Rc<ReadingAnchor>>>,
+);
+
+// Keep the exact baseline of an existing row when an older page arrives.
+// A one-frame probe captures its new layout before GPUI applies the scroll
+// transform. No row measurement or extra animation runs on ordinary frames.
+struct ReadingAnchor {
+    message: i64,
+    previous: Pixels,
+    layout: Cell<Option<LayoutId>>,
+}
+struct MeasuredRow(AnyElement, Rc<ReadingAnchor>);
+impl Element for MeasuredRow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = self.0.request_layout(w, cx);
+        self.1.layout.set(Some(id));
+        (id, ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.prepaint(w, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.paint(w, cx);
+    }
+}
 
 #[derive(Default)]
 struct Track {
@@ -236,6 +301,7 @@ impl Scrolling {
     }
 
     pub(crate) fn scroll_to_bottom(&self, handle: &ScrollHandle, animate: bool) {
+        self.1.take();
         let track = self.track(CHAT, Some(handle));
         if !animate {
             track.cancel();
@@ -245,21 +311,51 @@ impl Scrolling {
     }
 
     pub(crate) fn reveal(&self, handle: &ScrollHandle, index: usize, animate: bool) {
+        self.1.take();
         let track = self.track(CHAT, Some(handle));
         track.cancel();
         track.instant.set(!animate);
         track.request.set(Some(Destination::Item(index)));
     }
 
-    pub(crate) fn prepend(&self, handle: &ScrollHandle, added: usize) {
-        if added == 0 || handle.children_count() == 0 || self.at_bottom(handle) {
+    pub(crate) fn prepend(&self, handle: &ScrollHandle, message: i64, index: usize) {
+        if self.at_bottom(handle) {
             return;
         }
-        let track = self.track(CHAT, Some(handle));
-        track.cancel();
-        // GPUI resolves the new child bounds during prepaint, avoiding a
-        // frame showing the very beginning of the fetched page.
-        handle.scroll_to_top_of_item(handle.top_item() + added);
+        let Some(bounds) = handle.bounds_for_item(index) else {
+            return;
+        };
+        self.track(CHAT, Some(handle)).cancel();
+        self.1.replace(Some(Rc::new(ReadingAnchor {
+            message,
+            previous: bounds.top(),
+            layout: Default::default(),
+        })));
+    }
+    pub(crate) fn measure_post(&self, id: i64, row: AnyElement) -> AnyElement {
+        if let Some(a) = self.1.borrow().as_ref().filter(|a| a.message == id) {
+            return MeasuredRow(row, a.clone()).into_any_element();
+        }
+        row
+    }
+    pub(crate) fn restore_position(&self, handle: &ScrollHandle) -> Option<AnyElement> {
+        let anchor = self.1.take()?;
+        let scroll = handle.clone();
+        Some(
+            canvas(
+                move |_, w, _| {
+                    if let Some(id) = anchor.layout.get() {
+                        let mut pos = scroll.offset();
+                        pos.y += anchor.previous - w.layout_bounds(id).top();
+                        scroll.set_offset(pos);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
     }
 
     pub(crate) fn following(&self) -> bool {

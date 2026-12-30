@@ -243,6 +243,12 @@ impl Workspace {
     }
 
     pub(crate) fn sync_mentions(&mut self, window: &Window, cx: &App) -> bool {
+        if !self.bot.tags.is_empty() {
+            let text = self.fields.compose.read(cx).value();
+            self.bot
+                .tags
+                .retain(|(ch, _, label)| Some(*ch) == self.selected && text.contains(label));
+        }
         let q = self.current_query(window, cx);
         let p = &mut self.mentions;
         if q == p.query && !p.stale {
@@ -303,7 +309,9 @@ impl Workspace {
             return;
         };
         let range = p.query.as_ref().unwrap().range.clone();
-        self.insert_tag(range, &choice.label(), window, cx);
+        let label = choice.label();
+        self.insert_tag(range, &label, window, cx);
+        self.remember_tag(id, &label);
         self.sync_mentions(window, cx);
         cx.notify();
     }
@@ -328,6 +336,7 @@ impl Workspace {
         };
         let range = self.fields.compose.read(cx).selected_range();
         self.insert_tag(range, &label, w, cx);
+        self.remember_tag(id, &label);
     }
 
     fn insert_tag(&self, mut range: Range<usize>, label: &str, w: &mut Window, cx: &mut App) {
@@ -448,7 +457,7 @@ impl Workspace {
                         let c = &choices[idx];
                         let model = model.clone();
                         let id = c.id.clone();
-                        let name = c.label();
+                        let name = pigeon_protocol::bot::display_name(&c.id, &c.label());
                         let status = if !c.online {
                             crate::i18n::tr("离线")
                         } else if c.recent {

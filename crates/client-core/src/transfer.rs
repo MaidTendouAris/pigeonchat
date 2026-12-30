@@ -190,6 +190,7 @@ pub(crate) struct Engine {
     control: Transfers,
     server: pigeon_protocol::SessionConnection,
     identity: Identity,
+    account: String,
     pin: String,
     events: mpsc::Sender<LinkEvent>,
     jobs: HashMap<Uuid, Job>,
@@ -201,6 +202,7 @@ impl Engine {
     pub fn new(
         peer: &Peer,
         identity: Identity,
+        account: String,
         pin: String,
         events: mpsc::Sender<LinkEvent>,
     ) -> (Self, Transfers) {
@@ -216,6 +218,7 @@ impl Engine {
                 control: control.clone(),
                 server: peer.connection.clone(),
                 identity,
+                account,
                 pin,
                 events,
                 jobs: HashMap::new(),
@@ -346,7 +349,7 @@ impl Engine {
             d.file == g.card.file && !self.jobs.contains_key(&ticket),
             "邀请或版本不匹配"
         );
-        let me = self.identity.fingerprint();
+        let me = self.account.clone();
         let send = d.from.is_none();
         let route = if !send && d.file.route == Route::Upload {
             Route::Download

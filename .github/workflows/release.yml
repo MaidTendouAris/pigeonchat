@@ -61,16 +61,30 @@ jobs:
         run: |
           echo "::error::Run build on main first to populate the release dependency cache."
           exit 1
+      - name: Prepare static Opus for the headless client
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! test -f /usr/lib/x86_64-linux-gnu/libopus.a; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libopus-dev
+          fi
+          echo "LIBOPUS_STATIC=1" >> "$GITHUB_ENV"
+          echo "LIBOPUS_LIB_DIR=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
       - name: Build and check native binaries
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $packages = @('-p', 'pigeon-server', '-p', 'pigeon-update')
           if ($IsWindows) { $packages += @('-p', 'pigeon-desktop') }
+          else { $packages += @('-p', 'pigeon-bot') }
           $timer = [Diagnostics.Stopwatch]::StartNew()
           cargo build --locked --release @packages
           $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
           "Cargo release build took $seconds s. Exact cache hit = ${{ steps.rust-cache.outputs.cache-hit == 'true' }}" >> $env:GITHUB_STEP_SUMMARY
+          if ($IsLinux) {
+            cargo test --locked --release -p pigeon-bot --test community
+          }
           python scripts/release.py package
       - if: inputs.phase == 'build'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -32,7 +32,9 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 以上截图来自 Windows 桌面端，使用本机示例服务器和虚构成员。点击图片可查看原图。
 
 > [!NOTE]
-> [v0.5.1](docs/releases/v0.5.1.md) 桌面端新增自定义主题色和高级配色，修复鼠标滚轮平滑滚动，优化频道切换和成员列表等界面动效。已使用 0.5.0 的社区可单独升级桌面端。
+> [v0.6.0](docs/releases/v0.6.0.md) 新增[自定义音效包](docs/sound-packs.md)、文字频道滚动条和自动加载历史消息。[桌面机器人与 Linux 无界面客户端](docs/bot-mcp.md)可按频道向 Codex 等外部 Agent 授权。机器人默认关闭，语音接收需每位用户主动同意。
+>
+> **0.6.0 需搭配 0.6.x 服务端。** 社区暂未升级时请继续使用 [0.5.1 客户端](https://github.com/MaidTendouAris/pigeonchat/releases/tag/v0.5.1)。
 
 ## 快速开始
 
@@ -43,6 +45,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 | Windows x64 加入服务器 | 解压 `PigeonChat-Windows-x64-v*.zip`，打开 `pigeon-desktop.exe` |
 | Windows x64 自己开服 | 使用同一压缩包中的 `pigeon-server.exe`。随包的 `pigeon-update.exe` 供主机管理员维护服务端 |
 | Linux x64 GNU 自己开服 | 解压 `PigeonChat-Linux-x64-v*.tar.gz`，运行 `./pigeon-server` |
+| Linux x64 GNU 常驻机器人 | 使用同一压缩包中的 `./pigeonchat -nogui --pair`，按[使用指南](docs/bot-mcp.md)在桌面端确认 |
 
 ### 加入已有服务器
 
@@ -68,7 +71,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 - **开启聊天与文件**。新服务器启用文字频道「大厅」和语音频道。语音频道文字、私聊、历史搜索、留言和文件传输默认关闭。在「消息与频道」启用需要的功能，再到「文件传输」选择允许的附件类型、大小和带宽。
 - **让队友接入**。上面的命令只监听本机。跨设备访问时，把 `--bind` 改为可达的网卡地址或 `0.0.0.0:32579`，按需配置防火墙及端口转发。默认 QUIC 模式使用 **UDP 32579** 承载语音与控制，**TCP 32579** 优先传文件。服主也可切换为仅使用 TCP 的 WSS，单独关闭语音或要求新身份凭一次性邀请码加入。详见[传输与邀请](docs/server.md#传输与邀请)。
 
-正式版连接要求协议号和版本前两位一致。当前源码为协议 **v3**、**0.5.x** 系列。使用 `0.4.x` 或更早版本时请同步升级两端。详见 [0.5.0 服务端接口交接](docs/server-0.5.0-handoff.md)和 [0.4.0 传输约定](docs/server-0.4.0-handoff.md)。桌面端在「设置 → 软件更新」检查更新。服务器升级前请[备份数据与附件](docs/server.md#留存目录和备份)，再按[服务端升级与回退](docs/server-updates.md)操作。
+正式版连接要求协议号和版本前两位一致。当前为协议 **v3**、**0.6.x** 系列。详见 [0.6.0 服务端接口交接](docs/server-0.6.0-handoff.md)和 [0.4.0 传输约定](docs/server-0.4.0-handoff.md)。桌面端在「设置 → 软件更新」检查更新。服务器升级前请[备份数据与附件](docs/server.md#留存目录和备份)，再按[服务端升级与回退](docs/server-updates.md)操作。
 
 <details>
 <summary>查看常用服务端维护命令</summary>

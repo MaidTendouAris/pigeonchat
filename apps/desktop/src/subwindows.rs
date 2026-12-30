@@ -854,7 +854,10 @@ impl SubWindow {
                                             .truncate()
                                             .text_size(px(17.))
                                             .font_weight(FontWeight::BOLD)
-                                            .child(member.name.clone()),
+                                            .child(pigeon_protocol::bot::display_name(
+                                                &member.id,
+                                                &member.name,
+                                            )),
                                     )
                                     .child(badge(role_name(member.role), BLUE, BLUE_BG)),
                             )
@@ -1433,48 +1436,47 @@ impl SubWindow {
                     .child(perm(crate::i18n::tr("发言"), view.can_speak && !mute))
                     .child(perm(crate::i18n::tr("发送消息"), view.can_chat)),
             );
-        let occupants = card()
-            .gap_2()
-            .child(section_title(
-                IconName::UsersRound,
-                crate::i18n::tr("频道成员"),
-            ))
-            .children((!subscribed).then(|| {
-                secondary(crate::i18n::tr(
-                    "该频道已取消订阅，可在频道操作菜单中重新订阅。",
+        let occupants =
+            card()
+                .gap_2()
+                .child(section_title(
+                    IconName::UsersRound,
+                    crate::i18n::tr("频道成员"),
                 ))
-            }))
-            .children(
-                (subscribed && displayed.is_empty())
-                    .then(|| secondary(crate::i18n::tr("频道当前无人"))),
-            )
-            .children(displayed.into_iter().map(|member| {
-                let target = member.id.clone();
-                row()
-                    .gap_2()
-                    .child(ws.avatars.member(member, 26.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(member.name.clone()),
-                    )
-                    .child(secondary(role_name(member.role)))
-                    .child(
-                        win_action(
-                            SharedString::from(format!("room-info-{}", member.id)),
-                            crate::i18n::tr("查看"),
-                            Look::Ghost,
-                            cx,
-                            move |this, _, cx| {
-                                let target = target.clone();
-                                this.update_ws(cx, |ws, cx| ws.open_member_window(target, cx));
-                            },
+                .children((!subscribed).then(|| {
+                    secondary(crate::i18n::tr(
+                        "该频道已取消订阅，可在频道操作菜单中重新订阅。",
+                    ))
+                }))
+                .children(
+                    (subscribed && displayed.is_empty())
+                        .then(|| secondary(crate::i18n::tr("频道当前无人"))),
+                )
+                .children(displayed.into_iter().map(|member| {
+                    let target = member.id.clone();
+                    row()
+                        .gap_2()
+                        .child(ws.avatars.member(member, 26.))
+                        .child(
+                            div().flex_1().min_w_0().truncate().child(
+                                pigeon_protocol::bot::display_name(&member.id, &member.name),
+                            ),
                         )
-                        .small(),
-                    )
-            }));
+                        .child(secondary(role_name(member.role)))
+                        .child(
+                            win_action(
+                                SharedString::from(format!("room-info-{}", member.id)),
+                                crate::i18n::tr("查看"),
+                                Look::Ghost,
+                                cx,
+                                move |this, _, cx| {
+                                    let target = target.clone();
+                                    this.update_ws(cx, |ws, cx| ws.open_member_window(target, cx));
+                                },
+                            )
+                            .small(),
+                        )
+                }));
         self.sub_scroll("channel-info", cx)
             .child(summary)
             .child(permissions)
