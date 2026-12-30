@@ -48,7 +48,8 @@ def package():
     shutil.copy2(server, DIST / SERVERS[target])
     shutil.copy2(updater, DIST / SERVERS[target].replace("-server-", "-update-"))
     common = [server, updater, Path("LICENSE"), Path("docs/server-updates.md"),
-              Path("docs/r2.md"), Path("docs/release-key.pub"), Path("docs/bot-mcp.md")]
+              Path("docs/versioning.md"), Path("docs/r2.md"), Path("docs/release-key.pub"),
+              Path("docs/bot-mcp.md")]
     if win:
         desktop = native / "pigeon-desktop.exe"
         require(subprocess.check_output([desktop, "--version"], text=True).strip()

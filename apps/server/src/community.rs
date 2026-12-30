@@ -1860,6 +1860,7 @@ impl Community {
                 self.send_to(
                     actor,
                     ServerFrame::InviteInventory {
+                        request: bot::is_bot(actor).then_some(request),
                         inventory: self.store.invites(before)?,
                     },
                 );
@@ -1870,6 +1871,7 @@ impl Community {
                 self.send_to(
                     actor,
                     ServerFrame::InviteInventory {
+                        request: bot::is_bot(actor).then_some(request),
                         inventory: self.store.invites(None)?,
                     },
                 );
@@ -2421,10 +2423,11 @@ impl Community {
                         .values()
                         .filter(|s| self.readable(s.user.role, channel))
                     {
-                        if session
-                            .bot
-                            .as_ref()
-                            .is_some_and(|b| b.subscriptions.contains(&channel))
+                        if !bot::is_bot(&sender)
+                            && session
+                                .bot
+                                .as_ref()
+                                .is_some_and(|b| b.subscriptions.contains(&channel))
                         {
                             session.send(ServerFrame::Bot {
                                 notice: Box::new(bot::Notice::Recall {
@@ -2644,10 +2647,33 @@ impl Community {
                         .or_else(|| existing.and_then(|room| room.voice_kbps))
                         .unwrap_or(DEFAULT_VOICE_KBPS)
                 });
-                ensure!(
-                    existing.is_none_or(|c| c.text_only == text_only),
-                    "不能更改已有频道的语音或文字类型"
-                );
+                if let Some(old) = existing.filter(|c| c.text_only != text_only) {
+                    ensure!(
+                        !old.category
+                            && !category
+                            && old.lifetime == ChannelLifetime::Permanent
+                            && lifetime == ChannelLifetime::Permanent,
+                        "仅永久的非分组频道可转换类型"
+                    );
+                    ensure!(
+                        self.online
+                            .values()
+                            .all(|s| s.user.room != Some(old.id) && s.reading != Some(old.id)),
+                        "频道仍有成员正在使用，暂不能转换类型"
+                    );
+                    ensure!(
+                        !text_only || self.chat.text && !self.locks.contains_key(&old.id),
+                        "请先启用文字频道并移除频道密码"
+                    );
+                    ensure!(
+                        text_only
+                            || self
+                                .channels
+                                .values()
+                                .any(|c| c.text_only && c.id != old.id),
+                        "服务器至少需要保留一个文字频道作为入口"
+                    );
+                }
                 ensure!(
                     !text_only
                         || ((existing.is_some() || self.chat.text)
@@ -2707,7 +2733,10 @@ impl Community {
                     |room| room.position,
                 );
                 let rules_changed = existing.is_some_and(|old| {
-                    old.access != access || old.category != category || old.parent != parent
+                    old.access != access
+                        || old.category != category
+                        || old.parent != parent
+                        || old.text_only != text_only
                 });
                 let mut saved = Channel {
                     id: channel.unwrap_or_default(),
@@ -2882,12 +2911,15 @@ impl Community {
             }
             Command::ListBans => {
                 ensure!(role >= Role::Admin, "需要管理员权限");
-                self.send_to(
-                    actor,
-                    ServerFrame::Bans {
-                        bans: self.store.bans()?,
-                    },
-                );
+                let mut bans = self.store.bans()?;
+                if bot::is_bot(actor) {
+                    for ban in &mut bans {
+                        ban.id = bot::member_handle(actor, &ban.id);
+                    }
+                    self.notice(actor, bot::Notice::Bans { request, bans });
+                } else {
+                    self.send_to(actor, ServerFrame::Bans { bans });
+                }
             }
             Command::SetRole {
                 member,

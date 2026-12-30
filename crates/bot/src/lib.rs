@@ -148,6 +148,50 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+// Config::save replaces bot.json atomically, including from another CLI process.
+// Check the file identity on authorization, but don't parse/read it per PCM frame.
+#[derive(PartialEq, Eq)]
+struct ConfigStamp {
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+impl ConfigStamp {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+            size: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+        })
+    }
+}
+#[derive(Default)]
+struct ConfigCache(Mutex<Option<(ConfigStamp, Arc<Config>)>>);
+impl ConfigCache {
+    fn get(&self, dir: &Path) -> Result<Arc<Config>> {
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let path = dir.join("bot.json");
+        let stamp = ConfigStamp::read(&path)?;
+        if let Some((old, cfg)) = &*cached
+            && *old == stamp
+        {
+            return Ok(cfg.clone());
+        }
+        let config = Arc::new(Config::load(dir)?);
+        ensure!(
+            ConfigStamp::read(&path)? == stamp,
+            "configuration changed, retry"
+        );
+        *cached = Some((stamp, config.clone()));
+        Ok(config)
+    }
+}
+
 struct Subscription {
     id: Uuid,
     channels: Vec<i64>,
@@ -174,13 +218,18 @@ struct Live {
     subscriptions: HashMap<String, Subscription>,
     transfers: Option<Transfers>,
     progress: HashMap<Uuid, (String, Value)>,
-    cards: HashMap<Uuid, Card>,
+    progress_order: VecDeque<Uuid>,
+    cards: HashMap<String, Vec<Card>>,
+    published: VecDeque<i64>,
     last_agent: HashMap<String, u64>,
     taken: u64,
     audio: voice::Audio,
     reconnects: u64,
     peak: usize,
     rates: HashMap<String, (Instant, u32)>,
+}
+fn transfer_finished(v: &Value) -> bool {
+    v["ended"] == true || v["failed"] == true || v["saved"] == true
 }
 impl Live {
     fn needs_check(&self) -> bool {
@@ -192,7 +241,25 @@ impl Live {
         self.generation = Uuid::new_v4();
         self.cards.clear();
         self.progress.clear();
+        self.progress_order.clear();
         self.audio.clear();
+    }
+    // Evict the oldest completed transfer. Never evict a live cancel handle.
+    fn reserve_transfer(&mut self) -> Result<()> {
+        if self.progress.len() >= 128 {
+            let i = self
+                .progress_order
+                .iter()
+                .position(|id| {
+                    self.progress
+                        .get(id)
+                        .is_some_and(|(_, v)| transfer_finished(v))
+                })
+                .context("too many active transfers")?;
+            let id = self.progress_order.remove(i).unwrap();
+            self.progress.remove(&id);
+        }
+        Ok(())
     }
     fn push(&mut self, kind: &str, channel: Option<i64>, cap: u32, mut value: Value) {
         self.seq += 1;
@@ -223,16 +290,26 @@ impl Live {
             let channel = |s: &Snapshot| {
                 s.channels
                     .iter()
-                    .map(|v| (v.channel.id, (&v.channel.name, v.can_join, v.can_chat)))
-                    .map(|(k, (n, j, c))| (k, (n.clone(), j, c)))
+                    .map(|v| {
+                        (
+                            v.channel.id,
+                            (
+                                v.channel.name.clone(),
+                                v.can_join,
+                                v.can_chat,
+                                v.channel.text_only,
+                                v.can_speak,
+                            ),
+                        )
+                    })
                     .collect::<HashMap<_, _>>()
             };
             let prev = channel(&old);
             let next = channel(&new);
-            if prev
-                .iter()
-                .any(|(k, (_, j, c))| next.get(k).is_none_or(|(_, nj, nc)| j != nj || c != nc))
-                || old.chat.revision != new.chat.revision
+            if prev.iter().any(|(k, (_, j, c, t, sp))| {
+                next.get(k)
+                    .is_none_or(|(_, nj, nc, nt, nsp)| j != nj || c != nc || t != nt || sp != nsp)
+            }) || old.chat.revision != new.chat.revision
             {
                 self.reset();
                 self.push("permissions.changed", None, 0, json!({}));
@@ -323,8 +400,18 @@ impl Live {
                     }
                     self.push(event,Some(m.channel),if event=="message.mentioned"{0}else{FEED},json!({"message_id":m.id,"text":m.text,"sender":{"id":m.sender,"name":m.name,"bot":false}}));
                 }
+                // Older 0.6 servers also echo recalls of posts we just published.
+                Notice::Published { id, .. } => {
+                    if self.published.len() >= 512 {
+                        self.published.pop_front();
+                    }
+                    self.published.push_back(*id);
+                }
                 Notice::Recall { channel, id } => {
                     self.forget(*id);
+                    if self.published.contains(id) {
+                        return;
+                    }
                     self.push(
                         "message.recalled",
                         Some(*channel),
@@ -336,12 +423,6 @@ impl Live {
             },
             ServerFrame::Snapshot { state } => self.snapshot(state.clone()),
             ServerFrame::Files { event } => match event.as_ref() {
-                FileEvent::Page { cards, .. } => {
-                    self.cards.clear();
-                    for c in cards {
-                        self.cards.insert(c.file.id, c.clone());
-                    }
-                }
                 FileEvent::Published(c) => self.push(
                     "attachment.created",
                     c.file.target.room(),
@@ -385,6 +466,7 @@ struct Shared {
     dir: PathBuf,
     port: u16,
     probe: Option<String>,
+    config: ConfigCache,
     live: Mutex<Live>,
     link: Link,
     frames: broadcast::Sender<Arc<ServerFrame>>,
@@ -515,6 +597,7 @@ pub async fn run_with_password(
         dir,
         port: config.port,
         probe,
+        config: Default::default(),
         live: Default::default(),
         gate: Default::default(),
         frames: broadcast::channel(64).0,
@@ -534,13 +617,14 @@ pub async fn run_with_password(
          _=&mut media,if media_open=>media_open=false,
          _=sweep.tick()=>{
            if shared.read().needs_check(){
-             let config=Config::load(&shared.dir)?;
-             let valid=|key:&String|config.agents.iter().any(|a|&a.digest==key);
+             let config=shared.config.get(&shared.dir);
+             let valid=|key:&String|config.as_ref().is_ok_and(|cfg|cfg.agents.iter().any(|a|&a.digest==key));
              let (removed,input)={
                  let mut l=shared.read();
                  let n=l.subscriptions.len();
                  l.subscriptions.retain(|k,_|valid(k));
                  l.rates.retain(|k,_|valid(k));
+                 l.cards.retain(|k,_|valid(k));
                  l.last_agent.retain(|k,t|valid(k)&&now().saturating_sub(*t)<120);
                  let input=l.audio.expire(&valid);
                  (n!=l.subscriptions.len(),input)
@@ -582,6 +666,41 @@ pub async fn run_with_password(
 mod tests {
     use super::*;
     #[test]
+    fn legacy_server_recall_echo_is_suppressed() {
+        let mut live = Live::default();
+        for notice in [
+            Notice::Published {
+                request: Uuid::new_v4(),
+                id: 22,
+            },
+            Notice::Recall { channel: 1, id: 22 },
+            Notice::Recall { channel: 1, id: 23 },
+        ] {
+            live.handle(&ServerFrame::Bot {
+                notice: Box::new(notice),
+            });
+        }
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].value["message_id"], 23);
+    }
+    #[test]
+    fn transfer_limit_preserves_live_handles_and_evicts_oldest_finished() {
+        let mut live = Live::default();
+        for n in 1..=128 {
+            let id = Uuid::from_u128(n);
+            live.progress_order.push_back(id);
+            live.progress.insert(id, ("agent".into(), json!({})));
+        }
+        assert!(live.reserve_transfer().is_err());
+        for n in [45, 3] {
+            live.progress.get_mut(&Uuid::from_u128(n)).unwrap().1["ended"] = json!(true);
+        }
+        live.reserve_transfer().unwrap();
+        assert_eq!(live.progress.len(), 127);
+        assert!(!live.progress.contains_key(&Uuid::from_u128(3)));
+        assert_eq!(live.progress_order[0], Uuid::from_u128(1));
+    }
+    #[test]
     fn bounded_events_forget_recalls_and_invalidate_cursors() {
         let mut live = Live::default();
         live.reset();
@@ -620,6 +739,9 @@ mod tests {
             .issue("one", ALL, vec![2], vec!["get_self".into()])
             .unwrap();
         c.save(root.path()).unwrap();
+        let cache = ConfigCache::default();
+        let first = cache.get(root.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.get(root.path()).unwrap()));
         assert_eq!(tools::list(&c.agents[0]).len(), 1);
         for name in ["Codex", "Claude Code", "Generic"] {
             assert!(!c.template(name).contains(&token));
@@ -632,5 +754,11 @@ mod tests {
         c.issue("one", CHAT, vec![], vec![]).unwrap();
         assert_eq!(c.agents.len(), 1);
         assert_ne!(c.agents[0].digest, digest(&token));
+        c.save(root.path()).unwrap();
+        let next = cache.get(root.path()).unwrap();
+        assert_eq!(next.agents, c.agents);
+        assert!(!Arc::ptr_eq(&first, &next));
+        fs::remove_file(root.path().join("bot.json")).unwrap();
+        assert!(cache.get(root.path()).is_err());
     }
 }

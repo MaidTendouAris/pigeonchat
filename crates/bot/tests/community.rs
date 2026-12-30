@@ -30,6 +30,96 @@ struct Api {
     key: String,
 }
 impl Api {
+    async fn approved(
+        &self,
+        owner: &mut Peer,
+        name: &str,
+        args: Value,
+        expected: &str,
+    ) -> Result<Value> {
+        let review = async {
+            loop {
+                if let ServerFrame::Bot { notice } = owner.receive().await?
+                    && let Notice::Approval { id, summary } = *notice
+                {
+                    ensure!(summary.contains(expected), "wrong request {summary}");
+                    command(owner, Request::Review { id, approve: true }).await?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        };
+        let (result, _) = tokio::try_join!(self.call(name, args), async {
+            tokio::time::timeout(Duration::from_secs(8), review).await?
+        })?;
+        Ok(result)
+    }
+    async fn check_validation(&self, c: i64) -> Result<()> {
+        for (tool, args, msg) in [
+            ("list_channels", json!({"offset":-1}), "offset"),
+            ("get_self", json!({"foo":"bar"}), "unexpected argument"),
+            ("get_self", json!([]), "object"),
+            (
+                "subscribe_events",
+                json!({"events":["totally.fake.event"]}),
+                "invalid events",
+            ),
+            ("wait_for_events", json!({"timeout_ms":-1}), "timeout_ms"),
+            (
+                "set_member_role",
+                json!({"member_id":"any","role":"owner"}),
+                "guest, member, admin",
+            ),
+            (
+                "send_image",
+                json!({"channel_id":c,"filename":"test.txt"}),
+                "expected image",
+            ),
+            (
+                "list_attachments",
+                json!({"channel_id":c,"before":123}),
+                "before_id",
+            ),
+            (
+                "remove_reaction",
+                json!({"channel_id":c,"message_id":999999}),
+                "消息已撤回或已过期",
+            ),
+            ("join_voice", json!({"channel_id":c}), "不是语音频道"),
+        ] {
+            let err = tokio::time::timeout(Duration::from_secs(2), self.call(tool, args))
+                .await?
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(msg), "{err}");
+            if tool == "set_member_role" {
+                assert!(!err.contains("owner"));
+            }
+        }
+        for (body, code) in [
+            ("{", -32700),
+            (
+                r#"{"jsonrpc":"2.0","method":"tools/call","id":7,"params":{}}"#,
+                -32602,
+            ),
+            (r#"{"jsonrpc":"1.0","method":"tools/list","id":7}"#, -32600),
+        ] {
+            let result = self
+                .client
+                .post(&self.url)
+                .bearer_auth(&self.key)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await?;
+            assert_eq!(result.status(), 400);
+            let json: Value = serde_json::from_slice(&result.bytes().await?)?;
+            assert_eq!(json["error"]["code"], code);
+            if code == -32602 {
+                assert_eq!(json["id"], 7);
+            }
+        }
+        Ok(())
+    }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let resp = self
             .client
@@ -144,6 +234,7 @@ async fn community() -> Result<()> {
         directory: None,
     };
     let key = config.issue("test", ALL, vec![], vec![])?;
+    let second = config.issue("second", ALL, vec![], vec![])?;
     let limited = config.issue("mentions", REPLY, vec![c], vec![])?;
     config.save(work.path())?;
     let code = pigeon_bot::cli::pair_code();
@@ -204,7 +295,33 @@ async fn community() -> Result<()> {
         bail!("early exit {:?}", runtime.await?)
     }
     let tools = api.rpc("tools/list", json!({})).await?;
-    ensure!(tools["tools"].as_array().unwrap().len() == 58, "tool count");
+    ensure!(tools["tools"].as_array().unwrap().len() == 59, "tool count");
+    let second = Api {
+        client: api.client.clone(),
+        url: api.url.clone(),
+        key: second,
+    };
+    second
+        .call("subscribe_events", json!({"events":["message.recalled"]}))
+        .await?;
+    second.check_validation(c).await?;
+    let channels = api.call("list_channels", json!({})).await?;
+    for room in channels["items"].as_array().unwrap() {
+        let ch = room["id"].as_i64().unwrap();
+        assert_eq!(room["chat"], ch == c);
+        assert_eq!(room["reply"], ch == c);
+        assert_eq!(room["join"], ch == voice);
+        let perms = api
+            .call("get_permissions", json!({"channel_id":ch}))
+            .await?;
+        assert_eq!(&perms["items"][0], room);
+        assert_eq!(
+            api.call("get_voice_members", json!({"channel_id":ch}))
+                .await?["items"],
+            json!([])
+        );
+    }
+    ensure!(limited.call("list_bans", json!({})).await.is_err());
     assert!(
         limited
             .call("get_messages", json!({"channel_id":c}))
@@ -283,7 +400,7 @@ async fn community() -> Result<()> {
         "bad history"
     );
     assert!(!history.to_string().contains(&user.fingerprint()));
-    eprintln!("paired, tools=58, mention and reply dedup OK");
+    eprintln!("paired, tools=59, mention and reply dedup OK");
     if std::env::var_os("PC_CODEX_TEST").is_some() {
         let mut child = std::process::Command::new("python")
             .arg("../../scripts/test-bot-codex.py")
@@ -347,29 +464,36 @@ async fn community() -> Result<()> {
         found["messages"].as_array().is_some_and(|p| !p.is_empty()),
         "empty search"
     );
-    let review = async {
-        loop {
-            if let ServerFrame::Bot { notice } = owner.receive().await?
-                && let Notice::Approval { id, summary } = *notice
-            {
-                ensure!(summary.contains("Pin"), "wrong request {summary}");
-                command(&mut owner, Request::Review { id, approve: true }).await?;
-                break Ok::<_, anyhow::Error>(());
-            }
-        }
-    };
-    let (outcome, approved) = tokio::join!(
-        api.call("pin_message", json!({"channel_id":c,"message_id":mid})),
-        tokio::time::timeout(Duration::from_secs(8), review)
-    );
-    outcome?;
-    approved??;
+    api.approved(
+        &mut owner,
+        "pin_message",
+        json!({"channel_id":c,"message_id":mid}),
+        "Pin",
+    )
+    .await?;
     let pins = api
         .call("get_pinned_messages", json!({"channel_id":c}))
         .await?;
     ensure!(pins["messages"][0]["id"] == mid);
     api.call("recall_message", json!({"channel_id":c,"message_id":post}))
         .await?;
+    assert_eq!(
+        second.call("get_events", json!({})).await?["events"],
+        json!([])
+    );
+    command(
+        &mut owner,
+        Command::RecallMessage {
+            channel: c,
+            message_id: mid,
+        },
+    )
+    .await?;
+    let recall = second
+        .call("wait_for_events", json!({"timeout_ms":2000}))
+        .await?;
+    assert_eq!(recall["events"][0]["message_id"], mid);
+    assert_eq!(recall["events"].as_array().unwrap().len(), 1);
     eprintln!("edit, reactions, search, human approval, pins and recall OK");
     let exchange = work.path().join("exchange");
     std::fs::create_dir_all(&exchange)?;
@@ -397,6 +521,36 @@ async fn community() -> Result<()> {
         page["cards"][0]["file"]["id"] == upload["file_id"],
         "missing upload {page}"
     );
+    let (files, invites, search) = tokio::try_join!(
+        second.call(
+            "list_attachments",
+            json!({"channel_id":c,"before":1,"before_id":upload["file_id"]})
+        ),
+        api.call("list_invites", json!({})),
+        second.call(
+            "search_messages",
+            json!({"channel_id":c,"query":"plain text"})
+        )
+    )?;
+    assert_eq!(files["cards"], json!([]));
+    assert!(invites["items"].is_array());
+    assert!(
+        search["messages"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("plain text")
+    );
+    let info = json!({"channel_id":c,"file_id":upload["file_id"]});
+    ensure!(
+        second
+            .call("get_attachment_info", info.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        api.call("get_attachment_info", info).await?["file"]["id"],
+        upload["file_id"]
+    );
     api.call(
         "download_attachment",
         json!({"channel_id":c,"file_id":upload["file_id"],"filename":"received.txt"}),
@@ -420,6 +574,31 @@ async fn community() -> Result<()> {
     eprintln!("attachment upload, download and directory confinement OK");
     api.call("join_voice", json!({"channel_id":voice})).await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
+    let members = api
+        .call("get_voice_members", json!({"channel_id":voice}))
+        .await?;
+    assert_eq!(members["items"].as_array().unwrap().len(), 1);
+    assert_eq!(members["items"][0]["id"], id);
+    let mut wav =
+        b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data"
+            .to_vec();
+    wav[4..8].copy_from_slice(&192036u32.to_le_bytes());
+    wav.extend_from_slice(&192000u32.to_le_bytes());
+    wav.resize(192044, 0);
+    std::fs::write(exchange.join("clip.wav"), wav)?;
+    let playing = api
+        .call("play_audio", json!({"filename":"clip.wav"}))
+        .await?;
+    let res = api
+        .client
+        .post(api.url.replace("/mcp", "/audio"))
+        .bearer_auth(&api.key)
+        .header("x-pigeon-stream", playing["stream_id"].as_str().unwrap())
+        .body(vec![0u8; 1920])
+        .send()
+        .await?;
+    assert_eq!(res.status(), 409);
+    api.call("stop_audio", json!({})).await?;
     let stream = api.call("open_audio_output", json!({})).await?;
     let pcm = api
         .client
@@ -497,6 +676,52 @@ async fn community() -> Result<()> {
         read().await?.status().is_client_error(),
         "old audio handle survived leave"
     );
+    let banned = Identity::generate()?;
+    let (_guest, _) = Peer::connect(&addr, "guest", &banned, Some(&pin)).await?;
+    command(
+        &mut owner,
+        Command::Ban {
+            member: banned.fingerprint(),
+            reason: "test".into(),
+        },
+    )
+    .await?;
+    let bans = api.call("list_bans", json!({})).await?;
+    let handle = bans["items"][0]["member_id"]
+        .as_str()
+        .context("missing ban")?;
+    assert_eq!(handle, member_handle(id, &banned.fingerprint()));
+    assert!(!bans.to_string().contains(&banned.fingerprint()));
+    api.approved(
+        &mut owner,
+        "unban_member",
+        json!({"member_id":handle}),
+        handle,
+    )
+    .await?;
+    assert_eq!(api.call("list_bans", json!({})).await?["items"], json!([]));
+    let busy = api
+        .approved(
+            &mut owner,
+            "update_channel",
+            json!({"channel_id":voice,"text_only":true}),
+            "text_only",
+        )
+        .await
+        .unwrap_err();
+    assert!(busy.to_string().contains("仍有成员正在使用"));
+    command(&mut owner, Command::LeaveVoice).await?;
+    for text_only in [true, false] {
+        api.approved(
+            &mut owner,
+            "update_channel",
+            json!({"channel_id":voice,"text_only":text_only}),
+            "text_only",
+        )
+        .await?;
+        let room = api.call("get_channel", json!({"channel_id":voice})).await?;
+        assert_eq!(room["items"][0]["text"], text_only);
+    }
     command(
         &mut owner,
         Request::Update(Grant {

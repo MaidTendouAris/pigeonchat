@@ -88,6 +88,7 @@ pub struct NotificationPreferences {
     pub peer_server_joined: bool,
     pub peer_server_left: bool,
     pub channel_joined: bool,
+    pub channel_switched: bool,
     pub channel_left: bool,
     pub peer_channel_joined: bool,
     pub peer_channel_left: bool,
@@ -114,6 +115,7 @@ impl Default for NotificationPreferences {
             peer_server_joined: false,
             peer_server_left: false,
             channel_joined: true,
+            channel_switched: true,
             channel_left: true,
             peer_channel_joined: true,
             peer_channel_left: true,
@@ -150,6 +152,7 @@ impl<'de> Deserialize<'de> for NotificationPreferences {
             peer_server_joined: Option<bool>,
             peer_server_left: Option<bool>,
             channel_joined: Option<bool>,
+            channel_switched: Option<bool>,
             channel_left: Option<bool>,
             peer_channel_joined: Option<bool>,
             peer_channel_left: Option<bool>,
@@ -189,6 +192,16 @@ impl<'de> Deserialize<'de> for NotificationPreferences {
                 .channel_joined
                 .or(raw.own_channel)
                 .unwrap_or(defaults.channel_joined),
+            channel_switched: raw
+                .channel_switched
+                .or(raw.own_channel)
+                .or(match (raw.channel_joined, raw.channel_left) {
+                    (Some(j), Some(l)) => Some(j || l),
+                    (Some(j), None) => Some(j),
+                    (None, Some(l)) => Some(l),
+                    (None, None) => None,
+                })
+                .unwrap_or(defaults.channel_switched),
             channel_left: raw
                 .channel_left
                 .or(raw.own_channel)
@@ -862,6 +875,7 @@ mod tests {
         assert!(!profile.preferences.notifications.peer_server_joined);
         assert!(!profile.preferences.notifications.peer_server_left);
         assert!(profile.preferences.notifications.channel_joined);
+        assert!(profile.preferences.notifications.channel_switched);
         assert!(profile.preferences.notifications.channel_left);
         assert!(profile.preferences.notifications.peer_channel_joined);
         assert!(profile.preferences.notifications.peer_channel_left);
@@ -924,7 +938,7 @@ mod tests {
         assert_eq!(n.volume, 100);
         assert!(!n.server_joined && !n.server_left);
         assert!(n.peer_server_joined && n.peer_server_left);
-        assert!(!n.channel_joined && n.channel_left);
+        assert!(!n.channel_joined && !n.channel_switched && n.channel_left);
         assert!(!n.peer_channel_joined && !n.peer_channel_left);
         assert!(!n.mic_off && !n.mic_on);
         assert_eq!(
@@ -943,6 +957,12 @@ mod tests {
             reloaded.preferences.notifications,
             profile.preferences.notifications
         );
+        let muted_v061: NotificationPreferences =
+            serde_json::from_str(r#"{"channel_joined":false,"channel_left":false}"#)?;
+        assert!(!muted_v061.channel_switched);
+        let partial_v061: NotificationPreferences =
+            serde_json::from_str(r#"{"channel_joined":true,"channel_left":false}"#)?;
+        assert!(partial_v061.channel_switched);
         Ok(())
     }
 

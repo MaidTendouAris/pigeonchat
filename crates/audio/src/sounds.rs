@@ -11,6 +11,7 @@ pub enum Sound {
     PeerServerJoined,
     PeerServerLeft,
     ChannelJoined,
+    ChannelSwitched,
     ChannelLeft,
     PeerChannelJoined,
     PeerChannelLeft,
@@ -66,7 +67,7 @@ const fn note(midi: u8, start_ms: u16, length_ms: u16, velocity: u8) -> MidiNote
 }
 
 impl Sound {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ServerJoined,
@@ -74,6 +75,7 @@ impl Sound {
         Self::PeerServerJoined,
         Self::PeerServerLeft,
         Self::ChannelJoined,
+        Self::ChannelSwitched,
         Self::ChannelLeft,
         Self::PeerChannelJoined,
         Self::PeerChannelLeft,
@@ -96,6 +98,7 @@ impl Sound {
             Self::PeerServerJoined => "peer_server_joined",
             Self::PeerServerLeft => "peer_server_left",
             Self::ChannelJoined => "channel_joined",
+            Self::ChannelSwitched => "channel_switched",
             Self::ChannelLeft => "channel_left",
             Self::PeerChannelJoined => "peer_channel_joined",
             Self::PeerChannelLeft => "peer_channel_left",
@@ -123,19 +126,20 @@ impl Sound {
             Self::PeerServerJoined => 2,
             Self::PeerServerLeft => 3,
             Self::ChannelJoined => 4,
-            Self::ChannelLeft => 5,
-            Self::PeerChannelJoined => 6,
-            Self::PeerChannelLeft => 7,
-            Self::Poke => 8,
-            Self::Direct => 9,
-            Self::Mention => 10,
-            Self::ChannelMessage => 11,
-            Self::VoiceRequest => 12,
-            Self::Whisper => 13,
-            Self::MicOff => 14,
-            Self::MicOn => 15,
-            Self::Announcement => 16,
-            Self::OutputTest => 17,
+            Self::ChannelSwitched => 5,
+            Self::ChannelLeft => 6,
+            Self::PeerChannelJoined => 7,
+            Self::PeerChannelLeft => 8,
+            Self::Poke => 9,
+            Self::Direct => 10,
+            Self::Mention => 11,
+            Self::ChannelMessage => 12,
+            Self::VoiceRequest => 13,
+            Self::Whisper => 14,
+            Self::MicOff => 15,
+            Self::MicOn => 16,
+            Self::Announcement => 17,
+            Self::OutputTest => 18,
         }
     }
 
@@ -213,6 +217,20 @@ impl Sound {
                         note(76, 0, 150, 88),   // E5
                         note(81, 60, 200, 106), // A5
                         note(69, 60, 155, 40),  // A4 body
+                    ]
+                },
+            },
+            Self::ChannelSwitched => CueScore {
+                instrument: Instrument::Marimba,
+                target_peak: 0.200,
+                room_mix: 0.10,
+                tail_ms: 22,
+                notes: const {
+                    &[
+                        note(76, 0, 95, 84),    // E5 quick step-off
+                        note(74, 46, 95, 82),   // D5 brief dip
+                        note(81, 96, 195, 104), // A5 crisp arrival
+                        note(74, 96, 150, 38),  // D5 open-fifth body
                     ]
                 },
             },
@@ -1117,12 +1135,13 @@ impl SoundPlayer {
 mod tests {
     use super::*;
 
-    const EVENT_SOUNDS: [Sound; 17] = [
+    const EVENT_SOUNDS: [Sound; 18] = [
         Sound::ServerJoined,
         Sound::ServerLeft,
         Sound::PeerServerJoined,
         Sound::PeerServerLeft,
         Sound::ChannelJoined,
+        Sound::ChannelSwitched,
         Sound::ChannelLeft,
         Sound::PeerChannelJoined,
         Sound::PeerChannelLeft,
@@ -1143,19 +1162,20 @@ mod tests {
         (Sound::PeerServerJoined, "03-peer-server-joined"),
         (Sound::PeerServerLeft, "04-peer-server-left"),
         (Sound::ChannelJoined, "05-channel-joined"),
-        (Sound::ChannelLeft, "06-channel-left"),
-        (Sound::PeerChannelJoined, "07-peer-channel-joined"),
-        (Sound::PeerChannelLeft, "08-peer-channel-left"),
-        (Sound::Poke, "09-poke"),
-        (Sound::Direct, "10-direct"),
-        (Sound::Mention, "11-mention"),
-        (Sound::ChannelMessage, "12-channel-message"),
-        (Sound::VoiceRequest, "13-voice-request"),
-        (Sound::Whisper, "14-whisper"),
-        (Sound::MicOff, "15-mic-off"),
-        (Sound::MicOn, "16-mic-on"),
-        (Sound::Announcement, "17-announcement"),
-        (Sound::OutputTest, "18-output-test"),
+        (Sound::ChannelSwitched, "06-channel-switched"),
+        (Sound::ChannelLeft, "07-channel-left"),
+        (Sound::PeerChannelJoined, "08-peer-channel-joined"),
+        (Sound::PeerChannelLeft, "09-peer-channel-left"),
+        (Sound::Poke, "10-poke"),
+        (Sound::Direct, "11-direct"),
+        (Sound::Mention, "12-mention"),
+        (Sound::ChannelMessage, "13-channel-message"),
+        (Sound::VoiceRequest, "14-voice-request"),
+        (Sound::Whisper, "15-whisper"),
+        (Sound::MicOff, "16-mic-off"),
+        (Sound::MicOn, "17-mic-on"),
+        (Sound::Announcement, "18-announcement"),
+        (Sound::OutputTest, "19-output-test"),
     ];
 
     impl Instrument {

@@ -941,13 +941,9 @@ async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
     ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(conf)?,
     )));
-    for hello in [
-        serde_json::json!({"type":"hello","version":VERSION}),
-        serde_json::json!({"type":"hello","version":VERSION-1,"app_version":APP_VERSION}),
-        serde_json::json!({"type":"hello","version":VERSION,"app_version":"999.0.0"}),
-        serde_json::json!({"type":"hello","version":VERSION,"app_version":"0.999.0"}),
-        serde_json::json!({"type":"hello","version":VERSION,"app_version":format!("{APP_VERSION}-rc.1")}),
-    ] {
+    for protocol in [VERSION - 1, VERSION + 1] {
+        let hello =
+            serde_json::json!({"type":"hello","version":protocol,"app_version":APP_VERSION});
         let rejected = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
         let (mut out, _input) = rejected.open_bi().await?;
         send(&mut out, &hello).await?;
@@ -956,16 +952,31 @@ async fn version_gate_and_minimal_hello_with_closed_streams() -> Result<()> {
             bail!("missing rejection")
         };
         assert_eq!(close.error_code, 3u8.into());
-        assert!(String::from_utf8_lossy(&close.reason).contains(APP_VERSION));
+        let message = String::from_utf8_lossy(&close.reason);
+        assert!(message.contains(&format!("服务端需要协议 v{VERSION}")));
+        assert!(message.contains(&format!("客户端使用协议 v{protocol}")));
     }
-    // Clients with a different patch version in the same MAJOR.MINOR series must be accepted.
-    let (maj, min, patch) = pigeon_protocol::parse_stable_release(APP_VERSION).unwrap();
-    let patch_compat_version = format!("{maj}.{min}.{}", patch + 5);
+    // A minimal Hello, a future major release and a prerelease all use the same protocol.
+    for hello in [
+        serde_json::json!({"type":"hello","version":VERSION}),
+        serde_json::json!({"type":"hello","version":VERSION,"app_version":"999.0.0"}),
+        serde_json::json!({"type":"hello","version":VERSION,"app_version":"0.999.0-rc.1+dev"}),
+    ] {
+        let conn = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
+        let (mut out, mut input) = conn.open_bi().await?;
+        send(&mut out, &hello).await?;
+        let ServerFrame::Challenge { server, .. } = receive(&mut input).await? else {
+            bail!("missing challenge")
+        };
+        assert_eq!(server, Some(ServerBuild::local()));
+        conn.close(0u8.into(), b"done");
+    }
+    // Exercise authentication and basic channel operations across release series.
     let c = ep.connect(s.local_addr()?, "pigeonchat.local")?.await?;
     let (mut out, mut input) = c.open_bi().await?;
     send(
         &mut out,
-        &serde_json::json!({"type":"hello","version":VERSION,"app_version":patch_compat_version}),
+        &serde_json::json!({"type":"hello","version":VERSION,"app_version":"0.5.1"}),
     )
     .await?;
     let ServerFrame::Challenge { nonce, server } = receive(&mut input).await? else {

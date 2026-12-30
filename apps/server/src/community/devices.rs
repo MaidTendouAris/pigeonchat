@@ -489,6 +489,9 @@ impl Community {
         Ok(())
     }
     pub(super) fn notify_post(&self, m: &Message, kind: &str, mentions: &[String]) {
+        if is_bot(&m.sender) {
+            return;
+        }
         for (owner, binding) in &self.bots.bindings {
             let Some(s) = self.online.get(&binding.id) else {
                 continue;
@@ -611,7 +614,7 @@ impl Community {
                         _ => false,
                     }
             }
-            ListInvites { .. } => admin,
+            ListInvites { .. } | ListBans => admin,
             other => {
                 review = true;
                 admin

@@ -2,6 +2,21 @@ use super::*;
 use bytes::Bytes;
 use opus::{Application, Channels, Decoder, Encoder};
 const SAMPLES: usize = 960;
+const MAX_FRAMES: usize = 12;
+#[derive(Debug)]
+pub(super) enum Busy {
+    Playback,
+    Queue,
+}
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Playback => "play_audio in progress",
+            Self::Queue => "PCM queue full",
+        })
+    }
+}
+impl std::error::Error for Busy {}
 pub(super) struct Stream {
     key: String,
     id: String,
@@ -18,7 +33,7 @@ impl Stream {
         }
     }
     fn push(&mut self, speaker: u64, data: Bytes) {
-        if self.frames.len() >= 12 {
+        if self.frames.len() >= MAX_FRAMES {
             self.frames.pop_front();
         }
         self.frames.push_back((speaker, data));
@@ -190,7 +205,7 @@ impl Shared {
             return Ok(json!({"stopped":true}));
         }
         let stream = Stream::new(a);
-        let id = stream.id.clone();
+        let mut id = stream.id.clone();
         if input {
             audio.input = Some(stream)
         } else {
@@ -198,7 +213,14 @@ impl Shared {
                 audio.output.as_ref().is_none_or(|o| o.key == a.digest),
                 "output busy"
             );
-            audio.output = Some(stream);
+            ensure!(audio.file.is_empty(), Busy::Playback);
+            if let Some(output) = &mut audio.output {
+                ensure!(output.frames.is_empty(), Busy::Queue);
+                id.clone_from(&output.id);
+                output.last = Instant::now();
+            } else {
+                audio.output = Some(stream);
+            }
             audio.file = data.unwrap_or_default();
         }
         self.notify.send_modify(|v| *v += 1);
@@ -219,17 +241,20 @@ impl Shared {
         let same = |s: &&mut Stream| s.key == key && s.id == id;
         if let Some(stream) = l.audio.input.as_mut().filter(same) {
             tools::check(&a, "open_audio_input")?;
+            ensure!(data.is_empty(), "input requires an empty body");
             stream.last = Instant::now();
             return Ok(stream.frames.pop_front().unwrap_or_default());
         }
-        let stream = l
-            .audio
+        let audio = &mut l.audio;
+        let stream = audio
             .output
             .as_mut()
             .filter(same)
             .context("invalid stream")?;
         tools::check(&a, "open_audio_output")?;
         ensure!(data.len() == SAMPLES * 2, "need 1920 bytes");
+        ensure!(audio.file.is_empty(), Busy::Playback);
+        ensure!(stream.frames.len() < MAX_FRAMES, Busy::Queue);
         stream.last = Instant::now();
         stream.push(0, data);
         Ok((0, Bytes::new()))
@@ -248,7 +273,7 @@ pub(super) async fn pump(s: &Shared, mut rx: tokio::sync::mpsc::Receiver<Voice>)
             let mut l=s.read();
             if let Some(room)=l.state.as_ref().filter(|snap|snap.epoch==v.epoch).and_then(|snap|snap.room)
               && l.audio.capture(&v).unwrap_or_default(){
-               l.push("voice.speaking_started",Some(room),LISTEN,json!({"speaker":v.speaker}));
+               l.push("voice.speaking_started",Some(room),VOICE|LISTEN,json!({"speaker":v.speaker}));
                s.notify.send_modify(|v|*v+=1);
             }
          },
@@ -258,10 +283,10 @@ pub(super) async fn pump(s: &Shared, mut rx: tokio::sync::mpsc::Receiver<Voice>)
            if let Ok(Some(v))=l.audio.encode(epoch,kbps){let _=s.link.outgoing_audio.try_send(v);}
            if l.audio.file.is_empty()&&l.audio.output.as_ref().is_some_and(|x|x.last.elapsed().as_secs()>30){l.audio.output=None;l.audio.encoder=None;}
            if l.audio.input.as_ref().is_some_and(|x|x.last.elapsed().as_secs()>30){
-             l.audio.input=None;l.audio.decoders.clear();s.link.request(Uuid::new_v4(),Request::Listen(false).into());
+             l.audio.revoke_input();s.link.request(Uuid::new_v4(),Request::Listen(false).into());
            }
            let done=l.audio.speaking.iter().filter(|(_,t)|t.elapsed()>Duration::from_millis(350)).map(|(id,_)|*id).collect::<Vec<_>>();
-           for id in done{l.audio.speaking.remove(&id);l.push("voice.speaking_stopped",room,LISTEN,json!({"speaker":id}));s.notify.send_modify(|v|*v+=1);}
+           for id in done{l.audio.speaking.remove(&id);l.push("voice.speaking_stopped",room,VOICE|LISTEN,json!({"speaker":id}));s.notify.send_modify(|v|*v+=1);}
          }
         }
     }

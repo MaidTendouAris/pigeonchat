@@ -3312,6 +3312,7 @@ fn media_history_reaches_older_cached_pages_without_another_download(cx: &mut Te
                     })
                     .collect();
                 ws.file_event(FileEvent::Page {
+                    request: None,
                     room: Some(2),
                     cards,
                     first: page == 0,
@@ -4957,6 +4958,7 @@ fn channel_switch_preserves_image_layout_without_reflow(cx: &mut TestAppContext)
             ws.select_channel(2, w, cx);
             ws.text_ready = Some(2);
             ws.file_event(FileEvent::Page {
+                request: None,
                 room: Some(2),
                 cards: vec![Card {
                     file: Offer {
@@ -6831,6 +6833,7 @@ fn sound_pack_import_preview_fallback_and_reset(cx: &mut TestAppContext) {
             "sounds-peer-server-joined",
             "sounds-peer-server-left",
             "sounds-channel-joined",
+            "sounds-channel-switched",
             "sounds-channel-left",
             "sounds-peer-channel-joined",
             "sounds-peer-channel-left",
@@ -7009,10 +7012,26 @@ fn sound_pack_import_preview_fallback_and_reset(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn presence_and_mic_sound_routing_splits_self_and_peer_events(cx: &mut TestAppContext) {
-    use crate::workspace::{resolve_presence_sound, sound_enabled};
+    use crate::workspace::{resolve_presence_sound, resolve_room_transition_sound, sound_enabled};
     use pigeon_audio::Sound;
     use pigeon_client::NotificationPreferences;
     use pigeon_protocol::Presence;
+
+    assert_eq!(resolve_room_transition_sound(None, None), None);
+    assert_eq!(resolve_room_transition_sound(Some(1), Some(1)), None);
+    assert_eq!(
+        resolve_room_transition_sound(None, Some(1)),
+        Some(Sound::ChannelJoined)
+    );
+    assert_eq!(
+        resolve_room_transition_sound(Some(1), None),
+        Some(Sound::ChannelLeft)
+    );
+    // Switching directly between voice channels plays a single dedicated cue instead of left + joined.
+    assert_eq!(
+        resolve_room_transition_sound(Some(1), Some(2)),
+        Some(Sound::ChannelSwitched)
+    );
 
     let mut prefs = NotificationPreferences::default();
     assert_eq!(
@@ -7068,11 +7087,13 @@ fn presence_and_mic_sound_routing_splits_self_and_peer_events(cx: &mut TestAppCo
         w.render_frame(cx);
         w.click("dock-settings", cx);
         w.click(("settings-page", SettingsPage::Notifications as usize), cx);
+        w.click("sounds-channel-switched", cx);
         w.click("sounds-channel-left", cx);
         w.click("sounds-peer-channel-joined", cx);
         w.click("sounds-mic-off", cx);
         let ws = model.read(cx);
         assert!(ws.sound_enabled(Sound::ChannelJoined));
+        assert!(!ws.sound_enabled(Sound::ChannelSwitched));
         assert!(!ws.sound_enabled(Sound::ChannelLeft));
         assert!(!ws.sound_enabled(Sound::PeerChannelJoined));
         assert!(ws.sound_enabled(Sound::PeerChannelLeft));
@@ -7085,7 +7106,7 @@ fn presence_and_mic_sound_routing_splits_self_and_peer_events(cx: &mut TestAppCo
         .unwrap()
         .preferences
         .notifications;
-    assert!(saved.channel_joined && !saved.channel_left);
+    assert!(saved.channel_joined && !saved.channel_switched && !saved.channel_left);
     assert!(!saved.peer_channel_joined && saved.peer_channel_left);
     assert!(!saved.mic_off && saved.mic_on);
 }

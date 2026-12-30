@@ -486,9 +486,9 @@ async fn authenticate(
     let build = ServerBuild::local();
     ensure!(
         build.matches_client(version, &app_version),
-        "版本不匹配，请使用前两位版本匹配服务端 {} 的客户端（协议 v{}）或联系服主。",
-        build.release,
-        build.protocol
+        "协议版本不匹配。服务端需要协议 v{}，客户端使用协议 v{}。",
+        build.protocol,
+        version
     );
     ensure!(
         !matches!(connection,SessionConnection::Quic(q) if q.max_datagram_size().is_none()),
@@ -944,6 +944,8 @@ async fn serve_control(
                             )?;
                             Ok((
                                 ServerFrame::SearchResults {
+                                    request: pigeon_protocol::bot::is_bot(&actor)
+                                        .then_some(request),
                                     scope,
                                     channel,
                                     query,

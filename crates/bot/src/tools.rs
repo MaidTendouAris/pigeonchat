@@ -5,8 +5,8 @@ pub const TOOLS: &[(&str, u32, &str, &str)] = &[
     (
         "get_permissions",
         0,
-        "channel_id?",
-        "Effective channel permissions",
+        "channel_id? offset?",
+        "Effective channel permissions (join means voice, chat and reply mean text)",
     ),
     ("get_server_info", 0, "", "Community name and description"),
     ("get_server_notice", 0, "", "Current community announcement"),
@@ -163,7 +163,7 @@ pub const TOOLS: &[(&str, u32, &str, &str)] = &[
     (
         "update_channel",
         ADMIN,
-        "channel_id name? topic? capacity? parent?",
+        "channel_id name? topic? capacity? parent? text_only?",
         "Request a channel edit",
     ),
     (
@@ -198,7 +198,18 @@ pub const TOOLS: &[(&str, u32, &str, &str)] = &[
     ),
     ("kick_member", ADMIN, "member_id reason?", "Request removal"),
     ("ban_member", ADMIN, "member_id reason?", "Request ban"),
-    ("unban_member", ADMIN, "member_id", "Request unban"),
+    (
+        "list_bans",
+        ADMIN,
+        "offset?",
+        "List bans with opaque member handles",
+    ),
+    (
+        "unban_member",
+        ADMIN,
+        "member_id",
+        "Request unban using the handle from list_bans",
+    ),
     (
         "set_member_role",
         ADMIN,
@@ -215,11 +226,16 @@ pub const TOOLS: &[(&str, u32, &str, &str)] = &[
     ("revoke_invite", ADMIN, "invite_id", "Request revocation"),
     ("join_voice", VOICE, "channel_id", "Join a voice channel"),
     ("leave_voice", VOICE, "", "Leave voice"),
-    ("get_voice_members", VOICE, "channel_id", "Members in voice"),
+    (
+        "get_voice_members",
+        VOICE,
+        "channel_id offset?",
+        "Members in voice",
+    ),
     (
         "get_speaking_members",
         VOICE | LISTEN,
-        "",
+        "offset?",
         "Consenting active speakers",
     ),
     ("set_bot_muted", VOICE, "enabled", "Mute bot output"),
@@ -256,7 +272,7 @@ pub const TOOLS: &[(&str, u32, &str, &str)] = &[
     ),
 ];
 fn reviewed(n: &str) -> bool {
-    n != "list_invites"
+    !matches!(n, "list_invites" | "list_bans")
         && TOOLS
             .iter()
             .any(|(name, cap, _, _)| *name == n && cap & ADMIN != 0)
@@ -265,22 +281,155 @@ fn allowed(a: &Agent, cap: u32, name: &str) -> bool {
     (a.capabilities & cap == cap || cap == REPLY && a.capabilities & WRITE != 0)
         && (a.tools.is_empty() || a.tools.iter().any(|t| t == name))
 }
-pub(super) fn list(agent: &Agent) -> Vec<Value> {
-    TOOLS.iter().filter(|(n,c,_,_)|allowed(agent,*c,n)).map(|(n,_,args,desc)|{
-    let mut props=json!({});let mut required=Vec::new();
-    for arg in args.split_whitespace(){
-        let key=arg.trim_end_matches('?');
-        if key==arg{required.push(key);}
-        props[key]=match key{
-           "channels"=>json!({"type":"array","items":{"type":"integer"}}),
-           "mentions"|"events"=>json!({"type":"array","items":{"type":"string"}}),
-           "text_only"|"enabled"=>json!({"type":"boolean"}),
-           "channel_id"|"message_id"|"before"|"offset"|"parent"|"position"|"valid_minutes"|"count"|"timeout_ms"|"capacity"=>json!({"type":"integer"}),
-           _=>json!({"type":"string"})
-        };
+const EVENTS: &[&str] = &[
+    "attachment.created",
+    "channel.created",
+    "channel.deleted",
+    "channel.updated",
+    "member.joined",
+    "member.offline",
+    "member.online",
+    "member.role_changed",
+    "message.created",
+    "message.edited",
+    "message.mentioned",
+    "message.recalled",
+    "permissions.changed",
+    "reaction.added",
+    "reaction.removed",
+    "server.connected",
+    "server.disconnected",
+    "server.notice_updated",
+    "transfer.completed",
+    "voice.joined",
+    "voice.left",
+    "voice.speaking_started",
+    "voice.speaking_stopped",
+];
+const ROLES: &[&str] = &["guest", "member", "admin"];
+
+enum Arg {
+    Text,
+    Choice(&'static [&'static str]),
+    Int(i64, i64),
+    Bool,
+    List(Box<Arg>, usize),
+}
+impl Arg {
+    fn for_key(key: &str) -> Self {
+        match key {
+            "channels" => Self::List(Box::new(Self::Int(1, i64::MAX)), 128),
+            "mentions" => Self::List(Box::new(Self::Text), 16),
+            "events" => Self::List(Box::new(Self::Choice(EVENTS)), 48),
+            "role" => Self::Choice(ROLES),
+            "text_only" | "enabled" => Self::Bool,
+            "timeout_ms" => Self::Int(0, 25000),
+            "capacity" | "position" | "offset" => Self::Int(0, u32::MAX.into()),
+            "channel_id" | "message_id" | "before" | "parent" | "valid_minutes" | "count" => {
+                Self::Int(1, i64::MAX)
+            }
+            _ => Self::Text,
+        }
     }
-    json!({"name":n,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
- }).collect()
+    fn schema(&self) -> Value {
+        match self {
+            Self::Text => json!({"type":"string"}),
+            Self::Choice(items) => json!({"type":"string","enum":items}),
+            Self::Int(min, max) => json!({"type":"integer","minimum":min,"maximum":max}),
+            Self::Bool => json!({"type":"boolean"}),
+            Self::List(item, max) => json!({"type":"array","items":item.schema(),"maxItems":max}),
+        }
+    }
+    fn validate(&self, key: &str, value: &Value) -> Result<()> {
+        match self {
+            Self::Text => ensure!(value.is_string(), "expected string: {key}"),
+            Self::Choice(choices) => ensure!(
+                value.as_str().is_some_and(|v| choices.contains(&v)),
+                "invalid {key}, expected one of {}",
+                choices.join(", ")
+            ),
+            Self::Int(min, max) => ensure!(
+                value.as_i64().is_some_and(|n| (*min..=*max).contains(&n)),
+                "invalid {key}: expected integer {min}..={max}"
+            ),
+            Self::Bool => ensure!(value.is_boolean(), "expected boolean: {key}"),
+            Self::List(item, max) => {
+                let values = value
+                    .as_array()
+                    .with_context(|| format!("expected array: {key}"))?;
+                ensure!(values.len() <= *max, "too many {key}");
+                for v in values {
+                    item.validate(key, v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn validate(n: &str, args: &Value) -> Result<()> {
+    let fields = TOOLS.iter().find(|t| t.0 == n).context("unknown_tool")?.2;
+    let obj = args.as_object().context("arguments must be an object")?;
+    for key in obj.keys() {
+        ensure!(
+            fields
+                .split_whitespace()
+                .any(|field| field.trim_end_matches('?') == key),
+            "unexpected argument: {key}"
+        );
+    }
+    for field in fields.split_whitespace() {
+        let key = field.trim_end_matches('?');
+        if let Some(v) = obj.get(key) {
+            Arg::for_key(key).validate(key, v)?;
+        } else {
+            ensure!(field.ends_with('?'), "missing {key}");
+        }
+    }
+    if n == "send_image" {
+        let ext = Path::new(string(args, "filename")?)
+            .extension()
+            .and_then(|s| s.to_str());
+        ensure!(
+            ext.is_some_and(|ext| ["png", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|fmt| ext.eq_ignore_ascii_case(fmt))),
+            "expected image"
+        );
+    }
+    if n == "list_attachments" {
+        ensure!(
+            obj.contains_key("before") == obj.contains_key("before_id"),
+            "before and before_id must be provided together"
+        );
+    }
+    Ok(())
+}
+pub(super) fn list(agent: &Agent) -> Vec<Value> {
+    TOOLS
+        .iter()
+        .filter(|(name, cap, _, _)| allowed(agent, *cap, name))
+        .map(|(name, _, args, description)| {
+            let mut properties = json!({});
+            let mut required = Vec::new();
+            for arg in args.split_whitespace() {
+                let key = arg.trim_end_matches('?');
+                if key == arg {
+                    required.push(key);
+                }
+                properties[key] = Arg::for_key(key).schema();
+            }
+            json!({
+                "name":name,
+                "description":description,
+                "inputSchema":{
+                    "type":"object",
+                    "properties":properties,
+                    "required":required,
+                    "additionalProperties":false
+                }
+            })
+        })
+        .collect()
 }
 pub(super) fn check(a: &Agent, n: &str) -> Result<()> {
     let (_, c, _, _) = TOOLS
@@ -320,6 +469,78 @@ fn member(m: &Member) -> Value {
 fn visible(a: &Agent, m: &Member) -> bool {
     m.room.is_none_or(|c| a.channels.contains(&c))
 }
+// Older 0.6 servers omitted request IDs on these three query frames. The
+// single-flight gate serializes legacy queries. Also verify their kind and
+// parameters, and discard untagged data if another request completes first.
+enum Expected {
+    Ack,
+    Search(i64, SearchScope, String, Option<i64>),
+    Invites,
+    Bans,
+    Files(i64, bool),
+}
+
+impl Expected {
+    fn payload(&self, frame: &ServerFrame, id: Uuid) -> Option<(Value, bool)> {
+        let (value, request) = match (self, frame) {
+            (
+                Self::Search(c, s, q, b),
+                ServerFrame::SearchResults {
+                    request,
+                    channel,
+                    scope,
+                    query,
+                    before,
+                    messages,
+                    more,
+                },
+            ) if c == channel
+                && s == scope
+                && q == query
+                && b == before
+                && messages.iter().all(|m| m.channel == *c) =>
+            {
+                (json!({"messages":messages,"more":more}), *request)
+            }
+            (Self::Invites, ServerFrame::InviteInventory { request, inventory }) => {
+                (json!(inventory), *request)
+            }
+            (Self::Files(c, first), ServerFrame::Files { event }) => {
+                let FileEvent::Page {
+                    request,
+                    room: Some(room),
+                    first: f,
+                    cards,
+                    more,
+                } = event.as_ref()
+                else {
+                    return None;
+                };
+                if c != room
+                    || first != f
+                    || !cards.iter().all(|card| card.file.target.room() == Some(*c))
+                {
+                    return None;
+                }
+                (json!({"cards":cards,"more":more}), *request)
+            }
+            (Self::Bans, ServerFrame::Bot { notice }) => {
+                let Notice::Bans { request, bans } = notice.as_ref() else {
+                    return None;
+                };
+                let items = bans
+                    .iter()
+                    .map(|ban| json!({"member_id":ban.id,"name":ban.name,"reason":ban.reason}))
+                    .collect::<Vec<_>>();
+                (json!({"items":items}), Some(*request))
+            }
+            _ => return None,
+        };
+        request
+            .is_none_or(|r| r == id)
+            .then_some((value, request.is_none()))
+    }
+}
 impl Shared {
     pub(super) fn authorize(&self, key: &str) -> Result<Agent> {
         let mut agent = if self.probe.as_deref() == Some(key) {
@@ -331,10 +552,12 @@ impl Shared {
                 tools: vec!["get_self".into()],
             }
         } else {
-            Config::load(&self.dir)?
+            self.config
+                .get(&self.dir)?
                 .agents
-                .into_iter()
+                .iter()
                 .find(|a| a.digest == key)
+                .cloned()
                 .context("unauthorized")?
         };
         let l = self.read();
@@ -414,6 +637,7 @@ impl Shared {
     pub(super) async fn call(&self, key: &str, n: &str, args: Value) -> Result<Value> {
         let a = self.authorize(key)?;
         check(&a, n)?;
+        validate(n, &args)?;
         let mut value = if n.ends_with("_events") {
             self.events(&a, n, &args).await?
         } else if reviewed(n) {
@@ -447,10 +671,6 @@ impl Shared {
                 } else {
                     serde_json::from_value(v["events"].clone())?
                 };
-                ensure!(
-                    channels.len() <= 128 && events.len() <= 48,
-                    "too many filters"
-                );
                 let subscription = Uuid::new_v4();
                 let (generation, cursor) = {
                     let mut l = self.read();
@@ -486,7 +706,7 @@ impl Shared {
         }
         let until = tokio::time::Instant::now()
             + Duration::from_millis(if name == "wait_for_events" {
-                v["timeout_ms"].as_u64().unwrap_or(15000).min(25000)
+                v["timeout_ms"].as_u64().unwrap_or(15000)
             } else {
                 0
             });
@@ -548,9 +768,20 @@ impl Shared {
     }
 
     async fn request(&self, cmd: Command, id: Uuid) -> Result<Value> {
+        let expected = match &cmd {
+            Command::SearchHistory {
+                channel,
+                scope,
+                query,
+                before,
+            } => Expected::Search(*channel, *scope, query.clone(), *before),
+            Command::ListInvites { .. } => Expected::Invites,
+            Command::ListBans => Expected::Bans,
+            _ => Expected::Ack,
+        };
         let rx = self.frames.subscribe();
         ensure!(self.link.request(id, cmd), "busy");
-        self.response(rx, id, 10).await
+        self.response(rx, id, 10, expected).await
     }
     pub(super) async fn send(&self, cmd: impl Into<Command>) -> Result<Value> {
         self.request(cmd.into(), Uuid::new_v4()).await
@@ -560,7 +791,9 @@ impl Shared {
         mut rx: broadcast::Receiver<Arc<ServerFrame>>,
         id: Uuid,
         seconds: u64,
+        expected: Expected,
     ) -> Result<Value> {
+        let mut payload = None;
         let mut value = json!({"request_id":id});
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
         loop {
@@ -568,13 +801,25 @@ impl Shared {
                 .await
                 .context("outcome_unknown")?
                 .context("outcome_unknown")?;
+            if let Some((v, legacy)) = expected.payload(&frame, id) {
+                if !legacy || !matches!(payload, Some((_, false))) {
+                    payload = Some((v, legacy));
+                }
+                continue;
+            }
             match frame.as_ref() {
                 ServerFrame::Result { id: r, error } if *r == id => {
                     if let Some(e) = error {
                         bail!("{e}")
                     }
+                    if !matches!(expected, Expected::Ack) {
+                        return payload
+                            .map(|(v, _)| v)
+                            .context("missing correlated response");
+                    }
                     return Ok(value);
                 }
+                ServerFrame::Result { .. } if matches!(payload, Some((_, true))) => payload = None,
                 ServerFrame::Bot { notice } => match notice.as_ref() {
                     Notice::Messages {
                         request,
@@ -591,16 +836,6 @@ impl Shared {
                     codes,
                     expires_at,
                 } if *request == id => value = json!({"codes":codes,"expires_at":expires_at}),
-                _ if seconds > 10 => (),
-                ServerFrame::SearchResults { messages, more, .. } => {
-                    value = json!({"messages":messages,"more":more})
-                }
-                ServerFrame::InviteInventory { inventory } => value = json!(inventory),
-                ServerFrame::Files { event } => {
-                    if let FileEvent::Page { cards, more, .. } = event.as_ref() {
-                        value = json!({"cards":cards,"more":more})
-                    }
-                }
                 _ => (),
             }
         }
@@ -610,8 +845,11 @@ impl Shared {
             pigeon_protocol::files::safe_name(name) && Path::new(name).components().count() == 1,
             "unsafe_filename"
         );
-        let dir = Config::load(&self.dir)?
+        let dir = self
+            .config
+            .get(&self.dir)?
             .directory
+            .clone()
             .unwrap_or_else(|| self.dir.join("exchange"));
         fs::create_dir_all(&dir)?;
         ensure!(dir.symlink_metadata()?.is_dir(), "unsafe_directory");
@@ -651,35 +889,78 @@ impl Shared {
                 .await;
         }
         let c = channel(a, v)?;
-        self.send(Request::Files(c)).await?;
         if n == "list_attachments" {
             let before = if v["before"].is_null() {
                 None
             } else {
                 Some((num(v, "before")?, string(v, "before_id")?.parse()?))
             };
-            return self
-                .send(FileRequest::List {
-                    inbox: false,
-                    before,
-                })
-                .await;
+            self.send(Request::Files(c)).await?;
+            let rx = self.frames.subscribe();
+            let request = Uuid::new_v4();
+            ensure!(
+                self.link.request(
+                    request,
+                    FileRequest::List {
+                        inbox: false,
+                        before
+                    }
+                    .into()
+                ),
+                "busy"
+            );
+            let page = self
+                .response(rx, request, 10, Expected::Files(c, before.is_none()))
+                .await?;
+            let cards: Vec<Card> =
+                serde_json::from_value(page["cards"].clone()).context("missing attachment page")?;
+            ensure!(
+                cards.iter().all(|card| card.file.target.room() == Some(c)),
+                "attachment channel mismatch"
+            );
+            let mut l = self.read();
+            let cached = l.cards.entry(a.digest.clone()).or_default();
+            cached.retain(|card| card.file.target.room() != Some(c));
+            cached.extend(cards);
+            // Keep only the last few channels per credential, never another agent's page.
+            let excess = cached
+                .len()
+                .saturating_sub(4 * pigeon_protocol::files::PAGE);
+            cached.drain(..excess);
+            return Ok(page);
         }
         let ctl = self.read().transfers.clone().context("files unavailable")?;
         let caption = v["caption"].as_str().unwrap_or_default();
         let rx = self.frames.subscribe();
         let (transfer, request) = if matches!(n, "get_attachment_info" | "download_attachment") {
+            let file_id = id()?;
             let card = self
                 .read()
                 .cards
-                .get(&id()?)
-                .filter(|c0| c0.file.target.room() == Some(c))
+                .get(&a.digest)
+                .and_then(|cards| {
+                    cards
+                        .iter()
+                        .find(|card| card.file.id == file_id && card.file.target.room() == Some(c))
+                })
                 .cloned()
                 .context("list_attachments first")?;
             if n == "get_attachment_info" {
                 return Ok(json!(card));
             }
             ensure!(card.file.route == Route::Upload, "only stored attachments");
+            self.send(Request::Files(c)).await?;
+            ensure!(self.authorize(&a.digest)? == *a, "permissions_changed");
+            {
+                let mut l = self.read();
+                ensure!(
+                    l.progress
+                        .get(&file_id)
+                        .is_none_or(|(_, v)| transfer_finished(v)),
+                    "transfer already active"
+                );
+                l.reserve_transfer()?;
+            }
             (
                 card.file.id,
                 ctl.receive(&card, self.path(string(v, "filename")?, false)?)?,
@@ -687,19 +968,6 @@ impl Shared {
         } else {
             let name = string(v, "filename")?;
             let path = self.path(name, true)?;
-            if n == "send_image" {
-                ensure!(
-                    ["png", "jpg", "jpeg", "webp"].contains(
-                        &name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                            .as_str()
-                    ),
-                    "expected image"
-                )
-            }
             let offer = pigeon_client::transfer::describe(
                 &path,
                 Target::Room(c),
@@ -707,16 +975,15 @@ impl Shared {
                 caption.into(),
             )
             .await?;
+            self.send(Request::Files(c)).await?;
             ensure!(self.authorize(&a.digest)? == *a, "permissions_changed");
+            self.read().reserve_transfer()?;
             (offer.id, ctl.publish(offer, path)?)
         };
         {
             let mut l = self.read();
-            if l.progress.len() >= 128
-                && let Some(old) = l.progress.keys().next().copied()
-            {
-                l.progress.remove(&old);
-            }
+            l.progress_order.retain(|id| *id != transfer);
+            l.progress_order.push_back(transfer);
             l.progress.insert(
                 transfer,
                 (
@@ -725,7 +992,14 @@ impl Shared {
                 ),
             );
         }
-        self.response(rx, request, 10).await?;
+        if let Err(e) = self.response(rx, request, 10, Expected::Ack).await {
+            if e.to_string() != "outcome_unknown"
+                && let Some((_, v)) = self.read().progress.get_mut(&transfer)
+            {
+                v["failed"] = json!(true);
+            }
+            return Err(e);
+        }
         Ok(json!({"file_id":transfer,"request_id":request}))
     }
     async fn tool(&self, a: &Agent, n: &str, v: &Value) -> Result<Value> {
@@ -775,7 +1049,25 @@ impl Shared {
                 } else {
                     Some(c()?)
                 };
-                let items=s.channels.iter().filter(|t|a.channels.contains(&t.channel.id)&&filter.is_none_or(|c|t.channel.id==c)).map(|t|json!({"id":t.channel.id,"name":t.channel.name,"topic":t.channel.topic,"parent":t.channel.parent.filter(|id|a.channels.contains(id)),"text":t.channel.text_only,"join":t.can_join&&(t.channel.text_only||a.capabilities&VOICE!=0),"chat":t.can_chat&&a.capabilities&WRITE!=0,"reply":t.can_chat&&a.capabilities&(WRITE|REPLY)!=0,"history":t.can_join&&t.channel.text_only&&a.capabilities&HISTORY!=0,"speak":t.can_speak&&a.capabilities&VOICE!=0})).collect();
+                let items=s.channels.iter()
+                    .filter(|t|a.channels.contains(&t.channel.id)&&filter.is_none_or(|c|t.channel.id==c))
+                    .map(|t| {
+                        let room=&t.channel;
+                        let text=room.text_only && !room.category;
+                        let readable=text && t.can_join && s.chat.text;
+                        let chat=readable && t.can_chat;
+                        let voice=!text && !room.category && s.access.voice_enabled && a.capabilities & VOICE != 0;
+                        json!({
+                            "id":room.id,"name":room.name,"topic":room.topic,
+                            "parent":room.parent.filter(|id|a.channels.contains(id)),
+                            "text":text,"category":room.category,
+                            "join":voice && t.can_join && allowed(a,VOICE,"join_voice"),
+                            "chat":chat && allowed(a,WRITE,"send_message"),
+                            "reply":chat && allowed(a,REPLY,"reply_message"),
+                            "history":readable && allowed(a,HISTORY,"get_messages"),
+                            "speak":voice && t.can_speak && !me.server_muted && (allowed(a,VOICE,"play_audio") || allowed(a,VOICE,"open_audio_output"))
+                        })
+                    }).collect();
                 return Ok(batch(items, v));
             }
             "get_member" => {
@@ -793,20 +1085,23 @@ impl Shared {
                 } else {
                     Some(c()?)
                 };
+                let text_roster = n != "get_voice_members"
+                    && filter.is_some_and(|id| {
+                        s.channels
+                            .iter()
+                            .any(|t| t.channel.id == id && t.channel.text_only)
+                    });
                 let l = self.read();
                 return Ok(batch(
                     s.members
                         .iter()
                         .filter(|m| {
                             visible(a, m)
-                                && filter.is_none_or(|id| {
-                                    m.room == Some(id)
-                                        || s.channels
-                                            .iter()
-                                            .any(|v| v.channel.id == id && v.channel.text_only)
-                                })
+                                && filter.is_none_or(|id| text_roster || m.room == Some(id))
                                 && (n != "get_speaking_members"
-                                    || l.audio.speaking.contains_key(&m.voice_id))
+                                    || (m.room.is_some()
+                                        && m.room == s.room
+                                        && l.audio.speaking.contains_key(&m.voice_id)))
                         })
                         .map(member)
                         .collect(),
@@ -825,7 +1120,12 @@ impl Shared {
             }
             .into(),
             "send_message" | "reply_message" => {
-                let channel = c()?;
+                let room = required()?;
+                ensure!(
+                    room.text_only && !room.category,
+                    "Bot 只能向文字频道发送消息"
+                );
+                let channel = room.id;
                 let reply_to = if n == "reply_message" {
                     Some(msg()?)
                 } else {
@@ -902,6 +1202,7 @@ impl Shared {
                                 mentions: false,
                             })
                             .await?;
+                        ensure!(r["messages"][0]["id"] == message_id, "消息已撤回或已过期");
                         let current = r["messages"][0]["state"]["reactions"][&s.me].as_str();
                         let desired = if n == "add_reaction" {
                             Some(string(v, "emoji")?)
@@ -962,7 +1263,9 @@ impl Shared {
                     lifetime: old.map(|o| o.lifetime),
                     description: old.map(|o| o.description.clone()),
                     category: old.map(|o| o.category),
-                    text_only: old.map(|o| o.text_only).or(v["text_only"].as_bool()),
+                    text_only: v["text_only"]
+                        .as_bool()
+                        .or_else(|| old.map(|o| o.text_only)),
                     voice_kbps: None,
                 }
             }
@@ -991,9 +1294,24 @@ impl Shared {
                 member: target()?,
                 reason: reason(),
             },
-            "unban_member" => Command::Unban {
-                member: string(v, "member_id")?.to_owned(),
-            },
+            "list_bans" => {
+                let bans = self.send(Command::ListBans).await?;
+                let items = bans["items"].as_array().context("missing bans response")?;
+                return Ok(batch(items.clone(), v));
+            }
+            "unban_member" => {
+                // The server resolves this handle against the ban table at approval time.
+                // Banned members are offline and cannot be looked up in the roster.
+                let id = string(v, "member_id")?;
+                ensure!(
+                    id.strip_prefix("m_")
+                        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "expected member_id from list_bans"
+                );
+                Command::Unban {
+                    member: id.to_owned(),
+                }
+            }
             "set_member_role" => Command::SetRole {
                 member: target()?,
                 role: serde_json::from_value(v["role"].clone())?,
@@ -1006,7 +1324,11 @@ impl Shared {
             "revoke_invite" => Command::RevokeInvite {
                 id: string(v, "invite_id")?.into(),
             },
-            "join_voice" => Command::Join { channel: c()? },
+            "join_voice" => {
+                let dest = required()?;
+                ensure!(!dest.text_only && !dest.category, "不是语音频道");
+                Command::Join { channel: dest.id }
+            }
             "leave_voice" => Command::LeaveVoice,
             "set_bot_muted" => Command::SetAudio {
                 mic_muted: flag(v)?,
@@ -1025,7 +1347,7 @@ impl Shared {
             let id = Uuid::new_v4();
             let rx = self.frames.subscribe();
             ensure!(self.link.request(id, cmd), "busy");
-            let mut result = std::pin::pin!(self.response(rx, id, 62));
+            let mut result = std::pin::pin!(self.response(rx, id, 62, Expected::Ack));
             loop {
                 tokio::select! {
                     value=&mut result=>return value,
@@ -1039,5 +1361,94 @@ impl Shared {
             }
         }
         self.send(cmd).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wrong_request_never_supplies_identical_query_payload() {
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let search = ServerFrame::SearchResults {
+            request: Some(id),
+            channel: 1,
+            scope: SearchScope::Channel,
+            query: "text".into(),
+            messages: vec![],
+            more: false,
+            before: None,
+        };
+        let invites = ServerFrame::InviteInventory {
+            request: Some(id),
+            inventory: Default::default(),
+        };
+        let files = ServerFrame::Files {
+            event: Box::new(FileEvent::Page {
+                request: Some(id),
+                room: Some(1),
+                cards: vec![],
+                more: false,
+                first: true,
+            }),
+        };
+        let expected = [
+            (
+                Expected::Search(1, SearchScope::Channel, "text".into(), None),
+                &search,
+            ),
+            (Expected::Invites, &invites),
+            (Expected::Files(1, true), &files),
+        ];
+        for (index, (query, frame)) in expected.iter().enumerate() {
+            assert!(matches!(query.payload(frame, id), Some((_, false))));
+            assert!(query.payload(frame, other).is_none());
+            assert!(query.payload(expected[(index + 1) % 3].1, id).is_none());
+        }
+        assert!(Expected::Files(2, true).payload(&files, id).is_none());
+        let old = ServerFrame::InviteInventory {
+            request: None,
+            inventory: Default::default(),
+        };
+        assert!(matches!(
+            Expected::Invites.payload(&old, id),
+            Some((_, true))
+        ));
+    }
+    #[test]
+    fn input_schema_matches_validators() {
+        let a = Agent {
+            name: "test".into(),
+            digest: "".into(),
+            capabilities: ALL,
+            channels: vec![],
+            tools: vec![],
+        };
+        for tool in list(&a) {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert!(
+                validate(name, &json!({"unknown":true}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unexpected argument")
+            );
+        }
+        assert!(validate("wait_for_events", &json!({"timeout_ms":0})).is_ok());
+        assert!(validate("wait_for_events", &json!({"timeout_ms":25001})).is_err());
+        assert!(validate("list_channels", &json!({"offset":null})).is_err());
+        assert!(validate("list_attachments", &json!({"channel_id":1,"before_id":"x"})).is_err());
+        assert!(validate("send_image", &json!({"channel_id":1,"filename":"png"})).is_err());
+        assert!(
+            validate(
+                "update_channel",
+                &json!({"channel_id":1,"text_only":"true"})
+            )
+            .is_err()
+        );
+        for event in EVENTS {
+            assert!(validate("subscribe_events", &json!({"events":[event]})).is_ok());
+        }
     }
 }

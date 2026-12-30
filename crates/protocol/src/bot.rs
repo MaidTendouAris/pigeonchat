@@ -140,6 +140,10 @@ pub enum Notice {
         messages: Vec<Message>,
         more: bool,
     },
+    Bans {
+        request: Uuid,
+        bans: Vec<Ban>,
+    },
     Published {
         request: Uuid,
         id: i64,

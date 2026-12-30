@@ -24,6 +24,16 @@ enum Check {
     Done(Result),
 }
 
+// Patch releases only update clients. This release policy is independent of the wire protocol.
+fn client_only_patch(current: &str, tag: &str) -> bool {
+    use pigeon_protocol::parse_stable_release;
+    parse_stable_release(current)
+        .zip(parse_stable_release(tag.strip_prefix('v').unwrap_or(tag)))
+        .is_some_and(|((major, minor, _), (next_major, next_minor, _))| {
+            (major, minor) == (next_major, next_minor)
+        })
+}
+
 impl Updates {
     pub(crate) fn server_login(&mut self, build: ServerBuild) {
         self.server = Some(Session {
@@ -42,7 +52,11 @@ impl Updates {
         Some(localized!(
             "服务端 {} · 协议 v{}",
             "Server {} · Protocol v{}",
-            build.release,
+            if build.release.is_empty() {
+                tr("未知")
+            } else {
+                &build.release
+            },
             build.protocol
         ))
     }
@@ -56,7 +70,7 @@ impl Updates {
         let Some(session) = &mut self.server else {
             return;
         };
-        if !owner {
+        if !owner || session.build.release.is_empty() {
             session.check = None;
             return;
         }
@@ -80,9 +94,7 @@ impl Updates {
         let session = self.server.as_ref()?;
         if let Some(Check::Done(Ok(release))) = &session.check
             && release.is_newer_than(&session.build.release)
-            && !session
-                .build
-                .matches_client(session.build.protocol, release.tag.trim_start_matches('v'))
+            && !client_only_patch(&session.build.release, &release.tag)
         {
             return Some(release);
         }
@@ -91,6 +103,9 @@ impl Updates {
 
     pub(crate) fn server_status(&self) -> Option<String> {
         let session = self.server.as_ref()?;
+        if session.build.release.is_empty() {
+            return Some(tr("服务端未提供应用版本，无法检查更新。").into());
+        }
         Some(match session.check.as_ref()? {
             Check::Pending(_) => tr("正在检查…").into(),
             Check::Done(Err(problem)) => problem_text(*problem).into(),
@@ -146,8 +161,8 @@ impl Workspace {
             && self.me().is_some_and(|m| m.role == Role::Owner)
         {
             self.center.push(localized!(
-                "{} 的服务端可升级到 {}，前两位版本变更时请同步更新客户端。",
-                "Server update for {} · {}. Update clients together when MAJOR.MINOR changes.",
+                "{} 的服务端可升级到 {}。请查看发布说明中的协议要求。",
+                "Server update for {} · {}. Check the release notes for protocol requirements.",
                 state.server,
                 release.tag
             ));
@@ -208,6 +223,14 @@ mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, test::TestWindowExt};
 
+    #[test]
+    fn server_reminders_follow_releases_independently_of_protocol() {
+        assert!(client_only_patch("0.5.0", "v0.5.1"));
+        assert!(!client_only_patch("0.5.0", "v0.6.0"));
+        assert!(!client_only_patch("0.5.0", "v1.5.0"));
+        assert!(!client_only_patch("0.5.0-rc.1", "v0.5.0"));
+    }
+
     #[gpui_kit::test]
     fn owner_check_is_once_per_session_and_discards_stale_results(cx: &mut TestAppContext) {
         let (model, visual, _temp, _runtime) = crate::ui_tests::client(cx);
@@ -222,23 +245,23 @@ mod tests {
                 updates.observe_owner(true, false, |_, _| panic!("duplicate"));
                 updates.server_logout();
                 assert!(pending.unwrap().send(Err(Problem::Network)).is_err());
-                updates.server_login(ServerBuild::local());
-                // A client-only patch release (same MAJOR.MINOR) must not nag the server owner.
-                if let Some((maj, min, patch)) =
-                    pigeon_protocol::parse_stable_release(pigeon_protocol::APP_VERSION)
-                {
-                    updates.observe_owner(true, false, |_, tx| {
-                        tx.send(Ok(Release {
-                            tag: format!("v{maj}.{min}.{}", patch + 1),
-                            package: None,
-                        }))
-                        .unwrap();
-                    });
-                    assert!(ws.poll_server_update());
-                    assert!(ws.updates.available_server().is_none());
-                    ws.updates.server_logout();
-                    ws.updates.server_login(ServerBuild::local());
-                }
+                // The server may be on a different release series from the desktop.
+                let older = ServerBuild {
+                    release: "0.5.0".into(),
+                    ..ServerBuild::local()
+                };
+                updates.server_login(older.clone());
+                updates.observe_owner(true, false, |_, tx| {
+                    tx.send(Ok(Release {
+                        tag: "v0.5.1".into(),
+                        package: None,
+                    }))
+                    .unwrap();
+                });
+                assert!(ws.poll_server_update());
+                assert!(ws.updates.available_server().is_none());
+                ws.updates.server_logout();
+                ws.updates.server_login(older);
                 let updates = &mut ws.updates;
                 updates.observe_owner(true, false, |target, tx| {
                     assert_eq!(target, ServerTarget::local());

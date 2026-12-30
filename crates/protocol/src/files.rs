@@ -648,6 +648,8 @@ pub enum FileEvent {
         activity: Option<Box<Activity>>,
     },
     Page {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<Uuid>,
         room: Option<ChannelId>,
         cards: Vec<Card>,
         more: bool,

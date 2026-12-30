@@ -537,14 +537,15 @@ mod tests {
         writer.finalize().unwrap();
         let data = archive(
             "manifest.json",
-            r#"{"version":1,"name":"Split","sounds":{"server_joined":"a.wav","peer_server_joined":"a.wav","channel_joined":"a.wav","peer_channel_joined":"a.wav","peer_channel_left":"a.wav","output_test":"a.wav"}}"#,
+            r#"{"version":1,"name":"Split","sounds":{"server_joined":"a.wav","peer_server_joined":"a.wav","channel_joined":"a.wav","channel_switched":"a.wav","peer_channel_joined":"a.wav","peer_channel_left":"a.wav","output_test":"a.wav"}}"#,
             Some(("a.wav", &wav.into_inner())),
         );
         let p = decode_archive(&data).unwrap();
-        assert_eq!(p.bank.len(), 6);
+        assert_eq!(p.bank.len(), 7);
         assert!(p.bank.contains_key(&Sound::ServerJoined));
         assert!(p.bank.contains_key(&Sound::PeerServerJoined));
         assert!(p.bank.contains_key(&Sound::ChannelJoined));
+        assert!(p.bank.contains_key(&Sound::ChannelSwitched));
         assert!(p.bank.contains_key(&Sound::PeerChannelJoined));
         assert!(p.bank.contains_key(&Sound::PeerChannelLeft));
         assert!(p.bank.contains_key(&Sound::OutputTest));

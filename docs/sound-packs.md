@@ -44,6 +44,7 @@ SoftClick.pcsound
 | `peer_server_joined` | 他人进入服务器 |
 | `peer_server_left` | 他人退出服务器 |
 | `channel_joined` | 自己进入语音频道 |
+| `channel_switched` | 自己切换语音频道 |
 | `channel_left` | 自己离开语音频道 |
 | `peer_channel_joined` | 他人进入当前语音频道 |
 | `peer_channel_left` | 他人离开当前语音频道 |

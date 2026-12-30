@@ -16,6 +16,12 @@ fn response(status: u16, body: impl Into<Bytes>, mime: &str) -> Reply {
 fn json_reply(body: Value) -> Reply {
     response(200, body.to_string(), "application/json")
 }
+fn invalid(id: &Value, code: i32, message: &str) -> Reply {
+    let mut reply =
+        json_reply(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}));
+    *reply.status_mut() = hyper::StatusCode::BAD_REQUEST;
+    reply
+}
 fn error(code: u16) -> Reply {
     response(code, Bytes::new(), "text/plain")
 }
@@ -37,7 +43,18 @@ pub async fn listen(listener: tokio::net::TcpListener, shared: &Arc<Shared>) -> 
             let service = service_fn(move |req| {
                 let shared = s.clone();
                 async move {
-                    Ok::<_, Infallible>(handle(req, &shared).await.unwrap_or_else(|_| error(400)))
+                    let rpc = req.uri().path() == "/mcp";
+                    Ok::<_, Infallible>(handle(req, &shared).await.unwrap_or_else(|e| {
+                        if rpc {
+                            return invalid(&Value::Null, -32600, "Invalid Request");
+                        }
+                        let status = match e.downcast_ref::<voice::Busy>() {
+                            Some(voice::Busy::Playback) => 409,
+                            Some(voice::Busy::Queue) => 429,
+                            None => 400,
+                        };
+                        response(status, e.to_string(), "text/plain; charset=utf-8")
+                    }))
                 }
             });
             let _ = tokio::time::timeout(
@@ -66,7 +83,12 @@ async fn handle(req: Request<Incoming>, s: &Shared) -> Result<Reply> {
         return Ok(error(401));
     };
     let testing = s.probe.as_ref() == Some(&key);
-    if !testing && !Config::load(&s.dir)?.agents.iter().any(|a| a.digest == key) {
+    if !testing
+        && !s
+            .config
+            .get(&s.dir)
+            .is_ok_and(|cfg| cfg.agents.iter().any(|a| a.digest == key))
+    {
         return Ok(error(401));
     }
     let audio = req.uri().path() == "/audio";
@@ -105,18 +127,25 @@ async fn handle(req: Request<Incoming>, s: &Shared) -> Result<Reply> {
         .await
         .map_err(|_| anyhow::anyhow!("payload"))?
         .to_bytes();
-    let msg: Value = serde_json::from_slice(&body)?;
-    let method = msg["method"].as_str().context("method")?;
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return Ok(invalid(&Value::Null, -32700, "Parse error"));
+    };
+    let Some(method) = msg["method"].as_str() else {
+        return Ok(invalid(&Value::Null, -32600, "Invalid Request"));
+    };
     let params = &msg["params"];
     let id = &msg["id"];
     if msg["jsonrpc"] != "2.0" {
-        return Ok(error(400));
+        return Ok(invalid(&Value::Null, -32600, "Invalid Request"));
     }
     if id.is_null() && method.starts_with("notifications/") {
         return Ok(response(202, Bytes::new(), "application/json"));
     }
     if !id.is_number() && !id.is_string() {
-        return Ok(error(400));
+        return Ok(invalid(&Value::Null, -32600, "Invalid Request"));
+    }
+    if msg.get("params").is_some_and(|p| !p.is_object()) {
+        return Ok(invalid(id, -32602, "Expected params object"));
     }
     let failure = |code: i32, m: &str| {
         json_reply(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}}))
@@ -149,8 +178,14 @@ async fn handle(req: Request<Incoming>, s: &Shared) -> Result<Reply> {
             Err(_) => return Ok(failure(-32002, "community offline")),
         },
         "tools/call" => {
-            let name = params["name"].as_str().context("missing tool")?;
-            let res = s.call(&key, name, params["arguments"].clone()).await;
+            let Some(name) = params["name"].as_str() else {
+                return Ok(invalid(id, -32602, "Missing tool name"));
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res = s.call(&key, name, args).await;
             if tools::TOOLS.iter().any(|(t, _, _, _)| *t == name) {
                 log(
                     &s.dir,

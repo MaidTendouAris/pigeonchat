@@ -190,7 +190,7 @@ async fn invites_are_atomic_private_and_persistent() -> Result<()> {
         .iter()
         .rev()
         .find_map(|e| match e {
-            ServerFrame::InviteInventory { inventory } => Some(inventory),
+            ServerFrame::InviteInventory { inventory, .. } => Some(inventory),
             _ => None,
         })
         .unwrap();

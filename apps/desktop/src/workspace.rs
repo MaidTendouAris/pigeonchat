@@ -35,6 +35,7 @@ pub(crate) fn sound_enabled(prefs: &pigeon_client::NotificationPreferences, soun
         Sound::PeerServerJoined => prefs.peer_server_joined,
         Sound::PeerServerLeft => prefs.peer_server_left,
         Sound::ChannelJoined => prefs.channel_joined,
+        Sound::ChannelSwitched => prefs.channel_switched,
         Sound::ChannelLeft => prefs.channel_left,
         Sound::PeerChannelJoined => prefs.peer_channel_joined,
         Sound::PeerChannelLeft => prefs.peer_channel_left,
@@ -75,6 +76,18 @@ pub(crate) fn resolve_presence_sound(
             Presence::ChannelJoined => Sound::PeerChannelJoined,
             Presence::ChannelLeft => Sound::PeerChannelLeft,
         }
+    }
+}
+
+pub(crate) fn resolve_room_transition_sound(
+    previous_room: Option<ChannelId>,
+    next_room: Option<ChannelId>,
+) -> Option<Sound> {
+    match (previous_room, next_room) {
+        (Some(old), Some(new)) if old != new => Some(Sound::ChannelSwitched),
+        (None, Some(_)) => Some(Sound::ChannelJoined),
+        (Some(_), None) => Some(Sound::ChannelLeft),
+        _ => None,
     }
 }
 
@@ -1401,13 +1414,10 @@ impl Workspace {
             .find(|m| m.id == state.me)
             .map(|m| m.name.clone())
             .unwrap_or_else(|| self.nickname.clone());
-        if !was_offline && previous_room != state.room {
-            if previous_room.is_some() {
-                self.play_presence(Presence::ChannelLeft, true);
-            }
-            if state.room.is_some() {
-                self.play_presence(Presence::ChannelJoined, true);
-            }
+        if !was_offline
+            && let Some(sound) = resolve_room_transition_sound(previous_room, state.room)
+        {
+            self.play_sound(sound);
         }
         let room_changed = was_offline || previous_room != state.room;
         let current = state.room;
@@ -1725,6 +1735,7 @@ impl Workspace {
             ServerFrame::Files { event } => self.file_event(*event),
             ServerFrame::Snapshot { state } => self.update_snapshot(state),
             ServerFrame::SearchResults {
+                request: _,
                 scope,
                 channel,
                 query,
@@ -1909,7 +1920,7 @@ impl Workspace {
                     self.search.results.retain(|m| m.state.pinned);
                 }
             }
-            ServerFrame::InviteInventory { inventory } => {
+            ServerFrame::InviteInventory { inventory, .. } => {
                 if self.admin() {
                     self.inventory = Some(inventory)
                 }

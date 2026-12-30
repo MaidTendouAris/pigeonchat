@@ -31,8 +31,9 @@ pub fn system(message: &str) -> String {
     // Multi-argument service diagnostics have fixed separators. Keep server addresses,
     // OS errors and numeric limits unchanged.
     for template in [
+        // Older servers still send this release-specific rejection.
         "版本不匹配，请使用前两位版本匹配服务端 {} 的客户端（协议 v{}）或联系服主。",
-        "服务端版本不匹配或缺少版本信息，请确认两端前两位版本一致或联系服主。当前客户端 {}（协议 v{}）",
+        "协议版本不匹配。服务端需要协议 v{}，客户端使用协议 v{}。",
         "文本长度须为 {min}–{max} 字",
         "无法解析服务器地址 {address}：{e}",
         "无法连接 {address}。请检查服务器是否运行及 UDP 端口是否可达。{last}",
@@ -177,6 +178,10 @@ mod tests {
         assert_eq!(
             system("无法解析服务器地址 chat.example：timeout"),
             "Cannot resolve chat.example · timeout"
+        );
+        assert_eq!(
+            system("协议版本不匹配。服务端需要协议 v4，客户端使用协议 v3。"),
+            "Protocol mismatch. The server requires protocol v4, but the client uses v3."
         );
         ENGLISH.set(false);
         assert!(EN.iter().all(|(key, val)| !key.is_empty()

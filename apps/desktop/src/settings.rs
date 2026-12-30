@@ -969,6 +969,15 @@ impl Workspace {
                 cx,
             ))
             .child(self.sound_event_row(
+                Sound::ChannelSwitched,
+                crate::i18n::tr("自己切换语音频道"),
+                Some(("sounds-channel-switched", |prefs| {
+                    &mut prefs.channel_switched
+                })),
+                can_preview,
+                cx,
+            ))
+            .child(self.sound_event_row(
                 Sound::ChannelLeft,
                 crate::i18n::tr("自己离开语音频道"),
                 Some(("sounds-channel-left", |prefs| &mut prefs.channel_left)),

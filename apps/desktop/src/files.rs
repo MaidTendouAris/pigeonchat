@@ -938,6 +938,7 @@ impl Workspace {
                 }
             }
             FileEvent::Page {
+                request: _,
                 room,
                 cards,
                 more,

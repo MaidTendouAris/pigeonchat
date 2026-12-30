@@ -391,7 +391,7 @@ impl Manager {
                                 | FileRequest::Clean { .. }
                                 | FileRequest::StopAll
                         );
-                        let result = self.request(&id, *op);
+                        let result = self.request(&id, request, *op);
                         if admin && result.is_err() {
                             let _ = self.vault.audit(&id, "files_rejected", "");
                         }
@@ -724,7 +724,7 @@ impl Manager {
             .filter(|c| c.expires > now())
             .context("附件不可用，已过期或发送者离线")
     }
-    fn list(&self, actor: &str, inbox: bool, before: Option<(i64, Uuid)>) {
+    fn list(&self, actor: &str, request: Uuid, inbox: bool, before: Option<(i64, Uuid)>) {
         let u = &self.view.users[actor];
         let room = if inbox { None } else { u.reading };
         let mut cards: Vec<_> = self
@@ -741,6 +741,7 @@ impl Manager {
         cards.sort_unstable_by_key(|c| std::cmp::Reverse((c.created, c.file.id)));
         let more = cards.len() > PAGE;
         u.send(FileEvent::Page {
+            request: pigeon_protocol::bot::is_bot(actor).then_some(request),
             room,
             cards: cards.into_iter().take(PAGE).cloned().collect(),
             more,
@@ -819,7 +820,7 @@ impl Manager {
             activity,
         });
     }
-    fn request(&mut self, actor: &str, r: FileRequest) -> Result<()> {
+    fn request(&mut self, actor: &str, request: Uuid, r: FileRequest) -> Result<()> {
         use FileRequest::*;
         let u = self.view.get(actor)?;
         let owner = u.role == Role::Owner && !pigeon_protocol::bot::is_bot(actor);
@@ -1044,7 +1045,7 @@ impl Manager {
             }
             List { inbox, before } => {
                 ensure!(inbox || u.reading.is_some(), "请先打开文字频道");
-                self.list(actor, inbox, before);
+                self.list(actor, request, inbox, before);
             }
             Accept { id, route } => {
                 let c = self.card(id)?.clone();

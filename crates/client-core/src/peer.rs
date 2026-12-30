@@ -467,53 +467,35 @@ async fn authenticate(
 }
 
 fn require_matching_server(server: Option<ServerBuild>) -> Result<ServerBuild> {
-    match server {
-        Some(info) if info.matches_client(VERSION, APP_VERSION) => Ok(info),
-        _ => Err(ConnectError::Rejected(format!(
-            "服务端版本不匹配或缺少版本信息，请确认两端前两位版本一致或联系服主。当前客户端 {APP_VERSION}（协议 v{VERSION}）"
+    let info = server
+        .ok_or_else(|| ConnectError::Rejected("服务端未提供协议版本，无法确认兼容性。".into()))?;
+    if !info.matches_client(VERSION, APP_VERSION) {
+        return Err(ConnectError::Rejected(format!(
+            "协议版本不匹配。服务端需要协议 v{}，客户端使用协议 v{}。",
+            info.protocol, VERSION
         ))
-        .into()),
+        .into());
     }
+    Ok(info)
 }
 
 #[test]
-fn challenge_requires_a_matching_build_before_authentication() {
-    let expected = ServerBuild::local();
-    assert_eq!(
-        require_matching_server(Some(expected.clone())).unwrap(),
-        expected
-    );
-    if let Some((maj, min, patch)) = pigeon_protocol::parse_stable_release(APP_VERSION) {
-        let same_series = ServerBuild {
-            release: format!("{maj}.{min}.{}", patch + 1),
-            ..expected.clone()
+fn challenge_requires_a_matching_protocol_before_authentication() {
+    for release in [APP_VERSION, "0.1.0", "999.0.0-rc.1+dev", ""] {
+        let server = ServerBuild {
+            release: release.into(),
+            ..ServerBuild::local()
         };
         assert_eq!(
-            require_matching_server(Some(same_series.clone())).unwrap(),
-            same_series
+            require_matching_server(Some(server.clone())).unwrap(),
+            server
         );
-        let diff_minor = ServerBuild {
-            release: format!("{maj}.{}.0", min + 1),
-            ..expected.clone()
-        };
-        assert!(matches!(
-            require_matching_server(Some(diff_minor))
-                .unwrap_err()
-                .downcast_ref::<ConnectError>(),
-            Some(ConnectError::Rejected(_))
-        ));
     }
-    for build in [
-        None,
-        Some(ServerBuild {
-            protocol: VERSION - 1,
-            ..expected.clone()
-        }),
-        Some(ServerBuild {
-            release: format!("{APP_VERSION}-test"),
-            ..expected
-        }),
-    ] {
+    for protocol in [None, Some(VERSION - 1), Some(VERSION + 1)] {
+        let build = protocol.map(|protocol| ServerBuild {
+            protocol,
+            ..ServerBuild::local()
+        });
         let err = require_matching_server(build).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<ConnectError>(),

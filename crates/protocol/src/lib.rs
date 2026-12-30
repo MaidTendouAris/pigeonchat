@@ -59,6 +59,7 @@ pub fn dpapi(bytes: &[u8], encrypt: bool, label: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Wire compatibility boundary for both QUIC and WSS. Bump for incompatible changes.
 pub const VERSION: u16 = 3;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -83,20 +84,23 @@ pub fn parse_stable_release(release: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Clients and servers must share the same protocol version and `MAJOR.MINOR` release series.
-/// Patch bumps (`X.Y.Z -> X.Y.(Z+1)`) are client-only changes and remain compatible with `X.Y.*` servers.
+/// Only `protocol` determines connection compatibility. The other fields describe
+/// the running server for diagnostics and release discovery.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerBuild {
     pub protocol: u16,
+    #[serde(default)]
     pub release: String,
+    #[serde(default)]
     pub target: ServerTarget,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerTarget {
     WindowsX64,
     LinuxX64,
+    #[default]
     #[serde(other)]
     Other,
 }
@@ -128,17 +132,9 @@ impl ServerBuild {
         }
     }
 
-    pub fn matches_client(&self, protocol: u16, release: &str) -> bool {
-        if self.protocol != protocol {
-            return false;
-        }
-        match (
-            parse_stable_release(&self.release),
-            parse_stable_release(release),
-        ) {
-            (Some((s_maj, s_min, _)), Some((c_maj, c_min, _))) => s_maj == c_maj && s_min == c_min,
-            _ => !release.is_empty() && self.release == release,
-        }
+    /// The release argument is retained for callers of the original API.
+    pub fn matches_client(&self, protocol: u16, _release: &str) -> bool {
+        self.protocol == protocol
     }
 }
 pub const ALPN: &[u8] = b"pigeonchat/1";
@@ -992,6 +988,8 @@ pub enum ServerFrame {
         notice: Box<bot::Notice>,
     },
     InviteInventory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<Uuid>,
         inventory: InviteInventory,
     },
     MessageChanged {
@@ -1043,6 +1041,8 @@ pub enum ServerFrame {
         by_admin: bool,
     },
     SearchResults {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<Uuid>,
         #[serde(default)]
         scope: SearchScope,
         channel: ChannelId,
@@ -1284,40 +1284,32 @@ mod tests {
     }
 
     #[test]
-    fn server_build_matches_major_minor_series_and_protocol() {
-        let server = ServerBuild {
-            protocol: VERSION,
-            release: "0.2.0".into(),
-            target: ServerTarget::LinuxX64,
-        };
-        // Same major.minor with any patch version is compatible.
-        assert!(server.matches_client(VERSION, "0.2.0"));
-        assert!(server.matches_client(VERSION, "0.2.1"));
-        assert!(server.matches_client(VERSION, "0.2.99"));
-        // Server on a higher patch still accepts same major.minor client.
-        let server_patched = ServerBuild {
-            release: "0.2.3".into(),
-            ..server.clone()
-        };
-        assert!(server_patched.matches_client(VERSION, "0.2.0"));
-        // Different minor, major, protocol, empty, or prerelease/build tags are rejected.
-        assert!(!server.matches_client(VERSION, "0.1.3"));
-        assert!(!server.matches_client(VERSION, "0.3.0"));
-        assert!(!server.matches_client(VERSION, "1.2.0"));
-        assert!(!server.matches_client(VERSION - 1, "0.2.0"));
-        assert!(!server.matches_client(VERSION, ""));
-        assert!(!server.matches_client(VERSION, "0.2.0-rc.1"));
-        assert!(!server.matches_client(VERSION, "0.2.0+build"));
-        assert!(!server.matches_client(VERSION, "0.02.0"));
-        assert!(!server.matches_client(VERSION, "0.2"));
-        // Prereleases still require exact match.
-        let pre = ServerBuild {
-            release: "0.2.0-pre.1".into(),
-            ..server
-        };
-        assert!(pre.matches_client(VERSION, "0.2.0-pre.1"));
-        assert!(!pre.matches_client(VERSION, "0.2.0-pre.2"));
-        assert!(!pre.matches_client(VERSION, "0.2.0"));
+    fn handshake_only_compares_protocol_versions() {
+        let server = ServerBuild::local();
+        for release in [APP_VERSION, "0.1.0", "999.0.0", "1.0.0-rc.1+dev", "dev", ""] {
+            assert!(server.matches_client(VERSION, release));
+            assert!(!server.matches_client(VERSION - 1, release));
+            assert!(!server.matches_client(VERSION + 1, release));
+        }
+    }
+
+    #[test]
+    fn protocol_is_required_even_when_release_metadata_is_absent() {
+        let server: ServerBuild =
+            serde_json::from_value(serde_json::json!({"protocol": VERSION})).unwrap();
+        assert!(server.matches_client(VERSION, APP_VERSION));
+        assert!(server.release.is_empty());
+        assert_eq!(server.target, ServerTarget::Other);
+        assert!(
+            serde_json::from_value::<ServerBuild>(serde_json::json!({"release": APP_VERSION}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ClientFrame>(
+                serde_json::json!({"type":"hello","app_version":APP_VERSION})
+            )
+            .is_err()
+        );
     }
 
     #[test]

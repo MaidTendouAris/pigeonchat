@@ -1805,17 +1805,19 @@ GitHub 发布页	GitHub releases
 每 24 小时自动检查	Check automatically every 24 hours
 仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。	Stable releases only. You choose when to download and restart. The server and community data stay untouched.
 正在安装并重启…	Installing and restarting…
-已通过 SHA-256 校验。请先保存草稿；服务端与客户端前两位版本一致即可连接。	SHA-256 verified. Save your drafts; clients connect as long as MAJOR.MINOR matches the server.
+已通过 SHA-256 校验。请先保存草稿，再安装更新。	SHA-256 verified. Save your drafts before installing the update.
 此正式版没有适用于当前服务器的可校验程序。	No verifiable server package for this platform in this release.
 请先断开服务器连接，再安装更新。	Disconnect from the server before installing the update.
-仅末位版本号变更时无需升级服务端；前两位版本号变更时请与服主同步升级。	Patch-only updates do not require upgrading the server; coordinate with the owner when MAJOR.MINOR changes.
+连接需要相同的协议版本。旧版服务端可能仍限制客户端版本，升级前请查看发布说明。	Connections require the same protocol version. Older servers may still restrict client versions. Check the release notes before updating.
 版本不匹配，请使用前两位版本匹配服务端 {} 的客户端（协议 v{}）或联系服主。	Version mismatch. Use a client matching server {}'s MAJOR.MINOR version (protocol v{}) or contact the owner.
-服务端版本不匹配或缺少版本信息，请确认两端前两位版本一致或联系服主。当前客户端 {}（协议 v{}）	Server version missing or incompatible. Ensure MAJOR.MINOR matches or contact the owner. Your client is {} (protocol v{}).
+协议版本不匹配。服务端需要协议 v{}，客户端使用协议 v{}。	Protocol mismatch. The server requires protocol v{}, but the client uses v{}.
+服务端未提供协议版本，无法确认兼容性。	The server did not provide a protocol version. Compatibility cannot be verified.
+服务端未提供应用版本，无法检查更新。	The server did not report its application version. Cannot check for updates.
 检查服务端更新	Check server updates
 服务端已是最新版本。	The server is up to date.
 服务器正在维护，请稍后再连接	Server maintenance in progress. Reconnect later.
 查看发布说明	Release notes
-请在服务器本机备份并升级；服务端变更前两位版本后，客户端须同步升级至同系列版本。	Back up and update on the server host; clients must upgrade to the matching MAJOR.MINOR series.
+请在服务器本机备份并升级。协议版本变更时，请通知成员更新客户端。	Back up and update on the server host. If the protocol changes, ask members to update their clients.
 请等待文件传输和身份备份操作结束。	Wait for file transfers and identity operations to finish.
 安装并重启	Install and restart
 放弃本次下载	Discard download
@@ -2209,6 +2211,7 @@ Linux 显示的八位配对码	Eight-digit pairing code from Linux
 他人进入服务器	Visible member joins server
 他人退出服务器	Visible member leaves server
 自己进入语音频道	You join a voice channel
+自己切换语音频道	You switch voice channels
 自己离开语音频道	You leave a voice channel
 他人进入当前语音频道	Member joins your voice channel
 他人离开当前语音频道	Member leaves your voice channel

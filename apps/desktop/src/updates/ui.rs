@@ -250,7 +250,7 @@ impl Workspace {
             let blocked = self.restart_blocked();
             return controls
                 .child(secondary(tr(
-                    "已通过 SHA-256 校验。请先保存草稿；服务端与客户端前两位版本一致即可连接。",
+                    "已通过 SHA-256 校验。请先保存草稿，再安装更新。",
                 )))
                 .children(updates.server.is_some().then(|| {
                     secondary(tr("请先断开服务器连接，再安装更新。")).text_color(rgb(RED))
@@ -290,7 +290,7 @@ impl Workspace {
         }
         controls
             .child(secondary(tr(
-                "仅末位版本号变更时无需升级服务端；前两位版本号变更时请与服主同步升级。",
+                "连接需要相同的协议版本。旧版服务端可能仍限制客户端版本，升级前请查看发布说明。",
             )))
             .child(
                 row().child(

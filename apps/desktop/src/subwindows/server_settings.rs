@@ -1358,7 +1358,7 @@ impl SubWindow {
                 );
                 if let Some(page) = ws.updates.server_release_page() {
                     build = build.child(secondary(crate::i18n::tr(
-                        "请在服务器本机备份并升级；服务端变更前两位版本后，客户端须同步升级至同系列版本。",
+                        "请在服务器本机备份并升级。协议版本变更时，请通知成员更新客户端。",
                     )));
                     buttons = buttons.child(
                         win_action(

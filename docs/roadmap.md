@@ -1,6 +1,6 @@
 # TeamSpeak 3 对齐路线图
 
-PigeonChat 的目标是用 Rust 与 GPUI 对齐 TeamSpeak 3 的桌面端和自托管功能，排除 TeamSpeak 账号。项目使用独立的 PigeonChat 协议，客户端与服务端需要配套使用。下表按项目当前实现归类，尚未完成逐项等价验收。参见 [TeamSpeak 的频道模型](https://business.teamspeak.com/features/channels/channel-basics/)及[书签使用方式](https://support.teamspeak.com/hc/en-us/articles/360002712497-How-do-i-use-bookmarks)。
+PigeonChat 的目标是用 Rust 与 GPUI 对齐 TeamSpeak 3 的桌面端和自托管功能，排除 TeamSpeak 账号。项目使用独立的 PigeonChat 协议，客户端与服务端按[协议号](versioning.md)检查兼容性。下表按项目当前实现归类，尚未完成逐项等价验收。参见 [TeamSpeak 的频道模型](https://business.teamspeak.com/features/channels/channel-basics/)及[书签使用方式](https://support.teamspeak.com/hc/en-us/articles/360002712497-How-do-i-use-bookmarks)。
 
 | 方向 | 当前 | 后续 |
 | --- | --- | --- |

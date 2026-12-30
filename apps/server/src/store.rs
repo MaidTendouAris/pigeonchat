@@ -416,6 +416,28 @@ impl Store {
         }
         if channel.text_only {
             tx.execute("INSERT OR IGNORE INTO text_channels VALUES(?1)", [id])?;
+        } else if !new && tx.execute("DELETE FROM text_channels WHERE id=?1", [id])? != 0 {
+            // Guard the conversion in the same write transaction as the channel edit.
+            // Returning an error rolls back the membership and read cursor changes.
+            ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE channel=?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0)
+                )?,
+                "有历史消息的文字频道不能转换类型"
+            );
+            let has_vault:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments')",
+                [], |row|row.get(0)
+            )?;
+            if has_vault {
+                let has_files:bool=tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE json_extract(card, '$.file.target.Room')=?1)",
+                    [id],|row|row.get(0)
+                )?;
+                ensure!(!has_files, "有附件的文字频道不能转换类型");
+            }
         }
         if let Some(password) = password {
             tx.execute(
@@ -1431,6 +1453,61 @@ fn audit(db: &Connection, actor: &str, action: &str, target: &str) -> Result<()>
 mod tests {
     use super::*;
     use pigeon_protocol::{DEFAULT_TEXT, DEFAULT_VOICE};
+
+    #[test]
+    fn channel_conversion_keeps_history_and_attachments_intact() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("community.sqlite3");
+        let db = Store::open(&path, 7)?;
+        let mut room = db.channels()?.into_iter().find(|c| c.text_only).unwrap();
+        room.name = "conversion".into();
+        room.id = db.save_channel("owner", &room, true, None)?;
+        let id = room.id;
+        room.text_only = false;
+        room.voice_kbps = Some(24);
+        db.db
+            .execute_batch("CREATE TABLE attachments(card TEXT NOT NULL);")?;
+        let target = pigeon_protocol::files::Target::Room(id);
+        let card = serde_json::json!({"file":{"target":target}});
+        db.db
+            .execute("INSERT INTO attachments VALUES(?1)", [card.to_string()])?;
+        assert!(
+            db.save_channel("owner", &room, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("附件")
+        );
+        assert!(
+            db.channels()?
+                .iter()
+                .any(|c| c.id == id && c.text_only && c.voice_kbps.is_none())
+        );
+        db.db.execute("DELETE FROM attachments", [])?;
+        db.say(
+            "owner",
+            "owner",
+            uuid::Uuid::new_v4(),
+            id,
+            "keep this",
+            None,
+        )?;
+        assert!(
+            db.save_channel("owner", &room, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("历史消息")
+        );
+        drop(db);
+        let reopened = Store::open(&path, 7)?;
+        assert!(
+            reopened
+                .channels()?
+                .iter()
+                .any(|c| c.id == id && c.text_only)
+        );
+        assert_eq!(reopened.history(id, None)?.0[0].text, "keep this");
+        Ok(())
+    }
 
     #[test]
     fn housekeeping_keeps_referenced_guests_and_recent_audit() -> Result<()> {
