@@ -9,6 +9,26 @@ use std::{
 };
 
 struct Running(Child);
+
+#[test]
+fn maintenance_cli_uses_ascii_for_help_and_diagnostics() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for action in [
+        "check", "stage", "plan", "apply", "rollback", "keygen", "sign",
+    ] {
+        let help = Command::new(env!("CARGO_BIN_EXE_pigeon-update"))
+            .args([action, "--help"])
+            .output()?;
+        assert!(help.status.success() && help.stdout.is_ascii() && help.stderr.is_ascii());
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_pigeon-update"))
+        .current_dir(temp.path())
+        .args(["check", "--server", "不存在"])
+        .output()?;
+    assert!(!missing.status.success() && missing.stderr.is_ascii());
+    assert!(String::from_utf8(missing.stderr)?.contains("Could not locate server binary"));
+    Ok(())
+}
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();

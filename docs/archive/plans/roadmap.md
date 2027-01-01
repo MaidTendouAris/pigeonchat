@@ -1,6 +1,8 @@
 # TeamSpeak 3 对齐路线图
 
-PigeonChat 的目标是用 Rust 与 GPUI 对齐 TeamSpeak 3 的桌面端和自托管功能，排除 TeamSpeak 账号。项目使用独立的 PigeonChat 协议，客户端与服务端按[协议号](versioning.md)检查兼容性。下表按项目当前实现归类，尚未完成逐项等价验收。参见 [TeamSpeak 的频道模型](https://business.teamspeak.com/features/channels/channel-basics/)及[书签使用方式](https://support.teamspeak.com/hc/en-us/articles/360002712497-How-do-i-use-bookmarks)。
+> 本文已归档，保留当时的设计、行为或测试结果。请从[当前文档](../../README.md)查阅现行用法。另见[归档目录](../README.md)。
+
+PigeonChat 的目标是用 Rust 与 GPUI 对齐 TeamSpeak 3 的桌面端和自托管功能，排除 TeamSpeak 账号。项目使用独立的 PigeonChat 协议，客户端与服务端按[协议号](../../versioning.md)检查兼容性。下表按项目当前实现归类，尚未完成逐项等价验收。参见 [TeamSpeak 的频道模型](https://business.teamspeak.com/features/channels/channel-basics/)及[书签使用方式](https://support.teamspeak.com/hc/en-us/articles/360002712497-How-do-i-use-bookmarks)。
 
 | 方向 | 当前 | 后续 |
 | --- | --- | --- |
@@ -31,4 +33,4 @@ PigeonChat 的目标是用 Rust 与 GPUI 对齐 TeamSpeak 3 的桌面端和自�
 
 ## 实验性规划
 
-0.6.0 加入了[Bot、内嵌 MCP 与 Linux 无界面客户端](bot-mcp.md)。语音流仍在实验，多用户语音与长时间常驻验证仍待完成。验收范围见[规划](bot-mcp-plan.md)。
+0.6.0 加入了[Bot、内嵌 MCP 与 Linux 无界面客户端](../../bot-mcp.md)。语音流仍在实验，多用户语音与长时间常驻验证仍待完成。验收范围见[规划](bot-mcp-plan.md)。

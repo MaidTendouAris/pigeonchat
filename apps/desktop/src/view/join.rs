@@ -86,9 +86,6 @@ impl Workspace {
                                 .child(secondary(self.profile.address.clone()).truncate()),
                         ),
                 )
-                .child(secondary(tr(
-                    "返回当前服务器，或断开后切换到另一个服务器。",
-                )))
                 .child(
                     action(
                         "return-connection",
@@ -361,11 +358,16 @@ impl Workspace {
                                 .child(
                                     row()
                                         .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(tr("端口")),
-                                        )
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                            help_label(
+                                                "join-port",
+                                                tr("端口"),
+                                                localized!(
+                                                    "留空使用默认端口 {default}。",
+                                                    "Leave blank to use port {default}."
+                                                ),
+                                            ),
+                                        ))
                                         .child(
                                             div().w(px(108.)).child(
                                                 Input::new(&self.fields.port)
@@ -397,14 +399,9 @@ impl Workspace {
                                             )
                                         }),
                                 )
-                                .child(if invalid {
+                                .children(invalid.then(|| {
                                     secondary(tr("端口须为 1–65535")).text_color(rgb(RED))
-                                } else {
-                                    secondary(localized!(
-                                        "留空使用默认端口 {default}。",
-                                        "Leave blank to use port {default}."
-                                    ))
-                                }),
+                                })),
                         ),
                     ),
                 )

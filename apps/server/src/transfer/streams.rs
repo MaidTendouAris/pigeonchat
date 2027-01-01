@@ -18,7 +18,7 @@ fn checked_headers(
     let size = if partial { 1 } else { file.size };
     ensure!(
         length.to_str().ok().and_then(|v| v.parse::<u64>().ok()) == Some(size),
-        "R2 对象长度不符"
+        "R2 object length mismatch"
     );
     if partial {
         let Some(range) = headers.get(CONTENT_RANGE) else {
@@ -26,16 +26,16 @@ fn checked_headers(
         };
         ensure!(
             range.as_bytes() == format!("bytes 0-0/{}", file.size).as_bytes(),
-            "R2 返回的对象范围不符"
+            "Unexpected R2 byte range"
         );
     }
     let Some(checksum) = headers.get("x-amz-checksum-sha256") else {
         return Ok(false);
     };
-    let expected = r2_checksum(&file.sha256).context("附件校验信息无效")?;
+    let expected = r2_checksum(&file.sha256).context("Invalid attachment checksum")?;
     ensure!(
         checksum.as_bytes() == expected.as_bytes(),
-        "R2 文件校验失败"
+        "R2 checksum mismatch"
     );
     Ok(true)
 }
@@ -95,7 +95,7 @@ async fn cloud_reader(url: &R2Url, size: u64) -> Result<Reader> {
     );
     let stream = response
         .bytes_stream()
-        .map_err(|_| std::io::Error::other("R2 下载中断"));
+        .map_err(|_| std::io::Error::other("R2 download interrupted"));
     Ok(Box::new(tokio_util::io::StreamReader::new(stream)))
 }
 use std::path::PathBuf;
@@ -183,7 +183,8 @@ impl Transfer {
         if !cloud.keep_local
             && let Some((head, probe)) = &cloud.probes
         {
-            let client = r2::http()?;
+            let client = r2::http()
+                .map_err(|_| anyhow::anyhow!("Could not initialize HTTPS for R2 verification"))?;
             let mut requests = vec![(client.head(&head.0), reqwest::StatusCode::OK)];
             if size > 0 {
                 requests.push((
@@ -200,7 +201,7 @@ impl Transfer {
                 };
                 ensure!(
                     response.status() != reqwest::StatusCode::NOT_FOUND,
-                    "R2 对象不存在"
+                    "R2 object not found"
                 );
                 if response.status() == status
                     && checked_headers(
@@ -215,10 +216,13 @@ impl Transfer {
         }
         // Older uploaders, local copies and stores without a checksum still
         // pass through the voice-aware reader and full digest verification.
-        let mut reader = cloud_reader(&cloud.url, size).await?;
+        let mut reader = cloud_reader(&cloud.url, size).await.map_err(|_| {
+            anyhow::anyhow!("Could not open the expected R2 object for verification")
+        })?;
         let mut local = if cloud.keep_local {
-            let src = self.path.as_ref().context("附件记录已失效")?;
-            let temp = tempfile::NamedTempFile::new_in(src.parent().context("附件路径异常")?)?;
+            let src = self.path.as_ref().context("Attachment record expired")?;
+            let temp =
+                tempfile::NamedTempFile::new_in(src.parent().context("Invalid attachment path")?)?;
             let (file, path) = temp.into_parts();
             Some((tokio::fs::File::from_std(file), path))
         } else {
@@ -228,7 +232,10 @@ impl Transfer {
         let mut hash = hasher();
         let mut buf = vec![0; CHUNK];
         while remaining > 0 {
-            let n = self.credit(remaining).await?;
+            let n = self
+                .credit(remaining)
+                .await
+                .map_err(|_| anyhow::anyhow!("Transfer credit unavailable"))?;
             reader.read_exact(&mut buf[..n]).await?;
             self.meter[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             hash.update(&buf[..n]);
@@ -239,7 +246,7 @@ impl Transfer {
         }
         ensure!(
             reader.read(&mut [0; 1]).await? == 0 && matches_hash(hash, &self.file.sha256),
-            "R2 文件校验失败"
+            "R2 checksum mismatch"
         );
         if let Some((mut file, temp)) = local {
             file.flush().await?;
@@ -257,10 +264,12 @@ impl Transfer {
         let mut remote: Option<Reader> = None;
         if self.up.is_some() && !relay {
             if let Some(cloud) = self.cloud.take()
-                && let Ok(()) = self
-                    .verify_remote(&cloud)
-                    .await
-                    .inspect_err(|e| eprintln!("R2 验证失败（{e}），回退本地传输"))
+                && let Ok(()) = self.verify_remote(&cloud).await.inspect_err(|error| {
+                    eprintln!(
+                        "R2 verification failed ({}). Falling back to local transfer.",
+                        crate::console::diagnostic(error)
+                    )
+                })
             {
                 let up = self.up.as_mut().unwrap();
                 bounded(async {

@@ -185,30 +185,29 @@ impl Workspace {
         );
         let label = tr("每 24 小时自动检查");
         column().gap_3().child(status).child(
-            card()
-                .gap_2()
-                .child(
-                    row()
-                        .gap_3()
-                        .justify_between()
-                        .child(div().min_w_0().child(label))
-                        .child(
-                            Switch::new("update-auto")
-                                .accessibility_label(label)
-                                .checked(!history.disabled)
-                                .on_change(cx.listener(|ws, enabled: &bool, _, cx| {
-                                    ws.updates.history.disabled = !*enabled;
-                                    ws.updates.save();
-                                    if *enabled {
-                                        ws.check_updates(false, cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(secondary(tr(
-                    "仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。",
-                ))),
+            card().gap_2().child(
+                row()
+                    .gap_3()
+                    .justify_between()
+                    .child(crate::view::help_label(
+                        "update-auto",
+                        label,
+                        tr("只检查正式版。下载和重启前都会请你确认。"),
+                    ))
+                    .child(
+                        Switch::new("update-auto")
+                            .accessibility_label(label)
+                            .checked(!history.disabled)
+                            .on_change(cx.listener(|ws, enabled: &bool, _, cx| {
+                                ws.updates.history.disabled = !*enabled;
+                                ws.updates.save();
+                                if *enabled {
+                                    ws.check_updates(false, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            ),
         )
     }
 

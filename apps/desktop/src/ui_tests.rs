@@ -1641,6 +1641,52 @@ fn bookmarks_connections_and_server_settings_flows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_help_appears_only_while_hovering_the_question_mark(cx: &mut TestAppContext) {
+    let (model, visual, _dir, _runtime) = client(cx);
+    visual.simulate_resize(size(px(790.), px(900.)));
+    visual.update(|w, cx| {
+        model.update(cx, |ws, cx| {
+            ws.open_settings(SettingsPage::Notifications);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("help-tooltip").is_none());
+    });
+    for language in [
+        pigeon_client::Language::English,
+        pigeon_client::Language::SimplifiedChinese,
+    ] {
+        crate::i18n::apply(language);
+        let (target, control) = visual.update(|w, cx| {
+            w.render_frame(cx);
+            let help = w
+                .find((gpui_kit::ElementId::from("help"), "sound-pack"))
+                .bounds();
+            (help.center(), w.find("import-sound-pack").bounds().center())
+        });
+        for (point, visible) in [(target, true), (control, false)] {
+            visual.simulate_mouse_move(point, None, Default::default());
+            visual.run_until_parked();
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(850));
+            visual.run_until_parked();
+            visual.update(|w, cx| {
+                w.render_frame(cx);
+                let tip = w.try_find("help-tooltip");
+                assert_eq!(tip.is_some(), visible);
+                if let Some(tip) = tip {
+                    let bounds = tip.bounds();
+                    assert!(bounds.size.width <= px(280.));
+                    assert!(bounds.size.height > px(19.));
+                    assert!(bounds.right() <= w.viewport_size().width);
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn settings_notifications_stack_vertically_and_identity_tabs_switch(cx: &mut TestAppContext) {
     let (model, visual, _temp, _runtime) = client(cx);
     visual.simulate_resize(size(px(790.), px(900.)));

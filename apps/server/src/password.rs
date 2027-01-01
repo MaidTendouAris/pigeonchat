@@ -38,7 +38,7 @@ impl ServerPassword {
         data.try_into()
             .map(Self)
             .ok()
-            .context("服务器密码记录格式有误")
+            .context("Invalid server password record")
     }
 
     pub fn record(&self) -> &[u8] {

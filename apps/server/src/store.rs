@@ -49,7 +49,7 @@ impl Settings {
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("server.json");
         let settings: Self = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).context("读取 server.json")?,
+            Ok(data) => serde_json::from_slice(&data).context("Could not parse server.json")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let defaults = Self::default();
                 fs::write(path, serde_json::to_vec_pretty(&defaults)?)?;
@@ -59,7 +59,7 @@ impl Settings {
         };
         ensure!(
             (1..=80).contains(&settings.name.trim().chars().count()),
-            "服务器名称须为 1–80 字"
+            "The server name must contain 1 to 80 characters"
         );
         settings.security.validate()?;
         Ok(settings)
@@ -288,7 +288,7 @@ impl Store {
     pub fn reset_owner_token(&self) -> Result<String> {
         let mut secret = [0; 24];
         rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut secret)
-            .map_err(|_| anyhow::anyhow!("无法生成服主令牌"))?;
+            .map_err(|_| anyhow::anyhow!("Could not generate the one-time owner token"))?;
         let token = hex::encode(secret);
         let hash = digest::digest(&digest::SHA256, token.as_bytes());
         let changed = self.db.execute(
@@ -296,7 +296,7 @@ impl Store {
              SELECT 'owner_token', ?1 WHERE NOT EXISTS(SELECT 1 FROM users WHERE role = 3)",
             [hash.as_ref()],
         )?;
-        ensure!(changed == 1, "服主权限已经绑定");
+        ensure!(changed == 1, "Server ownership has already been claimed");
         Ok(token)
     }
 
@@ -651,7 +651,7 @@ impl Store {
             .unwrap_or(pigeon_protocol::DEFAULT_MAX_SESSIONS);
         ensure!(
             (1..=pigeon_protocol::MAX_SESSIONS).contains(&limit),
-            "服务器人数上限配置无效"
+            "Invalid session limit in the server database"
         );
         Ok(limit)
     }
@@ -1041,7 +1041,9 @@ impl Store {
             .map(|b| serde_json::from_slice(&b))
             .transpose()?
             .unwrap_or_default();
-        policy.validate()?;
+        policy
+            .validate()
+            .map_err(|_| anyhow::anyhow!("Invalid chat policy in the server database"))?;
         policy.days = policy.days.min(self.history_days.max(1));
         Ok(policy)
     }
@@ -1371,12 +1373,12 @@ impl Store {
     }
 
     pub fn backup(source: &Path, destination: &Path) -> Result<()> {
-        ensure!(source.is_file(), "数据库不存在");
+        ensure!(source.is_file(), "Server database not found");
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(destination)
-            .context("备份目标必须为尚不存在的文件")?;
+            .context("The backup destination must be a new file")?;
         let result =
             Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .and_then(|db| db.backup(rusqlite::DatabaseName::Main, destination, None));

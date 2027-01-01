@@ -268,12 +268,12 @@ impl Workspace {
         let has_offline_dir = self
             .tools()
             .is_some_and(|t| !t.offline.is_empty() && t.mail_days > 0);
-        panel_scroll(self, "directs", crate::i18n::tr("私聊"), cx)
-            .child(secondary(if can_offline {
-                crate::i18n::tr("选择成员发起私聊或一对一文件；对方离线时自动转为离线留言。")
-            } else {
-                crate::i18n::tr("选择在线成员发送私聊消息或一对一文件。")
-            }))
+        let title = crate::view::optional_help_label(
+            "directs",
+            crate::i18n::tr("私聊"),
+            can_offline.then(|| crate::i18n::tr("对方离线时，发送的消息会自动转为离线留言。")),
+        );
+        panel_scroll(self, "directs", title, cx)
             .children(
                 (!state.chat.direct && !can_offline)
                     .then(|| badge(crate::i18n::tr("服主未开启私聊消息"), RED, RED_BG)),

@@ -18,6 +18,8 @@ Bot 功能从 0.6.0 引入。桌面端、Linux CLI 和服务端按[协议号](ve
 
 解压 [Linux x64 正式版](https://github.com/MaidTendouAris/pigeonchat/releases/latest)后，在解压目录运行 `./pigeonchat -nogui --pair`。无需桌面显示、麦克风或声卡。
 
+Windows 便携包中的 `pigeon-desktop.exe` 也可以用 `-nogui` 进入同一命令行入口。例如在 PowerShell 运行 `.\pigeon-desktop.exe -nogui --help`。用户服务相关命令仅适用于 Linux。
+
 也可在有 Rust 工具链的 Linux 上单独编译 CLI。需要原生编译工具和 CMake 或可用的 libopus 开发包。
 
 ```bash
@@ -39,7 +41,7 @@ cargo build --locked --release -p pigeon-bot
 
 签发命令会向当前终端输出一次密钥。不要将输出写入工单、共享日志或仓库。首次签发默认具备引用回复，后续签发默认不具备写权限。设置 Agent 的环境变量后，可在同一环境中用 `./pigeonchat --test` 只读调用 `get_self`。已有凭据可用 `./pigeonchat --mcp-config --revoke Codex` 撤销。
 
-所有命令都支持 `--profile NAME`，默认 `default`。一个配置档绑定一个社区。其他社区请使用新配置档和独立端口。配对时可指定 `--address`、`--device` 和 `--port`，后续用 `--setup` 修改本机端口及文件交换目录。重配会重置本机 Agent 配置。配置目录默认位于系统本地数据目录的 `PigeonChat/bots/NAME` 下，设置 `PIGEONCHAT_PROFILE` 可替换根目录。请使用专用非特权账户。Linux 依靠账号与目录权限保护密钥，目录权限为 0700。可用服务凭据目录 `CREDENTIALS_DIRECTORY` 中的 `server-password` 提供密码，配对与常驻应使用同一来源。
+用 `--profile NAME` 指定配置档，默认 `default`。名称由 1 至 80 个英文字母、数字、短横线或下划线组成。一个配置档绑定一个社区。其他社区请使用新配置档和独立端口。配对时用 `--address` 指定社区地址（如 `chat.example.com:32579`），`--device` 指定设备名，`--port` 指定本机 MCP 监听端口（默认 `32580`），后续用 `--setup` 修改本机端口及文件交换目录。重配会重置本机 Agent 配置。配置目录默认位于系统本地数据目录的 `PigeonChat/bots/NAME` 下，设置 `PIGEONCHAT_PROFILE` 可替换根目录。请使用专用非特权账户。Linux 依靠账号与目录权限保护密钥，目录权限为 0700。可用服务凭据目录 `CREDENTIALS_DIRECTORY` 中的 `server-password` 提供密码，配对与常驻应使用同一来源。
 
 先结束配对前台进程，再选前台或用户服务运行。无 systemd 时使用前台命令交给进程管理器。系统需支持用户服务，并允许该用户在注销后继续运行，方可无人登录常驻。安装服务前将二进制放到稳定路径。单个配置档只允许一个实例。
 
@@ -64,7 +66,7 @@ url = "http://127.0.0.1:32580/mcp"
 bearer_token_env_var = "PIGEONCHAT_MCP_TOKEN"
 ```
 
-完整目录共 59 个工具。以运行时 `tools/list` 为准，参数定义见 [tools.rs](../crates/bot/src/tools.rs)。最小文字流程如下。
+0.7.1 的[工具定义](../crates/bot/src/tools.rs)包含 59 项，实际可见工具以当前 Agent 的 `tools/list` 为准。首次接入可按下面的步骤验证文字收发。
 
 1. 用 `get_self` 和 `list_channels` 检查机器人身份与可见频道。成员 ID 是单个 Bot 范围内的不透明标识。
 2. 调用 `subscribe_events`，默认订阅允许频道的 `message.mentioned`。在真人桌面端输入 @，从候选列表选中该 Bot。直接粘贴同名文本不会触发。切换文字频道不影响独立订阅。
@@ -104,6 +106,13 @@ bearer_token_env_var = "PIGEONCHAT_MCP_TOKEN"
 `join_voice` 让 Bot 成为独立语音成员。可独立静音、调整音量、播放 48 kHz 单声道 PCM16 WAV 和停止播放。成员默认不发送任何音频给机器人。每位发言人可在机器人设置中单独允许或撤回。声音可能被外部服务处理。离开频道、权限变化、断线或撤回时，旧输入句柄可能失效，需按当前授权重新打开。定向喊话和其他机器人的声音不进入输入流。
 
 `open_audio_input` 和 `open_audio_output` 返回本地流句柄。向同一主机的 `/audio` 地址发 POST 请求，携带相同 Bearer 凭据和 `X-Pigeon-Stream`。发送 1920 字节为一帧 20 ms、48 kHz、单声道、有符号 16 位小端 PCM。读取时用空请求体，204 表示暂无数据，200 返回音频，`X-Pigeon-Speaker` 标识发言人的语音会话。读取过慢会丢弃旧帧。写入时，WAV 正在播放返回 HTTP 409，输出队列已满返回 HTTP 429。这两种情况都没有接收该帧，请等待后再写入。用 `close_audio_stream` 释放句柄。识别、合成、回声控制和模型对话均由外部程序负责。
+
+## 升级与恢复
+
+- 从 0.6.x 升级时，请与服主协调更新服务端、桌面端和 Linux 设备。即便都使用协议 v3，旧端仍可能拒绝不同系列的程序。见[版本约定](versioning.md#从旧版过渡)。
+- 服务器执行 `drain` 前，停止 Bot 进程。使用用户服务时运行 `./pigeonchat --stop`，多配置档需分别指定 `--profile NAME`。保留配置目录，替换程序后用原路径和配置档重新启动。如果改变了可执行文件路径，请重新注册用户服务。
+- 正常升级保留原数据库中的设备绑定。服务端内置 `backup` 与 `backup-full` 会移除备份中的设备绑定。恢复备份后需重新配对、确认授权、签发 Agent 凭据并更新 Agent 配置。
+- 用 `--status` 核对社区和 MCP 状态，再用配置了 `PIGEONCHAT_MCP_TOKEN` 的终端运行 `./pigeonchat --test`。检查权限和订阅后再恢复自动回复。
 
 ## 复测
 

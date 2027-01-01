@@ -1,6 +1,6 @@
 use super::*;
 use crate::appearance::rgb;
-use crate::view::{MUTED, PAPER};
+use crate::view::{MUTED, PAPER, labeled_field};
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(super) enum BookmarkForm {
@@ -209,9 +209,7 @@ impl Workspace {
                     .p_3()
                     .rounded_md()
                     .bg(rgb(WASH))
-                    .child(secondary(
-                        crate::i18n::tr("尚未保存服务器书签。保存常用服务器后，可从左侧栏和连接页一键连接，并自动应用专用昵称与默认频道。"),
-                    )),
+                    .child(secondary(crate::i18n::tr("尚未保存服务器书签。"))),
             );
         } else {
             bookmarks_card = bookmarks_card.children(
@@ -225,10 +223,10 @@ impl Workspace {
 
         let save_password_hint = if cfg!(windows) {
             crate::i18n::tr(
-                "连接加密服务器成功后，使用当前 Windows 账户 DPAPI 加密保存在本机，下次连接自动填充。",
+                "连接成功后，密码会用当前 Windows 账户加密保存在本机，下次连接自动填充。",
             )
         } else {
-            crate::i18n::tr("连接加密服务器成功后，保存在本机受限权限文件中，下次连接自动填充。")
+            crate::i18n::tr("连接成功后，密码会保存在本机受限权限文件中，下次连接自动填充。")
         };
 
         let mut reconnect_card = group(crate::i18n::tr("连接偏好"))
@@ -236,15 +234,7 @@ impl Workspace {
                 row()
                     .justify_between()
                     .gap_3()
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(crate::i18n::tr("断线后自动重连"))
-                            .child(secondary(crate::i18n::tr(
-                                "网络意外中断时自动尝试重连，恢复后会尽量回到原频道。",
-                            ))),
-                    )
+                    .child(crate::i18n::tr("断线后自动重连"))
                     .child(
                         Switch::new("auto-reconnect")
                             .accessibility_label(crate::i18n::tr("断线后自动重连"))
@@ -262,13 +252,11 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(crate::i18n::tr("自动保存服务器密码"))
-                            .child(secondary(save_password_hint)),
-                    )
+                    .child(help_label(
+                        "save-server-passwords",
+                        crate::i18n::tr("自动保存服务器密码"),
+                        save_password_hint,
+                    ))
                     .child(
                         Switch::new("save-server-passwords")
                             .accessibility_label(crate::i18n::tr("自动保存服务器密码"))
@@ -289,20 +277,11 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(localized!(
-                                "当前已连接 · {}",
-                                "Connected · {}",
-                                state.server
-                            ))
-                            .child(secondary(crate::i18n::tr(
-                                "证书指纹、服主权限、服务器密码和文件传输策略位于「当前服务器」。",
-                            ))),
-                    )
+                    .child(column().min_w_0().flex_1().gap_0p5().child(localized!(
+                        "当前已连接 · {}",
+                        "Connected · {}",
+                        state.server
+                    )))
                     .child(
                         action(
                             "goto-server-settings",
@@ -803,15 +782,14 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                column()
-                    .gap_1()
-                    .child(field_view(
-                        crate::i18n::tr("专用昵称（可选）"),
-                        Input::new(&form.bookmark_nickname),
-                    ))
-                    .child(secondary(nick_hint)),
-            )
+            .child(labeled_field(
+                help_label(
+                    "bookmark-name",
+                    crate::i18n::tr("专用昵称（可选）"),
+                    nick_hint,
+                ),
+                Input::new(&form.bookmark_nickname),
+            ))
             .child(self.bookmark_password_field(editing, cx))
             .child(self.bookmark_channel_field(cx))
             .child(
@@ -1026,8 +1004,8 @@ impl Workspace {
                     row()
                         .gap_2()
                         .items_end()
-                        .child(div().flex_1().min_w_0().child(field_view(
-                            crate::i18n::tr("默认进入频道 ID（可选）"),
+                        .child(div().flex_1().min_w_0().child(labeled_field(
+                            help_label("bookmark-channel", crate::i18n::tr("默认进入频道 ID（可选）"), crate::i18n::tr("留空进入主文字频道。连接服务器后可从频道列表选择，也可以在「频道信息」中查找 ID。")),
                             Input::new(&form.bookmark_channel),
                         )))
                         .children((!trimmed.is_empty()).then(|| {
@@ -1042,13 +1020,9 @@ impl Workspace {
                             )
                         })),
                 )
-                .child(if invalid {
+                .children(invalid.then(|| {
                     secondary(crate::i18n::tr("频道 ID 须为正整数，或留空使用服务器大厅。")).text_color(rgb(RED))
-                } else {
-                    secondary(
-                        crate::i18n::tr("留空默认进入服务器大厅。连接该服务器后可直接从频道列表选择；离线时可在「频道信息」查看频道 ID。"),
-                    )
-                })
+                }))
         }
     }
 
@@ -1070,19 +1044,6 @@ impl Workspace {
                 || raw_password.chars().count() > MAX_SERVER_PASSWORD
                 || raw_password.chars().any(char::is_control));
 
-        let hint = if invalid {
-            localized!(
-                "服务器密码须为 1–{MAX_SERVER_PASSWORD} 字，且不能包含控制字符或全为空白",
-                "Use 1–{MAX_SERVER_PASSWORD} characters without controls or only whitespace"
-            )
-        } else if clearing {
-            crate::i18n::tr("点击下方保存后将清除此服务器的本机密码。").into()
-        } else if has_existing {
-            crate::i18n::tr("留空将保留当前已保存的密码；输入新密码可替换。").into()
-        } else {
-            crate::i18n::tr("可选。填写后连接此服务器时将自动使用，本地加密保存。").into()
-        };
-
         column()
             .gap_1()
             .child(
@@ -1090,11 +1051,11 @@ impl Workspace {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::tr("服务器密码（可选）")),
-                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(help_label(
+                        "bookmark-password",
+                        crate::i18n::tr("服务器密码（可选）"),
+                        crate::i18n::tr("密码保存在本机，连接时自动使用。留空会保留已保存的密码。"),
+                    )))
                     .children(has_existing.then(|| {
                         row()
                             .gap_1p5()
@@ -1131,7 +1092,13 @@ impl Workspace {
                     })),
             )
             .child(Input::new(&form.bookmark_password).disabled(clearing))
-            .child(secondary(hint).text_color(rgb(if invalid { RED } else { MUTED })))
+            .children(invalid.then(|| {
+                secondary(localized!(
+                    "服务器密码须为 1–{MAX_SERVER_PASSWORD} 字，且不能包含控制字符或全为空白",
+                    "Use 1–{MAX_SERVER_PASSWORD} characters without controls or only whitespace"
+                ))
+                .text_color(rgb(RED))
+            }))
     }
 
     fn saved_passwords_card(&self, cx: &Context<Self>) -> Div {
@@ -1160,7 +1127,11 @@ impl Workspace {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(15.))
-                                .child(crate::i18n::tr("已保存的服务器密码")),
+                                .child(help_label(
+                                    "stored-passwords",
+                                    crate::i18n::tr("已保存的服务器密码"),
+                                    storage_hint,
+                                )),
                         )
                         .child(badge(
                             localized!("{count} 台", "{count} servers"),
@@ -1229,116 +1200,113 @@ impl Workspace {
         );
 
         if !open {
-            return container.child(secondary(storage_hint));
+            return container;
         }
 
-        container = container.child(secondary(storage_hint)).children(
-            self.server_passwords
-                .keys()
-                .enumerate()
-                .map(|(index, address)| {
-                    let is_active = self.snapshot.is_some() && self.profile.address == *address;
-                    let bookmark = self
-                        .profile
-                        .bookmarks
-                        .iter()
-                        .find(|entry| entry.address == *address)
-                        .cloned();
-                    let title = bookmark
-                        .as_ref()
-                        .map(|entry| entry.name.clone())
-                        .unwrap_or_else(|| address.clone());
-                    let addr_remove = address.clone();
-                    let key = format!("remove-saved-password:{address}");
-                    let confirming = self.confirm.as_deref() == Some(key.as_str());
-                    row()
-                        .gap_2()
-                        .flex_wrap()
-                        .justify_between()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(rgb(WASH))
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w(px(180.))
-                                .gap_0p5()
-                                .child(
-                                    row()
-                                        .gap_1p5()
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(title),
-                                        )
-                                        .children(is_active.then(|| {
-                                            badge(crate::i18n::tr("当前连接"), GREEN, GREEN_BG)
-                                        })),
+        container = container.children(self.server_passwords.keys().enumerate().map(
+            |(index, address)| {
+                let is_active = self.snapshot.is_some() && self.profile.address == *address;
+                let bookmark = self
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .find(|entry| entry.address == *address)
+                    .cloned();
+                let title = bookmark
+                    .as_ref()
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|| address.clone());
+                let addr_remove = address.clone();
+                let key = format!("remove-saved-password:{address}");
+                let confirming = self.confirm.as_deref() == Some(key.as_str());
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(rgb(WASH))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .gap_0p5()
+                            .child(
+                                row()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(title),
+                                    )
+                                    .children(is_active.then(|| {
+                                        badge(crate::i18n::tr("当前连接"), GREEN, GREEN_BG)
+                                    })),
+                            )
+                            .child(
+                                secondary(localized!(
+                                    "{address} · 已加密保存",
+                                    "{address} · Encrypted"
+                                ))
+                                .font_family("Consolas")
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(bookmark.map(|edit_bookmark| {
+                                action(
+                                    ("edit-saved-pw-bookmark", index),
+                                    crate::i18n::tr("编辑书签"),
+                                    Look::Ghost,
+                                    cx,
+                                    move |this, w, cx| {
+                                        this.confirm = None;
+                                        this.settings.edit(&edit_bookmark, w, cx);
+                                    },
                                 )
-                                .child(
-                                    secondary(localized!(
-                                        "{address} · 已加密保存",
-                                        "{address} · Encrypted"
-                                    ))
-                                    .font_family("Consolas")
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap_1()
-                                .flex_wrap()
-                                .children(bookmark.map(|edit_bookmark| {
-                                    action(
-                                        ("edit-saved-pw-bookmark", index),
-                                        crate::i18n::tr("编辑书签"),
-                                        Look::Ghost,
-                                        cx,
-                                        move |this, w, cx| {
-                                            this.confirm = None;
-                                            this.settings.edit(&edit_bookmark, w, cx);
-                                        },
-                                    )
-                                    .small()
-                                }))
-                                .child(
-                                    action(
-                                        ("remove-saved-password", index),
-                                        if confirming {
-                                            crate::i18n::tr("确认移除")
-                                        } else {
-                                            crate::i18n::tr("移除")
-                                        },
-                                        if confirming {
-                                            Look::Danger
-                                        } else {
-                                            Look::Ghost
-                                        },
-                                        cx,
-                                        move |this, _, _| {
-                                            this.remove_saved_password_confirmed(&addr_remove);
-                                        },
-                                    )
-                                    .small(),
+                                .small()
+                            }))
+                            .child(
+                                action(
+                                    ("remove-saved-password", index),
+                                    if confirming {
+                                        crate::i18n::tr("确认移除")
+                                    } else {
+                                        crate::i18n::tr("移除")
+                                    },
+                                    if confirming {
+                                        Look::Danger
+                                    } else {
+                                        Look::Ghost
+                                    },
+                                    cx,
+                                    move |this, _, _| {
+                                        this.remove_saved_password_confirmed(&addr_remove);
+                                    },
                                 )
-                                .children(confirming.then(|| {
-                                    action(
-                                        ("cancel-remove-saved-password", index),
-                                        crate::i18n::tr("取消"),
-                                        Look::Ghost,
-                                        cx,
-                                        |this, _, _| {
-                                            this.confirm = None;
-                                            this.notice = None;
-                                        },
-                                    )
-                                    .small()
-                                })),
-                        )
-                }),
-        );
+                                .small(),
+                            )
+                            .children(confirming.then(|| {
+                                action(
+                                    ("cancel-remove-saved-password", index),
+                                    crate::i18n::tr("取消"),
+                                    Look::Ghost,
+                                    cx,
+                                    |this, _, _| {
+                                        this.confirm = None;
+                                        this.notice = None;
+                                    },
+                                )
+                                .small()
+                            })),
+                    )
+            },
+        ));
         container
     }
 
@@ -1357,7 +1325,7 @@ impl Workspace {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(15.))
-                                .child(crate::i18n::tr("已信任的服务器证书")),
+                                .child(help_label("trusted-pins", crate::i18n::tr("已信任的服务器证书"), crate::i18n::tr("证书指纹会在首次确认后保存。如果服主更换了证书，移除旧记录后需重新核对指纹。"))),
                         )
                         .child(badge(
                             localized!("{count} 台", "{count} servers"),
@@ -1389,9 +1357,7 @@ impl Workspace {
         );
 
         if !open {
-            return container.child(secondary(
-                crate::i18n::tr("首次连接核对证书指纹后会自动记住，用于防止后续连接被替换。需要更换服务器证书时可在此移除记录。"),
-            ));
+            return container;
         }
 
         container = container.children(self.profile.pins.iter().enumerate().map(
@@ -1522,12 +1488,6 @@ impl Workspace {
                         .child(crate::i18n::tr("当前未连接服务器")),
                 )
                 .child(
-                    secondary(
-                        crate::i18n::tr("连接到服务器后，可在独立窗口中查看服务器证书指纹、领取服主权限、设置服务器密码及配置文件传输策略。"),
-                    )
-                    .text_center(),
-                )
-                .child(
                     row()
                         .gap_2()
                         .flex_wrap()
@@ -1565,12 +1525,6 @@ impl Workspace {
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(16.))
                     .child(state.server.clone()),
-            )
-            .child(
-                secondary(crate::i18n::tr(
-                    "当前服务器设置（概览与访问、消息与频道、文件传输）已在独立子窗口中打开，方便与主聊天窗口并行操作。",
-                ))
-                .text_center(),
             )
             .child(
                 action(

@@ -488,7 +488,7 @@ impl Community {
         let mut base = [0u8; 8];
         SystemRandom::new()
             .fill(&mut base)
-            .map_err(|_| anyhow::anyhow!("无法生成语音会话代号"))?;
+            .map_err(|_| anyhow::anyhow!("Could not generate a voice session ID"))?;
         let password = store.server_password()?;
         let mut chat = store.chat_policy()?;
         if store.retention() == 0 {
@@ -758,12 +758,19 @@ impl Community {
 
     fn record_last_seen(&mut self, id: &str) {
         if let Err(error) = self.store.touch_last_seen(id) {
-            eprintln!("could not update last_seen for {id}: {error}");
+            eprintln!(
+                "could not update last_seen for {}: {}",
+                crate::console::ascii(id),
+                crate::console::diagnostic(&error)
+            );
         }
         if self.chat.mail {
             match self.store.recent_members() {
                 Ok(directory) => self.directory = directory,
-                Err(error) => eprintln!("could not refresh offline directory: {error}"),
+                Err(error) => eprintln!(
+                    "could not refresh offline directory: {}",
+                    crate::console::diagnostic(&error)
+                ),
             }
         }
     }
@@ -776,7 +783,10 @@ impl Community {
             .store
             .touch_last_seen_many(self.online.keys().map(String::as_str))
         {
-            eprintln!("could not update online last_seen timestamps: {error}");
+            eprintln!(
+                "could not update online last_seen timestamps: {}",
+                crate::console::diagnostic(&error)
+            );
         }
     }
 
@@ -1100,7 +1110,10 @@ impl Community {
         self.revalidate_bots();
         self.file_revision += 1;
         if let Err(error) = self.expire_empty_channels() {
-            eprintln!("could not expire temporary channels: {error}");
+            eprintln!(
+                "could not expire temporary channels: {}",
+                crate::console::diagnostic(&error)
+            );
         }
         let lost: Vec<_> = self
             .online
@@ -1770,7 +1783,10 @@ impl Community {
         let error = match result {
             Ok(()) => None,
             Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => {
-                eprintln!("database operation failed: {error}");
+                eprintln!(
+                    "database operation failed: {}",
+                    crate::console::diagnostic(&error)
+                );
                 Some("服务器无法写入或读取数据".into())
             }
             Err(error) => Some(error.to_string()),
@@ -2842,7 +2858,10 @@ impl Community {
                 );
                 if self.move_to(&member, channel)? {
                     if let Err(error) = self.store.note(actor, "move", &member) {
-                        eprintln!("could not audit move: {error}");
+                        eprintln!(
+                            "could not audit move: {}",
+                            crate::console::diagnostic(&error)
+                        );
                     }
                     self.broadcast_snapshot();
                 }

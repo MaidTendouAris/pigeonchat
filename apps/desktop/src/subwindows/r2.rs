@@ -136,21 +136,27 @@ impl SubWindow {
         let revision = state.settings.revision;
         let toggle = |id: &'static str,
                       title: &'static str,
+                      hint: Option<&'static str>,
                       checked: bool,
                       apply: fn(&mut R2Settings, bool)| {
             let entity = cx.entity().downgrade();
-            row().gap_2().justify_between().child(tr(title)).child(
-                Switch::new(id)
-                    .checked(checked)
-                    .on_click(move |&next, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            if let Some(form) = &mut this.r2 {
-                                apply(&mut form.draft, next);
-                            }
-                            cx.notify();
-                        });
-                    }),
-            )
+            row()
+                .gap_2()
+                .justify_between()
+                .child(crate::view::optional_help_label(id, tr(title), hint))
+                .child(
+                    Switch::new(id)
+                        .accessibility_label(tr(title))
+                        .checked(checked)
+                        .on_click(move |&next, _, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if let Some(form) = &mut this.r2 {
+                                    apply(&mut form.draft, next);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
         };
         let mut overview = card()
             .gap_2()
@@ -224,12 +230,10 @@ impl SubWindow {
             .child(toggle(
                 "r2-enabled",
                 "自动使用 R2",
+                Some(tr("连接检查通过后，新留存附件优先使用 R2。连接失败时自动回退，恢复后自动切回。")),
                 d.enabled,
                 |s, v| s.enabled = v,
             ))
-            .child(secondary(tr(
-                "连接检查通过后，新留存附件优先使用 R2。连接失败时自动回退，恢复后自动切回。",
-            )))
             .child(field_view(
                 tr("账户 ID 或 S3 端点"),
                 Input::new(&form.endpoint),
@@ -248,8 +252,7 @@ impl SubWindow {
                             .min_w_0(),
                     ),
             )
-            .child(field_view(tr("R2 总容量上限 (MiB，必填)"),Input::new(&form.capacity).id("r2-capacity")))
-            .child(secondary(tr("按本服在该桶已用和预留的容量计数。达到上限后回退本地。单文件上限仍由文件策略控制。")))
+            .child(labeled_field(help_label("r2-capacity", tr("R2 总容量上限 (MiB，必填)"), tr("按本服在该桶已用和预留的容量计数。达到上限后回退本地。单文件上限仍由文件策略控制。")), Input::new(&form.capacity).id("r2-capacity")))
             .child(field_view("Access Key ID", Input::new(&form.access)))
             .child(field_view("Secret Access Key", Input::new(&form.secret)))
             .child(secondary(if state.configured {
@@ -301,35 +304,44 @@ impl SubWindow {
             .child(toggle(
                 "r2-channels",
                 "文字频道留存附件",
+                None,
                 d.channels,
                 |s, v| s.channels = v,
             ))
             .child(toggle(
                 "r2-private",
                 "私聊留存附件",
+                None,
                 d.private,
                 |s, v| s.private = v,
             ))
             .child(toggle(
                 "r2-local",
                 "保留本地副本",
+                Some(tr(
+                    "默认只保存校验文件。R2 不可用时，纯云端附件需等待恢复。此选项仅影响新上传。",
+                )),
                 d.keep_local,
                 |s, v| s.keep_local = v,
             ))
-            .child(secondary(tr(
-                "默认只保存校验文件。R2 不可用时，纯云端附件需等待恢复。此选项仅影响新上传。",
-            )))
             .child(
                 row()
                     .gap_2()
                     .flex_wrap()
-                    .child(field_view(tr("R2 分流下限 (KiB)"), Input::new(&form.min)).flex_1())
+                    .child(
+                        labeled_field(
+                            help_label(
+                                "r2-range",
+                                tr("R2 分流下限 (KiB)"),
+                                tr("分流范围只决定存放位置。范围外的合规文件使用本地留存。"),
+                            ),
+                            Input::new(&form.min),
+                        )
+                        .flex_1(),
+                    )
                     .child(field_view(tr("R2 分流上限 (MiB)"), Input::new(&form.max)).flex_1())
                     .child(field_view(tr("授权秒数"), Input::new(&form.ttl)).flex_1()),
             )
-            .child(secondary(tr(
-                "分流范围只决定存放位置。范围外的合规文件使用本地留存。",
-            )))
             .child(secondary(tr(
                 "已有文件策略和留存期限继续生效。切换桶或清除凭据会影响原桶的下载和清理。",
             )));

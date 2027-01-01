@@ -396,7 +396,11 @@ impl Workspace {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child(tr("自定义音效包")),
+                    .child(super::help_label(
+                        "sound-pack",
+                        tr("自定义音效包"),
+                        tr("支持 .pcsound 和 ZIP 文件。音效包未包含的事件仍使用内置音效，也可以单独恢复某一项。"),
+                    )),
             )
             .child(
                 row()
@@ -411,9 +415,6 @@ impl Workspace {
                     )
                     .child(secondary(summary)),
             )
-            .child(secondary(tr(
-                "导入 .pcsound 或 ZIP 音效包。已替换项目可单独切换回退至内置音效，其余沿用内置音效。",
-            )))
             .child(
                 row()
                     .gap_2()

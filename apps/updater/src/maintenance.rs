@@ -1,13 +1,11 @@
 use super::{
     Upgrade, build_info,
     bundle::{self, hash},
-    local_asset, new_directory, run,
+    console::{self, regular},
+    free_space, local_asset, new_directory, run,
 };
 use anyhow::{Context, Result, bail, ensure};
-use pigeon_protocol::{
-    ServerBuild,
-    files::{free_space, regular},
-};
+use pigeon_protocol::ServerBuild;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -46,7 +44,7 @@ fn previous_exe(dir: &Path) -> PathBuf {
 }
 
 fn parent(path: &Path) -> Result<PathBuf> {
-    let dir = path.parent().context("缺少父目录")?;
+    let dir = path.parent().context("Missing parent directory")?;
     Ok(if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -57,7 +55,10 @@ fn parent(path: &Path) -> Result<PathBuf> {
 
 // Never recurse into links, even in an administrator-provided backup.
 fn tree(source: &Path, copy_to: Option<&Path>) -> Result<u64> {
-    ensure!(source.symlink_metadata()?.is_dir(), "要求普通目录");
+    ensure!(
+        source.symlink_metadata()?.is_dir(),
+        "Expected a regular directory"
+    );
     if let Some(dest) = copy_to {
         new_directory(dest)?;
     }
@@ -71,7 +72,7 @@ fn tree(source: &Path, copy_to: Option<&Path>) -> Result<u64> {
         } else {
             let size = regular(&path)?;
             if let Some(to) = dest {
-                ensure!(fs::copy(&path, to)? == size, "备份文件不完整");
+                ensure!(fs::copy(&path, to)? == size, "Incomplete backup file");
             }
             size
         };
@@ -99,9 +100,15 @@ fn require_snapshot(path: &Path, expected: &str) -> Result<()> {
         "tls.json",
         "community.sqlite3",
     ] {
-        ensure!(regular(&path.join(name))? > 0, "完整备份缺少 {name}");
+        ensure!(
+            regular(&path.join(name))? > 0,
+            "Full backup is missing {name}"
+        );
     }
-    ensure!(fingerprint(path)? == expected, "备份 TLS 指纹异常");
+    ensure!(
+        fingerprint(path)? == expected,
+        "TLS fingerprint mismatch in backup"
+    );
     Ok(())
 }
 
@@ -113,7 +120,10 @@ fn prepare_exe(source: &Path, server: &Path, expected: &str) -> Result<TempPath>
     std::io::copy(&mut File::open(source)?, &mut file)?;
     file.as_file().sync_all()?;
     let path = file.into_temp_path();
-    ensure!(hash(&path)? == expected, "复制程序后校验失败");
+    ensure!(
+        hash(&path)? == expected,
+        "Copied server binary failed verification"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -130,10 +140,10 @@ fn stopped(data: &Path) -> Result<File> {
         .truncate(false)
         .open(data.join("update.lock"))?;
     lock.try_lock()
-        .context("服务端仍在运行，或另一个维护操作尚未结束")?;
+        .context("The server is still running or another maintenance task is active")?;
     ensure!(
         data.join("maintenance.request").is_file(),
-        "请先执行 drain 并等待服务端退出"
+        "Run 'drain' and wait for the server to exit first"
     );
     Ok(lock)
 }
@@ -153,7 +163,7 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
     let dest = parent(&backup)?;
     ensure!(
         !backup.try_exists()? && backup.file_name().is_some(),
-        "备份位置已存在或无效"
+        "The backup path already exists or is invalid"
     );
     ensure!(
         !server.starts_with(&data)
@@ -162,9 +172,12 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
             && !dest.starts_with(&stage)
             && !stage.starts_with(&data)
             && !data.starts_with(&stage),
-        "程序、数据、暂存和备份路径需隔离"
+        "Keep server, data, staging and backup paths separate"
     );
-    ensure!(data.join("community.sqlite3").is_file(), "数据目录无效");
+    ensure!(
+        data.join("community.sqlite3").is_file(),
+        "Invalid server data directory"
+    );
     let _lock = if apply { Some(stopped(&data)?) } else { None };
     let current = build_info(&server)?;
     let name = local_asset()?;
@@ -182,10 +195,10 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
         .saturating_add(64 * 1024 * 1024);
     ensure!(
         free_space(&dest)? > required && free_space(&parent(&server)?)? > manifest.bytes,
-        "可用空间不足"
+        "Insufficient free disk space"
     );
     println!(
-        "{} → {} · 协议 v{} · 备份及试启动预留 {} MiB",
+        "{} -> {} | Protocol v{} | Reserve {} MiB for backup and test startup",
         current.release,
         manifest.build.release,
         current.protocol,
@@ -193,21 +206,24 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
     );
     if !apply {
         println!(
-            "请分发匹配客户端，暂停自动重启，执行 drain，等所有用户离开且进程退出后再 apply。"
+            "Confirm client compatibility and disable automatic restart. Run 'drain', wait for all users to disconnect and the server to exit, then run 'apply'."
         );
         return Ok(());
     }
     let candidate = prepare_exe(&binary, &server, &manifest.sha256)?;
     ensure!(
         build_info(&candidate)? == manifest.build,
-        "程序与签名清单版本不一致"
+        "Server build does not match the signed manifest"
     );
     let previous_sha256 = hash(&server)?;
     let fingerprint = fingerprint(&data)?;
     new_directory(&backup)?;
     let old = previous_exe(&backup);
     fs::copy(&server, &old)?;
-    ensure!(hash(&old)? == previous_sha256, "原程序备份失败");
+    ensure!(
+        hash(&old)? == previous_sha256,
+        "Failed to back up the installed server binary"
+    );
     let snapshot = backup.join("data");
     run(&server, Some(&data), "backup-full", Some(&snapshot))?;
     require_snapshot(&snapshot, &fingerprint)?;
@@ -229,14 +245,14 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
         let output = run(&candidate, Some(&copy), "check-backup", None)?;
         ensure!(
             std::str::from_utf8(&output)?.trim() == record.fingerprint,
-            "试启动 TLS 指纹不符"
+            "TLS fingerprint mismatch during test startup"
         );
     }
     ensure!(
         hash(&server)? == record.previous_sha256
             && hash(&candidate)? == record.next_sha256
             && data.join("maintenance.request").is_file(),
-        "维护期间程序或维护标记已变化"
+        "Server binary or maintenance flag changed during the upgrade"
     );
     // Never mark a failed trial as a usable recovery point.
     let mut journal = File::create_new(backup.join("upgrade.json"))?;
@@ -245,16 +261,18 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
     // Only now touch the installed binary. The live database is never opened by the candidate.
     candidate
         .persist(&server)
-        .context("替换失败，请保持停服并检查权限")?;
+        .context("Replacement failed. Keep the server stopped and check permissions.")?;
     if hash(&server).ok().as_ref() != Some(&record.next_sha256) {
         prepare_exe(&old, &server, &record.previous_sha256)?
             .persist(&server)
-            .context("恢复失败，请使用 rollback")?;
-        bail!("替换后验证失败，已恢复旧程序");
+            .context("Restore failed. Run 'rollback'.")?;
+        bail!(
+            "Verification failed after replacement. The previous server binary has been restored."
+        );
     }
     println!(
-        "切换完成，备份位于 {}。请执行 resume 并使用原启动参数重启，核对指纹 {}。",
-        backup.display(),
+        "Upgrade complete. Backup saved to {}. Run 'resume', restart with the original arguments and verify the TLS fingerprint {}.",
+        console::ascii(backup.display()),
         record.fingerprint
     );
     Ok(())
@@ -262,35 +280,38 @@ pub(super) fn upgrade(options: Upgrade, apply: bool) -> Result<()> {
 
 pub(super) fn rollback(backup: &Path, out: &Path) -> Result<()> {
     let backup = backup.canonicalize()?;
-    ensure!(!parent(out)?.starts_with(&backup), "恢复位置不能位于备份中");
+    ensure!(
+        !parent(out)?.starts_with(&backup),
+        "The restore directory cannot be inside the backup"
+    );
     let record: Record = serde_json::from_slice(&fs::read(backup.join("upgrade.json"))?)?;
     let old = previous_exe(&backup);
     let snapshot = backup.join("data");
     ensure!(
         regular(&old)? > 0 && hash(&old)? == record.previous_sha256,
-        "旧程序校验失败"
+        "Previous server binary failed verification"
     );
     require_snapshot(&snapshot, &record.fingerprint)?;
     ensure!(
         snapshot_hashes(&snapshot)? == record.snapshot,
-        "备份数据库、配置或证书已变化"
+        "The database, configuration or certificate in the backup has changed"
     );
     new_directory(out)?;
     tree(&snapshot, Some(&out.join("data")))?;
     require_snapshot(&out.join("data"), &record.fingerprint)?;
     ensure!(
         snapshot_hashes(&out.join("data"))? == record.snapshot,
-        "恢复副本校验失败"
+        "Restored data failed verification"
     );
     fs::copy(&old, previous_exe(out))?;
     ensure!(
         hash(&previous_exe(out))? == record.previous_sha256,
-        "恢复程序校验失败"
+        "Restored server binary failed verification"
     );
     println!(
-        "已导出 {} 和备份数据到 {}。请确认现网已停服，评估备份后新增数据损失，再从新目录启动。",
+        "Exported server {} and backup data to {}. Stop the live server and assess any changes made since the backup before starting from the new directory.",
         record.previous.release,
-        out.display()
+        console::ascii(out.display())
     );
     Ok(())
 }

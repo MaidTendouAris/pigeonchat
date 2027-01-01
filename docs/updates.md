@@ -20,13 +20,25 @@ PigeonChat 启动时会检查是否到期，首次运行立即检查。之后只
 
 ## 维护者发布流程
 
-**首个含更新功能的版本只需手动分发一次。** 后续每次发布，工作区版本、标签和实际编译的程序必须对应。切勿给同一二进制反复打更高的标签，否则客户端升级后仍会提示。
+每次正式发布，工作区版本、Git 标签和实际编译的程序必须对应。先按[版本约定](versioning.md#发布版本与协议演进)判断是否需要提升协议号，再准备发布说明。发布说明需列出协议号、旧版客户端能否接入，以及必须协调升级的场景。
 
 ### GitHub Actions 正式发布
 
-1. 更新工作区版本、锁文件和 `docs/releases/vX.Y.Z.md`，完成测试后推送到 `main`。在 Actions 的 Release 工作流选择 `main`、对应标签和 `build`。两个平台各自运行程序核对版本，打包后共同生成草稿。签名完成前保持主分支不变。
+1. 更新工作区版本、锁文件和 `docs/releases/vX.Y.Z.md`，完成测试后推送到 `main`。在 Actions 的 Release 工作流选择 `main`、对应标签和 `build`。Windows x64 和 Linux x64 GNU 各自运行程序核对版本，Linux 还运行 Bot 社区集成测试，随后共同生成草稿。签名完成前保持主分支不变。
 2. 从草稿下载两份独立服务端文件。对照本次构建的提交、两个平台的构建日志及 GitHub 的 SHA-256。仅使用可信源码在本机执行 `cargo build --locked -p pigeon-update`。按下面的示例分别签名，保留下载文件原名，每次使用新目录。该选项按文件名识别平台，只校验给定摘要，不执行下载的程序。核对输出公钥与 [release-key.pub](release-key.pub) 一致。
 3. 仅将两份 `.update.json` 上传到同一草稿。保持相同标签和提交，再运行 Release 工作流的 `publish`。它会重新下载、核对所有资产与两份签名，然后公开为 Latest。私钥仅在本机使用。发布后应在旧版上实测检查、下载、校验及隔离目录安装。
+
+当前 [Release 工作流](../.github/workflows/release.yml)与[打包脚本](../scripts/release.py)要求草稿包含 9 个文件。两份签名清单补齐后，正式版共有 11 个文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `PigeonChat-Windows-x64-vX.Y.Z.zip`、`PigeonChat-Linux-x64-vX.Y.Z.tar.gz` | 平台程序、维护工具、文档和公钥。Windows 包含桌面端与示例音效包，Linux 包含无界面客户端 |
+| `pigeon-desktop-windows-x64-p3.exe`、同名 `.sha256` | Windows 桌面更新。文件名的数字来自协议号 |
+| 两份服务端、两份维护工具 | 分别面向 Windows x64 和 Linux x64 |
+| `SHA256SUMS` | 上述 8 个文件的 SHA-256，不含它自身和后上传的签名清单 |
+| 两份 `.update.json` | 对应两份独立服务端文件，见[发布契约](server-updates.md#发布契约) |
+
+下列签名命令中的 `$linuxHash` 和 `$windowsHash` 是从两份构建日志独立核对的 64 位十六进制摘要，`$privateKey` 指向本机发布私钥。
 
 ```powershell
 .\target\debug\pigeon-update.exe sign --server .\pigeon-server-linux-x64 --actions-sha256 $linuxHash --key $privateKey --out .\linux-signed
@@ -39,23 +51,23 @@ Release 工作流按运行器系统、架构和 Rust 工具链区分缓存。首
 
 需要核对提速效果时，在同一提交和版本上选择 `check-cache`。它要求两个平台精确命中缓存，重新编译、打包并检查版本，不写缓存、不上传产物，也不创建或修改发布草稿。每个构建任务的摘要都会列出 Cargo 编译耗时和是否精确命中缓存。
 
-### 手动打包
+### 单独准备 Windows 桌面更新包
 
-1. 在项目根目录修改 `Cargo.toml` 的 `[workspace.package].version`，例如从 `0.1.1` 升到 `0.1.2`。运行 `cargo check -p pigeon-desktop` 同步锁文件，核对版本差异并执行[回归测试](development.md#构建与回归)。
+1. 确认 `Cargo.toml` 的 `[workspace.package].version` 和锁文件已更新。单独的桌面脚本只准备下方两份 Windows 更新文件。完整正式版请使用上面的 Actions 流程。
 2. 从该版本源码在 Windows x64 运行下方脚本。可省略 `-Tag`，会使用 `v` 加包版本。已缓存依赖时可加 `-Offline`。脚本检查 PE 架构，并调用产物的 `--version` 核对应用版本和协议号。它只构建本地文件，不会创建标签、推送或发布。
 
 ```powershell
-.\scripts\prepare-desktop-release.ps1 -Tag v0.1.2
+.\scripts\prepare-desktop-release.ps1
 ```
 
-3. 在 [PigeonChat Releases](https://github.com/MaidTendouAris/pigeonchat/releases) 新建草稿，标签指向同一份源码。上传 `target/release/github/v0.1.2/` 中的文件。当前应用协议 v3 的更新资产如下。
+3. 在 `target/release/github/vX.Y.Z/` 核对产物，使用自定义 Cargo 目标目录时按实际路径查找。当前协议 v3 对应以下文件。
 
 | 文件 | 用途 |
 | --- | --- |
 | `pigeon-desktop-windows-x64-p3.exe` | 独立桌面端，必须保持此文件名。下一次协议变更时脚本会按新版本生成不同的 p 编号 |
 | `pigeon-desktop-windows-x64-p3.exe.sha256` | 方便手动校验。应用使用 [GitHub API 提供的资产摘要](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) |
 
-4. 按[服务端发布契约](server-updates.md#发布契约)上传同版本的服务端程序和签名清单，可另附完整压缩包。发布说明应注明两端的精确版本、协议、迁移、备份和回退条件。配齐资产后再公开并设为 Latest。
+4. 这两个文件仅用于桌面端更新。发布完整版本还需平台压缩包、服务端、维护工具、摘要和签名清单。
 5. 用上一版在独立资料目录和可写程序目录手动检查，核对提示、下载和重启后的版本。复查旧版备份、原身份、书签、服务器指纹和同目录服务端文件，确认再次检查不再提示。对外发布前可在单独的测试仓库编译验证，须同步切换测试构建中的仓库常量。
 
 ## 实现与信任边界
@@ -77,23 +89,26 @@ cargo test --locked -p pigeon-releases tests::live_latest -- --ignored --exact -
 
 ### 预发布验证
 
-使用独立分支构建有预发布后缀的版本，例如 `v0.1.2-pre.1`。确保分支中桌面端包版本与标签一致。发布时标为预发布并关闭 Latest，详见 [GitHub CLI 发布参数](https://cli.github.com/manual/gh_release_create)。项目仓库采用 Git SHA-256 对象格式，构建机应支持该格式并核对检出的提交。再次运行 `live_latest`，正式版接口不应返回预发布版。
+正式发布工作流只接受稳定标签。测试预发布时，使用独立分支构建有预发布后缀的版本，例如 `v0.8.0-pre.1`。确保分支中桌面端包版本与标签一致。发布时标为预发布并关闭 Latest，详见 [GitHub CLI 发布参数](https://cli.github.com/manual/gh_release_create)。项目仓库采用 Git SHA-256 对象格式，构建机应支持该格式并核对检出的提交。再次运行 `live_latest`，正式版接口不应返回预发布版。
 
 在 Windows x64 上从**自己审查过的构建任务日志**获取完整的 64 位十六进制 SHA-256。确认目标是支持 `--version` 的可信构建后，在 PowerShell 运行下列测试。将示例中的标签和摘要换为实际值。
 
 ```powershell
-$env:PIGEONCHAT_TEST_TAG = 'v0.1.2-pre.1'
+$env:PIGEONCHAT_TEST_TAG = 'v0.8.0-pre.1'
 $env:PIGEONCHAT_TEST_SHA256 = '<构建任务输出的 SHA-256>'
 cargo test --locked -p pigeon-desktop updates::github::tests::live_prerelease -- --ignored --exact --nocapture
 ```
 
 只有测试程序提供这个入口。它直接读取该标签的元数据，确认正常检查逻辑拒绝它，再核对 GitHub 摘要和构建摘要。随后复用真实下载、校验、替换流程，在临时目录中启动新程序读取版本和协议，退出后清理临时目录。它不会启动音频、使用日常资料或覆盖真实安装目录。完整正式版上线后仍应验证一次实际窗口重启。
 
-### 2026-12-20 协议 v2 历史验证记录
+### 正式版升级验证
 
-下列预发布仅用于当时的桌面端验证，不包含 v3 握手和服务端维护工具。跨协议升级需手动安装。
+在 Windows x64 上用**上一版源码**执行下面的测试，替换版本标签和审核过的构建摘要。目标需为当前 Latest，且协议号与测试程序所用版本一致。
 
-- Windows x64、Rust 1.100.1。工作区常规测试 150 项通过，18 项默认跳过，另行执行的两个 GitHub 实网测试均通过。格式、严格 Clippy、本地 Release 构建与摘要复核通过。发布脚本会拒绝与编译版本不一致的标签。
-- 10 项常规更新测试覆盖版本和资产筛选、时间推进、持久化、错误退避、提醒、GPUI 操作、传输期间阻止重启、损坏下载清理、多实例替换冲突、运行中的测试程序替换和启动失败恢复。时间测试使用模拟时间，没有连续实跑 24 小时。
-- [GitHub Actions 构建](https://github.com/MaidTendouAris/pigeonchat/actions/runs/50601433362)发布了 [v0.1.1-pre.1](https://github.com/MaidTendouAris/pigeonchat/releases/tag/v0.1.1-pre.1)。标签与验证分支都指向 `85ff797`。该构建基于公开主分支和更新模块，未包含本地其他未提交的功能或之后补充的多实例保护，仅用于验证。
-- 发布后公开 Latest 接口仍返回 404。测试直接读取预发布标签，确认正式版解析器拒绝该版本，再下载 41,841,664 字节。GitHub 摘要、构建日志与本地校验得到相同的 SHA-256 值 `58fd2beaa02a6bd7ed7086cd3b9de796cfa863a104783944cdd7523b7dbefb27`。在隔离目录替换后运行得到 `PigeonChat 0.1.1-pre.1 (protocol 2)`。未发布正式版，未替换日常使用的客户端。
+```powershell
+$env:PIGEONCHAT_TEST_TAG = 'v0.7.1'
+$env:PIGEONCHAT_TEST_SHA256 = '<目标桌面程序的 SHA-256>'
+cargo test --locked -p pigeon-desktop updates::github::tests::live_stable -- --ignored --exact --nocapture
+```
+
+测试在临时目录执行下载、替换、版本检查。可用 `PIGEONCHAT_TEST_OLD_DESKTOP` 指定旧程序，测试只操作其副本。历史协议 v2 的测试记录见[早期验证](archive/verification/earlier-checks.md#桌面端更新)。

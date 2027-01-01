@@ -1,13 +1,19 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use pigeon_server::{Server, Settings, Store};
+use pigeon_server::{Server, Settings, Store, console};
 use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Parser)]
-#[command(name = "pigeon-server", version, about = "PigeonChat 自托管服务器")]
+#[command(
+    name = "pigeon-server",
+    version,
+    about = "Self-hosted PigeonChat server"
+)]
 struct Args {
+    /// Server data directory
     #[arg(long, global = true, default_value = "./data")]
     data: PathBuf,
+    /// Address and port to listen on
     #[arg(long, default_value_t = SocketAddr::from(([0,0,0,0], pigeon_protocol::DEFAULT_PORT)))]
     bind: SocketAddr,
     #[command(subcommand)]
@@ -16,25 +22,25 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 输出包含协议和平台的 JSON 版本信息
+    /// Print the server version, protocol and platform as JSON
     BuildInfo,
-    /// 暂停新登录，在所有用户离开后停服
+    /// Stop accepting logins and shut down when everyone disconnects
     Drain,
-    /// 取消维护标记，允许重新启动
+    /// Clear the maintenance flag to allow a restart
     Resume,
-    /// 在一次性完整备份副本上检查数据库、证书和本地启动
+    /// Verify the database, certificate and startup using a disposable copy of a full backup
     CheckBackup,
-    /// 创建一致的 SQLite 快照
+    /// Create a consistent SQLite snapshot
     Backup { destination: PathBuf },
-    /// 停服后备份数据库、配置、证书与已完成留存
+    /// Back up the database, configuration, certificate and stored attachments while stopped
     BackupFull { destination: PathBuf },
-    /// 首次领取前重新生成服主令牌
+    /// Generate a new one-time token before ownership is claimed
     OwnerToken,
-    /// 停服后从本机清除忘记的连接密码
+    /// Clear the server password while stopped
     ClearPassword,
-    /// 停服后在主机上恢复或调整人数上限
+    /// Set the concurrent session limit while stopped
     SetMaxSessions { limit: u32 },
-    /// 停服后恢复文字传输入口
+    /// Set the text transport while stopped
     SetTextTransport {
         #[arg(value_parser=["quic","wss"])]
         mode: String,
@@ -42,12 +48,15 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    console::finish(run(console::parse()).await)
+}
+
+async fn run(args: Args) -> Result<()> {
     anyhow::ensure!(
         env!("CARGO_PKG_VERSION") == pigeon_protocol::APP_VERSION,
         "Server and protocol builds differ"
     );
-    let args = Args::parse();
     let database = args.data.join("community.sqlite3");
     match args.command {
         Some(Command::BuildInfo) => println!(
@@ -55,13 +64,19 @@ async fn main() -> Result<()> {
             serde_json::to_string(&pigeon_protocol::ServerBuild::local())?
         ),
         Some(Command::Drain) => {
-            anyhow::ensure!(database.is_file(), "找不到服务器数据库");
-            std::fs::File::create_new(args.data.join("maintenance.request"))?.sync_all()?;
-            println!("已请求维护，等待所有成员退出。升级后请执行 resume。");
+            anyhow::ensure!(database.is_file(), "Server database not found");
+            std::fs::File::create_new(args.data.join("maintenance.request"))
+                .context("Could not create maintenance.request")?
+                .sync_all()
+                .context("Could not save maintenance.request")?;
+            println!(
+                "Maintenance requested. Waiting for all members to disconnect. Run 'resume' after the upgrade."
+            );
         }
         Some(Command::Resume) => {
-            std::fs::remove_file(args.data.join("maintenance.request"))?;
-            println!("维护标记已清除。已停服的实例需要重新启动。");
+            std::fs::remove_file(args.data.join("maintenance.request"))
+                .context("Could not remove maintenance.request")?;
+            println!("Maintenance flag cleared. Restart the server if it has stopped.");
         }
         Some(Command::CheckBackup) => {
             let server = Server::open_backup_copy(&args.data)?;
@@ -70,18 +85,21 @@ async fn main() -> Result<()> {
         }
         Some(Command::Backup { destination }) => {
             Store::backup(&database, &destination)?;
-            println!("备份已写入 {}", destination.display());
+            println!(
+                "Backup written to {}",
+                console::ascii(destination.display())
+            );
         }
         Some(Command::BackupFull { destination }) => Server::backup_full(&args.data, &destination)?,
         Some(Command::OwnerToken) => {
             std::fs::create_dir_all(&args.data)?;
             let settings = Settings::load(&args.data)?;
             let store = Store::open(&database, settings.history_days)?;
-            println!("一次性服主令牌 {}", store.reset_owner_token()?);
+            println!("One-time owner token {}", store.reset_owner_token()?);
         }
         Some(Command::ClearPassword) => {
             Server::clear_password(&args.data)?;
-            println!("服务器连接密码已清除");
+            println!("Server password cleared.");
         }
         Some(Command::SetTextTransport { mode }) => {
             Server::set_text_transport(
@@ -92,50 +110,52 @@ async fn main() -> Result<()> {
                     pigeon_protocol::TextTransport::Quic
                 },
             )?;
-            println!("已设置文字传输入口 {mode}");
+            println!("Text transport set to {mode}.");
         }
         Some(Command::SetMaxSessions { limit }) => {
             Server::set_max_sessions(&args.data, limit)?;
-            println!("服务器在线人数上限已更新为 {limit}");
+            println!("Concurrent session limit set to {limit}.");
         }
         None => {
             let server = Server::open(&args.data, args.bind)?;
             println!(
-                "PigeonChat {} · 协议 v{}",
+                "PigeonChat {} (protocol v{})",
                 pigeon_protocol::APP_VERSION,
                 pigeon_protocol::VERSION
             );
             let transport = if server.file_tcp_enabled() {
-                "TCP 文件，独立 QUIC 回退"
+                "file transfers over TCP with a separate QUIC fallback"
             } else {
-                "独立 QUIC 文件"
+                "file transfers over a separate QUIC connection"
             };
             if server.is_wss() {
                 println!(
-                    "PigeonChat 监听 wss://{} （仅 TCP，未开启 UDP）",
+                    "PigeonChat listening on wss://{} (TCP only, UDP disabled)",
                     server.local_addr()?
                 );
             } else {
                 println!(
-                    "PigeonChat 监听 {}（UDP 语音与控制，{transport}）",
+                    "PigeonChat listening on {} (voice and control over UDP, {transport})",
                     server.local_addr()?
                 );
             }
-            println!("TLS SHA-256 指纹 {}", server.fingerprint);
+            println!("TLS SHA-256 fingerprint {}", server.fingerprint);
             let (limit, policy) = server.startup_limits();
             println!(
-                "在线人数上限 {limit}，应用出口预算 {} kbps，QUIC 地址验证 {:?}",
+                "Session limit {limit}, outbound budget {} kbps, QUIC address validation {:?}",
                 policy.egress_kbps, policy.retry
             );
             if policy.proxied() {
-                println!("已限制回源地址，代理模式下隐藏成员地址并关闭文件直连");
+                println!(
+                    "Origin access restricted. Proxy mode hides member addresses and disables direct file transfers."
+                );
             } else if !server.is_wss() && !args.bind.ip().is_loopback() {
                 eprintln!(
-                    "当前为直接接入模式。请核对防火墙和上游 UDP/TCP 防护，普通网站代理无法隐藏此服务的源站地址。"
+                    "Direct access enabled. Check firewall rules and upstream UDP/TCP protection. A standard web proxy cannot hide this server's origin address."
                 );
             }
             if let Some(token) = &server.owner_token {
-                println!("一次性服主令牌 {token}");
+                println!("One-time owner token {token}");
             }
             tokio::select! {
                 _ = server.serve() => {},

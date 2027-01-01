@@ -68,7 +68,7 @@ impl Security {
                     let ip = ip.to_canonical();
                     !ip.is_unspecified() && !ip.is_multicast()
                 }),
-            "server.json 中 security 的配置超出范围"
+            "Security settings in server.json are out of range"
         );
         Ok(())
     }

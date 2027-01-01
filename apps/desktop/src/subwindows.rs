@@ -7,8 +7,8 @@ use crate::{
     settings::SettingsPage,
     view::{
         BLUE, BLUE_BG, CLOUD, GREEN, GREEN_BG, INK, LINE, Look, MUTED, PAPER, RED, WASH, badge,
-        card, column, empty_state, field_view, icon, lifetime_name, local_time, message_line,
-        role_name, row, secondary, section_title,
+        card, column, empty_state, field_view, help_icon, help_label, icon, labeled_field,
+        lifetime_name, local_time, message_line, role_name, row, secondary, section_title,
     },
     workspace::{FollowUp, ProfileField, Workspace, set},
 };
@@ -1640,13 +1640,15 @@ impl SubWindow {
             .children((!form.category && !form.text_only).then(|| {
                 column()
                     .gap_2()
-                    .child(field_view(
-                        crate::i18n::tr("人数上限"),
+                    .child(labeled_field(
+                        help_label("channel-capacity", crate::i18n::tr("人数上限"), crate::i18n::tr("0 表示使用服务器上限")),
                         Input::new(self.inputs.capacity.as_ref().unwrap())
                             .aria_label(crate::i18n::tr("人数上限")),
                     ))
-                    .child(secondary(crate::i18n::tr("0 表示使用服务器上限")))
-                    .child(field_view(crate::i18n::tr("语音码率"), {
+                    .child(labeled_field(help_label(
+                        "voice-bitrate", crate::i18n::tr("语音码率"),
+                        crate::i18n::tr("每位发言者的 Opus 目标码率。小队可选 40，带宽紧张时可选 16 或 28。"),
+                    ), {
                         let current = form
                             .voice_kbps
                             .unwrap_or(pigeon_protocol::DEFAULT_VOICE_KBPS);
@@ -1674,9 +1676,6 @@ impl SubWindow {
                                 menu
                             })
                     }))
-                    .child(secondary(crate::i18n::tr(
-                        "每位发言者的 Opus 目标码率。小队可选 40，带宽紧张时可选 16 或 28。",
-                    )))
             }))
             .child(
                 row()
@@ -1784,13 +1783,12 @@ impl SubWindow {
 
         let permissions = card()
             .gap_2()
-            .child(section_title(
-                IconName::LockKeyhole,
-                crate::i18n::tr("频道权限"),
-            ))
-            .child(secondary(crate::i18n::tr(
-                "选择每项操作所需的最低角色，子频道可继承父频道的设置。",
-            )))
+            .child(
+                section_title(IconName::LockKeyhole, crate::i18n::tr("频道权限")).child(help_icon(
+                    "channel-access",
+                    crate::i18n::tr("选择每项操作所需的最低角色，子频道可继承父频道的设置。"),
+                )),
+            )
             .children(
                 [
                     (crate::i18n::tr("查看频道"), form.access.view, 0usize),
@@ -2035,16 +2033,15 @@ impl SubWindow {
 
     fn render_profile(&self, field: ProfileField, cx: &Context<Self>) -> Stateful<Div> {
         let ws = self.workspace.read(cx);
-        let (field_name, help) = match field {
-            ProfileField::Nickname => (
-                crate::i18n::tr("昵称"),
-                crate::i18n::tr("保存后，在线成员会看到新昵称。"),
-            ),
-            ProfileField::Description => (
+        let label = match field {
+            ProfileField::Nickname => div().child(crate::i18n::tr("昵称")),
+            ProfileField::Description => help_label(
+                "profile-bio",
                 crate::i18n::tr("简介"),
                 crate::i18n::tr("同一服务器上能看到你的成员可以查看简介，留空可清除。"),
             ),
-            ProfileField::Away => (
+            ProfileField::Away => help_label(
+                "profile-away",
                 crate::i18n::tr("离开留言"),
                 crate::i18n::tr("留言可留空。同一服务器上能看到你的成员可以查看此状态。"),
             ),
@@ -2052,11 +2049,10 @@ impl SubWindow {
         self.sub_scroll("edit-member-profile", cx).child(
             card()
                 .gap_3()
-                .child(field_view(
-                    field_name,
+                .child(labeled_field(
+                    label,
                     Input::new(self.inputs.member_profile.as_ref().unwrap()),
                 ))
-                .child(secondary(help))
                 .child(
                     row().child(
                         win_action(
@@ -2329,19 +2325,18 @@ impl SubWindow {
                         "Hold {} to whisper",
                         ws.whisper_key_name()
                     )))
+                    .children(can_send.then(|| help_icon(
+                        "whisper", crate::i18n::tr("仅向名单中的在线成员发送语音。需要当前语音频道的发言权限，重新连接后请重新选择。")
+                    )))
                     .child(badge(
                         localized!("已选 {count} 人", "{count} selected"),
                         BLUE,
                         BLUE_BG,
                     )),
             )
-            .child(secondary(if can_send {
-                crate::i18n::tr(
-                    "仅向名单中的在线成员发送语音。需要当前语音频道的发言权限，重新连接后请重新选择。",
-                )
-            } else {
+            .children((!can_send).then(|| secondary(
                 crate::i18n::tr("访客可以接收喊话。发送喊话和担任频道指挥官需要成员或更高权限。")
-            }))
+            )))
             .children(can_send.then(|| {
                 let my_id = me.id.clone();
                 row()
@@ -3002,7 +2997,8 @@ impl SubWindow {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::tr("开启应用声音共享")),
+                                    .child(help_label("app-share", crate::i18n::tr("开启应用声音共享"),
+                                        crate::i18n::tr("共享时临时切换为持续传输，停止后恢复原发言模式。离开语音频道、断线、锁屏或退出应用会自动停止共享。"))),
                             )
                             .child(
                                 row()
@@ -3073,12 +3069,7 @@ impl SubWindow {
                         ),
                     )
             }))
-            .child(secondary(crate::i18n::tr(
-                "共享的应用声音独立混音发送，开启时自动切换为持续传输模式以避免阈值限制，关闭后自动恢复原发言模式。",
-            )))
-            .child(secondary(crate::i18n::tr(
-                "关闭此窗口后继续共享，可在主窗口停止。退出语音频道、断线、锁屏或应用退出时自动停止。",
-            )))
+            .children(sharing_active.then(|| secondary(crate::i18n::tr("关闭此窗口后仍在共享，可在主窗口停止。"))))
             .child(
                 row()
                     .gap_2()

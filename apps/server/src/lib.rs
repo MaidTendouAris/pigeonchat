@@ -1,4 +1,6 @@
 mod community;
+#[path = "../../console.rs"]
+pub mod console;
 mod outbound;
 mod password;
 mod protection;
@@ -65,8 +67,8 @@ fn bind_transports(
     // Prefer a matching pair of ephemeral ports. A TCP port reservation
     // must never prevent the voice service from starting.
     for attempt in 1..=8 {
-        let udp =
-            quinn::Endpoint::server(config.clone(), bind).context("无法绑定 QUIC UDP 监听端口")?;
+        let udp = quinn::Endpoint::server(config.clone(), bind)
+            .context("Could not bind the QUIC UDP port")?;
         if !file_tcp {
             return Ok((udp, None));
         }
@@ -77,7 +79,10 @@ fn bind_transports(
             Ok(tcp) => return Ok((udp, Some(tcp))),
             Err(_) if bind.port() == 0 && attempt < 8 => continue,
             Err(e) => {
-                eprintln!("文件 TCP 端口不可用，文件将使用独立 QUIC 连接：{e}");
+                eprintln!(
+                    "TCP file port unavailable ({}). Using a separate QUIC connection for file transfers.",
+                    console::diagnostic(&e.into())
+                );
                 return Ok((udp, None));
             }
         }
@@ -98,8 +103,12 @@ impl Server {
             "tls.json",
         ] {
             ensure!(
-                directory.join(name).symlink_metadata()?.is_file(),
-                "备份缺少 {name}"
+                directory
+                    .join(name)
+                    .symlink_metadata()
+                    .with_context(|| format!("Cannot access backup file {name}"))?
+                    .is_file(),
+                "Backup is missing {name}"
             );
         }
         Self::open_instance(directory, "127.0.0.1:0".parse()?, true)
@@ -111,7 +120,7 @@ impl Server {
         let maintenance = directory.join("maintenance.request");
         ensure!(
             !maintenance.try_exists()?,
-            "已进入维护模式，请在本机执行 resume 后再启动"
+            "Maintenance mode is active. Run 'resume' locally before starting the server."
         );
         let directory_lock = lock_data_directory(directory)?;
         if check_backup {
@@ -149,7 +158,7 @@ impl Server {
         // An ephemeral bind must also choose the same number for UDP and TCP.
         let store = Store::open(&directory.join("community.sqlite3"), settings.history_days)?;
         let (endpoint, file_listener) = if store.access()?.text_transport == TextTransport::Wss {
-            let tcp = std::net::TcpListener::bind(bind).context("无法绑定 WSS 端口")?;
+            let tcp = std::net::TcpListener::bind(bind).context("Could not bind the WSS port")?;
             tcp.set_nonblocking(true)?;
             (None, Some(tokio::net::TcpListener::from_std(tcp)?))
         } else {
@@ -196,7 +205,7 @@ impl Server {
 
     pub fn clear_password(directory: &Path) -> Result<()> {
         let database = directory.join("community.sqlite3");
-        ensure!(database.is_file(), "找不到服务器数据库");
+        ensure!(database.is_file(), "Server database not found");
         let _update_lock = lock_updates(directory)?;
         let _directory_lock = lock_data_directory(directory)?;
         let settings = Settings::load(directory)?;
@@ -206,10 +215,10 @@ impl Server {
     pub fn set_max_sessions(directory: &Path, limit: u32) -> Result<()> {
         ensure!(
             (1..=MAX_SESSIONS).contains(&limit),
-            "服务器人数上限须为 1–2147483647"
+            "Session limit must be between 1 and {MAX_SESSIONS}"
         );
         let database = directory.join("community.sqlite3");
-        ensure!(database.is_file(), "找不到服务器数据库");
+        ensure!(database.is_file(), "Server database not found");
         let _update_lock = lock_updates(directory)?;
         let _directory_lock = lock_data_directory(directory)?;
         // Change only the selected metadata, without running startup retention.
@@ -249,7 +258,7 @@ impl Server {
             None => self
                 .file_listener
                 .as_ref()
-                .context("未监听 WSS")?
+                .context("No active WSS listener")?
                 .local_addr()?,
         })
     }
@@ -361,13 +370,13 @@ impl Server {
                         }
                     }
                     if drained {
-                        println!("维护模式已清空在线会话，正在停服");
+                        println!("All sessions have ended. Shutting down for maintenance.");
                         break;
                     }
                 }
                 Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                     if !matches!(result, Ok(Ok(()))) {
-                        eprintln!("后台数据库维护失败，请检查磁盘与数据库状态");
+                        eprintln!("Background database maintenance failed. Check the disk and database.");
                     }
                 }
             }
@@ -394,7 +403,8 @@ fn lock_updates(directory: &Path) -> Result<fs::File> {
         .truncate(false)
         .write(true)
         .open(directory.join("update.lock"))?;
-    lock.try_lock().context("服务端正在运行或升级中")?;
+    lock.try_lock()
+        .context("The server is running or an upgrade is in progress")?;
     Ok(lock)
 }
 
@@ -404,8 +414,9 @@ fn lock_data_directory(directory: &Path) -> Result<fs::File> {
         .truncate(false)
         .write(true)
         .open(directory.join("server.lock"))?;
-    lock.try_lock()
-        .context("此数据目录正在被另一个服务端使用，或文件系统不支持锁定")?;
+    lock.try_lock().context(
+        "Another server is using this data directory or the filesystem does not support locking",
+    )?;
     Ok(lock)
 }
 
@@ -413,7 +424,8 @@ impl TlsIdentity {
     fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("tls.json");
         match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).context("读取服务端 TLS 证书和私钥"),
+            Ok(data) => serde_json::from_slice(&data)
+                .context("Could not read the server TLS certificate and private key from tls.json"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let generated =
                     rcgen::generate_simple_self_signed(vec!["pigeonchat.local".into()])?;
@@ -806,7 +818,10 @@ async fn serve_control(
             }
             guard.counters.rejected.fetch_add(1, Relaxed);
             let reason = if error.downcast_ref::<rusqlite::Error>().is_some() {
-                eprintln!("admission database failure: {error}");
+                eprintln!(
+                    "admission database failure: {}",
+                    console::diagnostic(&error)
+                );
                 "服务器暂时无法验证身份".into()
             } else {
                 error.to_string()

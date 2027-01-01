@@ -103,16 +103,16 @@ impl Service {
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
         let Ok(runtime) = file_runtime() else {
-            eprintln!("文件工作线程启动失败，文件服务已关闭");
+            eprintln!("Could not start the file worker. File transfers disabled.");
             return Self(tx);
         };
         let handle = runtime.handle().clone();
         let Ok((vault, policy)) = Vault::open(root, days) else {
-            eprintln!("附件数据库或策略不可用，文件服务已关闭");
+            eprintln!("Attachment database or file policy unavailable. File transfers disabled.");
             return Self(tx);
         };
         let Ok(mut budget) = Budget::new(&vault) else {
-            eprintln!("无法读取文件流量账本，文件服务已关闭");
+            eprintln!("Could not read file traffic counters. File transfers disabled.");
             return Self(tx);
         };
         let guard = community.lock().unwrap().guard.clone();

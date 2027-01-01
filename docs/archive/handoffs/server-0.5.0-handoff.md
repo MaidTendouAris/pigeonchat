@@ -1,12 +1,12 @@
 # PigeonChat 0.5.0 服务端接口交接（Android）
 
-> 本文记录 0.5.0 发布时的接口与限制。当前源码按协议号校验兼容性，接入新版本时请参阅[版本约定](versioning.md)。
+> [归档](../README.md) · 本文记录 0.5.0 发布时的接口与限制。当前源码按协议号校验兼容性，接入新版本时请参阅[版本约定](../../versioning.md)。
 
 适配基线为 Android 0.4.1 和服务端 0.5.0。本文列出相对 [0.4.0 接入约定](server-0.4.0-handoff.md) 的增量。传输、身份签名、证书固定、语音、文件流及邀请登录沿用原实现。线协议仍为 **v3**。正式版握手同时要求 **0.5.x**，0.4.x 无法接入。版本不匹配时停止重连并提示升级。
 
 ## Android 接入顺序
 
-1. 同步 [协议类型](../crates/protocol/src/lib.rs) 到 Android 的 `native/crates/protocol/src/lib.rs`。保留 Android 自有补丁及 Presence 解码用例，把原有 0.4.1 版本断言改为验证 0.5.x 兼容、拒绝 0.4.x。同步更新 `native/Cargo.toml` 工作区版本、锁文件、Gradle 的 versionName 和递增的 versionCode。握手的 `APP_VERSION` 来自 Rust 包版本，单改 APK 版本无效。保持 `hello.version=3`、`app_version="0.5.0"`、`tools=true` 和已有能力协商。
+1. 同步 [协议类型](../../../crates/protocol/src/lib.rs) 到 Android 的 `native/crates/protocol/src/lib.rs`。保留 Android 自有补丁及 Presence 解码用例，把原有 0.4.1 版本断言改为验证 0.5.x 兼容、拒绝 0.4.x。同步更新 `native/Cargo.toml` 工作区版本、锁文件、Gradle 的 versionName 和递增的 versionCode。握手的 `APP_VERSION` 来自 Rust 包版本，单改 APK 版本无效。保持 `hello.version=3`、`app_version="0.5.0"`、`tools=true` 和已有能力协商。
 2. 先让 JNI 识别新增帧。旧的 Rust 枚举碰到未知的服务端帧可能导致断线。在 `native/src/lib.rs` 的 `LinkEvent::Control` 分支让 `MessageChanged` 和 `Message` 一样补入 `message._cache_tag`。该字段是桥接层生成的本地元数据，服务器不发送。使用 Rust 的 `Message::cache_tag()`，不要自行序列化 Kotlin JSON 计算。
 3. 在 `app/src/main/java/chat/pigeon/android/ChatModel.kt` 处理快照、变更、检索与邀请库存。缓存、消息列表、引用摘要和已打开的搜索结果要一起刷新。0.4.x 的缓存标记可以丢弃，首次同步可传空 `known`。保留身份、证书、书签和偏好。切换服务器、身份、失去权限及断线时清除敏感的会话状态。
 4. 再接管理页与富文本。Markdown 为客户端渲染约定，传输和存储保留原始文本。桌面主题、热键、托盘与自启动无新增服务端字段。
@@ -59,7 +59,7 @@
 - 需要 `hello.tools=true`。请求和响应的顶层 channel 是当前阅读频道。跨频道结果使用每条 `message.channel` 取实际来源。匹配当前会话、频道、scope、query 和 before 后再应用。切换频道时清空旧检索，点其他频道的结果需重新打开目标频道。
 - 每页最多 20 条，服务端先取最新一页，页内按消息 ID 升序返回。more 为 true 时，下页 before 用本页最小消息 ID，严格小于该值。响应中的 before 是本次请求值。查询及回传前均校验权限，失败时清掉失效结果并允许重新检索。
 - 提及按当前昵称精确匹配 `@昵称`、`＠昵称` 或重名消歧的 `@昵称#成员ID前8位`。改名后不回溯旧昵称，邮箱和网址中的 @ 不计。复用协议的 `mentions_user` 和 `mention_boundary`。不包含私聊、留言和语音临时文字。
-- 富文本支持 **粗体**、行内代码、三反引号代码块、双竖线剧透和 HTTP(S) 链接，参考[桌面解析器](../apps/desktop/src/chat_text.rs)。编辑和复制保留原文。不要执行 HTML 或任意 URI。
+- 富文本支持 **粗体**、行内代码、三反引号代码块、双竖线剧透和 HTTP(S) 链接，参考[桌面解析器](../../../apps/desktop/src/chat_text.rs)。编辑和复制保留原文。不要执行 HTML 或任意 URI。
 
 ## 邀请库存
 
@@ -95,4 +95,4 @@
 - 两端验证编辑、引用摘要、回应切换与取消、置顶、撤回、断线后再同步。普通成员不能编辑他人消息或置顶。重启服务端后确认消息状态和资料仍在。
 - 用可读和隐藏频道验证四种 scope、翻页、同名成员和权限收回。关闭关键词搜索后仍可读取提及和置顶。
 - 生成 26 个邀请码确认第二页。单独撤销一个、用新身份兑换另一个，刷新后核对库存和统计。普通成员请求库存应失败。
-- 自动化参照 [社区权限和重启测试](../apps/server/tests/flows.rs) 中的 `community_actions_obey_channel_permissions_and_survive_restart` 和 [邀请及 WSS 测试](../apps/server/tests/flows/access.rs)。行为以 [命令处理](../apps/server/src/community.rs)、[查询与存储](../apps/server/src/store/interaction.rs) 及 [检索派发](../apps/server/src/lib.rs) 为准。
+- 自动化参照 [社区权限和重启测试](../../../apps/server/tests/flows.rs) 中的 `community_actions_obey_channel_permissions_and_survive_restart` 和 [邀请及 WSS 测试](../../../apps/server/tests/flows/access.rs)。行为以 [命令处理](../../../apps/server/src/community.rs)、[查询与存储](../../../apps/server/src/store/interaction.rs) 及 [检索派发](../../../apps/server/src/lib.rs) 为准。

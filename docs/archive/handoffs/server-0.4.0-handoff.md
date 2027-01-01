@@ -1,6 +1,6 @@
 # PigeonChat 0.4.0 服务端接口交接
 
-> 本文记录 0.4.0 发布时的接口与限制。当前源码按协议号校验兼容性，接入新版本时请参阅[版本约定](versioning.md)。
+> [归档](../README.md) · 本文记录 0.4.0 发布时的接口与限制。当前源码按协议号校验兼容性，接入新版本时请参阅[版本约定](../../versioning.md)。
 
 服务端和桌面端同步升级至 `0.4.0`。QUIC ALPN、应用协议 v3、四字节大端长度前缀和 JSON 标签不变。正式版仍校验协议号和 `MAJOR.MINOR`，`0.3.x` 与 `0.4.x` 不能混连。版本不匹配时应提示更新并停止自动重试。
 
@@ -43,7 +43,7 @@
 5. 内层控制连接按 1 字节类型、2 字节大端长度、1–16384 字节数据分块。类型 0 拼成原有四字节长度前缀 JSON 流，块边界可出现在帧内。类型 1 为单个原有语音包，最多 500 字节。类型 2 为关闭通知，首字节为关闭码，剩余为 UTF-8 原因。维持定期遥测及心跳，接收端等待下一块超时为 20 秒。TCP 队头阻塞会影响实时音频。
 6. WSS 模式隐藏连接地址并禁用 P2P。中转与留存另开同地址的 WSS 和内层文件 TLS，复用原有票据、导出值、签名和文件流格式，不加控制分块。即使 `quic_only=false` 也不要探测独立 TCP 文件端口或连接 UDP。已配置的 R2 文件仍可按授权使用 HTTPS。
 
-实现见[传输层](../crates/protocol/src/wire.rs)、[客户端接入](../crates/client-core/src/peer.rs)和[登录与切换测试](../apps/server/tests/flows/access.rs)。
+实现见[传输层](../../../crates/protocol/src/wire.rs)、[客户端接入](../../../crates/client-core/src/peer.rs)和[登录与切换测试](../../../apps/server/tests/flows/access.rs)。
 
 ## 在线人数与频道容量
 
@@ -62,7 +62,7 @@
 ```
 
 - 按原有 `result.id` 关联请求。`error` 为 `null` 表示成功，失败时显示错误文本。改值会保存到数据库、写入审计并同步快照。重复保存相同值可以只收到成功回执。客户端应独立处理回执和快照，以快照更新显示值。
-- 下调不踢人。达到或超过上限后，新的身份在登录时收到「服务器人数已满」。同一在线身份可替换旧连接，原连接断开。服主没有额外保留席位。停服恢复命令见[服务端手册](server.md#在线人数)。
+- 下调不踢人。达到或超过上限后，新的身份在登录时收到「服务器人数已满」。同一在线身份可替换旧连接，原连接断开。服主没有额外保留席位。停服恢复命令见[服务端手册](../../server.md#在线人数)。
 - `Channel.capacity` 和 `save_channel.capacity` 使用 JSON 整数，Rust 端由 `u16` 扩为 `u32`，范围 0–2147483647。只有频道的 0 表示不单独限制人数，仍受全服上限约束。
 
 ## 接入、控制帧与快照
@@ -84,4 +84,4 @@
 - 配置回源地址白名单后，`MemberConnectionInfo.client_address` 即使本人查询也可能缺失。按不可用显示。文件策略的 `lan` 和 `public` 均返回 `false`，禁止直连。按已开放的权限使用留存，一对一会话还可使用中转。
 - 出口拥塞时文件可能暂停，保留现有任务并处理服务端的流控与续传事件。请勿用反复新建任务来恢复进度。
 
-实现入口见 [协议定义](../crates/protocol/src/lib.rs)、[桌面端服务设置](../apps/desktop/src/subwindows/server_settings.rs) 和 [连接流程测试](../apps/server/tests/flows.rs)。
+实现入口见 [协议定义](../../../crates/protocol/src/lib.rs)、[桌面端服务设置](../../../apps/desktop/src/subwindows/server_settings.rs) 和 [连接流程测试](../../../apps/server/tests/flows.rs)。

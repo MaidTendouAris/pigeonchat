@@ -520,7 +520,11 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(role.title())
+                                .child(crate::view::help_label(
+                                    "accent-role",
+                                    role.title(),
+                                    tr("单独设置的颜色会保留。选择「恢复自动」后，这一项会重新跟随主题色。"),
+                                ))
                         }))
                         .child(swatch(current, 32.))
                         .child(
@@ -566,24 +570,15 @@ impl Workspace {
                         })),
                 )
                 .children(sliders)
-                .child(
-                    secondary(if invalid {
-                        tr("请输入 3 位或 6 位十六进制色号，如 #5865F2。")
-                    } else if parsed != Some(current) {
-                        tr("按回车键或移开焦点应用三位色号。")
-                    } else if warning {
-                        tr("文字与背景对比度偏低，可调整明度或恢复自动配色。")
-                    } else if let Some(role) = editor.role {
-                        if role.custom() {
-                            tr("已单独设置，切换主题色时保留此颜色。")
-                        } else {
-                            tr("当前为自动配色，输入色号或拖动滑块即可单独设置。")
-                        }
-                    } else {
-                        tr("输入色号或拖动滑块即可更改主题色。文字颜色会自动调整。")
-                    })
-                    .when(invalid || warning, |el| el.text_color(rgb(RED))),
-                ),
+                .children(if invalid {
+                    Some(secondary(tr("请输入 3 位或 6 位十六进制色号，如 #5865F2。")).text_color(rgb(RED)))
+                } else if parsed != Some(current) {
+                    Some(secondary(tr("按回车键或移开焦点应用三位色号。")))
+                } else if warning {
+                    Some(secondary(tr("文字与背景对比度偏低，可调整明度或恢复自动配色。")).text_color(rgb(RED)))
+                } else {
+                    None
+                }),
         )
     }
 }

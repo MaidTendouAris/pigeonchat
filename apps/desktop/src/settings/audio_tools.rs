@@ -23,75 +23,83 @@ impl Workspace {
             -5.. => crate::i18n::tr("声音较响，建议降低输入增益以减少失真"),
             _ => crate::i18n::tr("已检测到声音，可按听感微调输入增益与降噪"),
         };
-        let message = match test.phase {
-            TestPhase::Idle => match test.peak_db {
-                Some(peak) => localized!("上次测试最高帧电平 {peak} dBFS · {}。开启后将实时回放处理后的声音（建议佩戴耳机）。","Last peak {peak} dBFS · {}. Listen live with headphones.",
-                    peak_advice(peak)
-                ),
-                None => crate::i18n::tr("开启后实时回放处理后的麦克风声音（类似耳返），可边说话边调节降噪与增益。建议佩戴耳机，测试期间暂停对外发言与应用共享。").to_owned(),
-            },
-            TestPhase::Monitoring => match test.peak_db {
-                Some(peak) => localized!("请对着麦克风说话 · 实时耳返中（仅本机，已暂停发言与应用共享）· 最高帧电平 {peak} dBFS · {}","Speak now · Local monitoring, transmission and sharing paused · Peak {peak} dBFS · {}",
-                    peak_advice(peak)
-                ),
-                None => crate::i18n::tr("请对着麦克风说话 · 实时耳返中（仅本机，已暂停发言与应用共享）").to_owned(),
-            },
-        };
-        group(crate::i18n::tr("语音测试"))
-            .child(self.level_meter())
-            .children((prefs.voice_mode == VoiceMode::VoiceActivation).then(|| {
-                level_control(
-                    crate::i18n::tr("激活阈值"),
-                    format!("{} dBFS", prefs.activation_db),
-                    &self.settings.threshold,
+        let message = test.peak_db.map(|peak| match test.phase {
+            TestPhase::Idle => localized!(
+                "上次峰值 {peak} dBFS · {}",
+                "Last peak {peak} dBFS · {}",
+                peak_advice(peak)
+            ),
+            TestPhase::Monitoring => localized!(
+                "峰值 {peak} dBFS · {}",
+                "Peak {peak} dBFS · {}",
+                peak_advice(peak)
+            ),
+        });
+        group(help_label(
+            "mic-test",
+            crate::i18n::tr("语音测试"),
+            crate::i18n::tr(
+                "建议戴上耳机，边说话边调节降噪和增益。测试期间会暂停对外发言和应用声音共享。",
+            ),
+        ))
+        .child(self.level_meter())
+        .children((prefs.voice_mode == VoiceMode::VoiceActivation).then(|| {
+            let threshold = crate::i18n::tr("激活阈值");
+            labeled_slider(
+                help_label("activation", threshold, crate::i18n::tr("蓝色刻度表示开始发言的音量。环境声也会触发时调高阈值，轻声说话没反应时调低。")),
+                threshold,
+                format!("{} dBFS", prefs.activation_db),
+                &self.settings.threshold,
+            )
+        }))
+        .child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    action(
+                        "mic-test",
+                        if active {
+                            crate::i18n::tr("停止耳返")
+                        } else {
+                            crate::i18n::tr("测试麦克风（实时耳返）")
+                        },
+                        if active { Look::Danger } else { Look::Primary },
+                        cx,
+                        move |this, _, _| {
+                            this.audio.monitor_input(true);
+                            this.audio.test_microphone(!active);
+                        },
+                    )
+                    .icon(IconName::Mic)
+                    .disabled(!active && problem.is_some()),
                 )
-            }))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
+                .children(active.then(|| {
+                    badge(
+                        crate::i18n::tr("仅本机耳返 · 发言与共享已暂停"),
+                        GREEN,
+                        GREEN_BG,
+                    )
+                }))
+                .children(
+                    (self.status.input_error.is_none() && output_problem).then(|| {
                         action(
-                            "mic-test",
-                            if active {
-                                crate::i18n::tr("停止耳返")
-                            } else {
-                                crate::i18n::tr("测试麦克风（实时耳返）")
-                            },
-                            if active { Look::Danger } else { Look::Primary },
+                            "mic-test-output",
+                            crate::i18n::tr("前往语音输出"),
+                            Look::Ghost,
                             cx,
-                            move |this, _, _| {
-                                this.audio.monitor_input(true);
-                                this.audio.test_microphone(!active);
-                            },
+                            |this, _, _| this.open_settings(SettingsPage::Output),
                         )
-                        .icon(IconName::Mic)
-                        .disabled(!active && problem.is_some()),
-                    )
-                    .children(
-                        active.then(|| {
-                            badge(crate::i18n::tr("实时耳返中 · 仅本机"), GREEN, GREEN_BG)
-                        }),
-                    )
-                    .children(
-                        (self.status.input_error.is_none() && output_problem).then(|| {
-                            action(
-                                "mic-test-output",
-                                crate::i18n::tr("前往语音输出"),
-                                Look::Ghost,
-                                cx,
-                                |this, _, _| this.open_settings(SettingsPage::Output),
-                            )
-                            .small()
-                        }),
-                    ),
-            )
-            .child(secondary(message))
-            .children(
-                problem
-                    .or(test.error)
-                    .map(|error| secondary(crate::i18n::system(error)).text_color(rgb(RED))),
-            )
+                        .small()
+                    }),
+                ),
+        )
+        .children(message.map(secondary))
+        .children(
+            problem
+                .or(test.error)
+                .map(|error| secondary(crate::i18n::system(error)).text_color(rgb(RED))),
+        )
     }
 
     #[cfg(windows)]

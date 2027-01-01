@@ -7,7 +7,8 @@ use crate::{
     settings::SettingsPage,
     view::{
         BLUE, BLUE_BG, CLOUD, DIM, GREEN, GREEN_BG, INK, LINE, Look, MUTED, PAPER, RED, RED_BG,
-        WASH, badge, card, column, field_view, icon, role_name, row, secondary, section_title,
+        WASH, badge, card, column, field_view, help_icon, help_label, icon, labeled_field,
+        role_name, row, secondary, section_title,
     },
     workspace::{FollowUp, Workspace, set},
 };
@@ -75,7 +76,7 @@ struct LimitSpec {
     unit: &'static str,
     min: u32,
     max: u32,
-    hint: &'static str,
+    hint: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +132,7 @@ const ROOM_IMAGE_SPEC: LimitSpec = LimitSpec {
     unit: "MiB",
     min: 1,
     max: 4096,
-    hint: "范围 1–4096 MiB",
+    hint: Some("范围 1–4096 MiB"),
 };
 
 const ROOM_VIDEO_SPEC: LimitSpec = LimitSpec {
@@ -140,7 +141,7 @@ const ROOM_VIDEO_SPEC: LimitSpec = LimitSpec {
     unit: "MiB",
     min: 1,
     max: 4096,
-    hint: "范围 1–4096 MiB",
+    hint: Some("范围 1–4096 MiB"),
 };
 
 const ROOM_FILE_SPEC: LimitSpec = LimitSpec {
@@ -149,7 +150,7 @@ const ROOM_FILE_SPEC: LimitSpec = LimitSpec {
     unit: "MiB",
     min: 1,
     max: 4096,
-    hint: "须不小于已启用的图片与视频上限",
+    hint: Some("须不小于已启用的图片与视频上限"),
 };
 
 const GLOBAL_BW_SPECS: &[LimitSpec] = &[
@@ -159,7 +160,7 @@ const GLOBAL_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "服务器实际公网出口，用于语音预留计算",
+        hint: Some("服务器实际公网出口，用于语音预留计算"),
     },
     LimitSpec {
         key: "reserve_percent",
@@ -167,7 +168,7 @@ const GLOBAL_BW_SPECS: &[LimitSpec] = &[
         unit: "%",
         min: 0,
         max: 99,
-        hint: "始终优先留给语音通话的出口比例",
+        hint: Some("始终优先留给语音通话的出口比例"),
     },
     LimitSpec {
         key: "out_kbps",
@@ -175,7 +176,7 @@ const GLOBAL_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "1 Mbps = 1000 kbps",
+        hint: None,
     },
     LimitSpec {
         key: "in_kbps",
@@ -183,7 +184,7 @@ const GLOBAL_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "服务器接收上传与中转的总速率上限",
+        hint: Some("服务器接收上传与中转的总速率上限"),
     },
     LimitSpec {
         key: "day_mib",
@@ -191,7 +192,7 @@ const GLOBAL_BW_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "超出后当日自动限流服务器文件出口",
+        hint: Some("超出后当日自动限流服务器文件出口"),
     },
 ];
 
@@ -202,7 +203,7 @@ const USER_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "单个成员上传至服务器或中转的速率上限",
+        hint: Some("单个成员上传至服务器或中转的速率上限"),
     },
     LimitSpec {
         key: "user_down_kbps",
@@ -210,7 +211,7 @@ const USER_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "单个成员从服务器下载的速率上限",
+        hint: Some("单个成员从服务器下载的速率上限"),
     },
     LimitSpec {
         key: "direct_kbps",
@@ -218,7 +219,7 @@ const USER_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "单条点对点直连任务的速率上限",
+        hint: None,
     },
     LimitSpec {
         key: "direct_total_kbps",
@@ -226,7 +227,7 @@ const USER_BW_SPECS: &[LimitSpec] = &[
         unit: "kbps",
         min: 1,
         max: 1_000_000,
-        hint: "单个成员全部直连任务合计速率上限",
+        hint: None,
     },
 ];
 
@@ -237,7 +238,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 8,
-        hint: "每人同时直连发送的任务数",
+        hint: Some("每人同时直连发送的任务数"),
     },
     LimitSpec {
         key: "direct_down",
@@ -245,7 +246,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 8,
-        hint: "每人同时直连接收的任务数",
+        hint: Some("每人同时直连接收的任务数"),
     },
     LimitSpec {
         key: "relays",
@@ -253,7 +254,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 8,
-        hint: "服务器同时流式中转的任务数",
+        hint: Some("服务器同时流式中转的任务数"),
     },
     LimitSpec {
         key: "uploads",
@@ -261,7 +262,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 8,
-        hint: "服务器同时写入磁盘的上传任务数",
+        hint: Some("服务器同时写入磁盘的上传任务数"),
     },
     LimitSpec {
         key: "downloads_max",
@@ -269,7 +270,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 8,
-        hint: "服务器同时读取发送的下载任务数",
+        hint: Some("服务器同时读取发送的下载任务数"),
     },
     LimitSpec {
         key: "queue",
@@ -277,7 +278,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "项",
         min: 1,
         max: 128,
-        hint: "超出并发上限时可排队的任务数量",
+        hint: Some("超出并发上限时可排队的任务数量"),
     },
     LimitSpec {
         key: "lease_secs",
@@ -285,7 +286,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "秒",
         min: 6,
         max: 60,
-        hint: "单次直连租约的有效秒数",
+        hint: Some("单次直连租约的有效秒数"),
     },
     LimitSpec {
         key: "recovery_secs",
@@ -293,7 +294,7 @@ const CONCURRENCY_SPECS: &[LimitSpec] = &[
         unit: "秒",
         min: 1,
         max: 120,
-        hint: "语音降噪限流后恢复文件速率的缓冲秒数",
+        hint: Some("语音降噪限流后恢复文件速率的缓冲秒数"),
     },
 ];
 
@@ -304,7 +305,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "超过此大小视为大文件；留存上限不得高于此值",
+        hint: Some("超过此大小视为大文件；留存上限不得高于此值"),
     },
     LimitSpec {
         key: "store_mib",
@@ -312,7 +313,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单文件允许上传留存到服务器的最大体积",
+        hint: Some("单文件允许上传留存到服务器的最大体积"),
     },
     LimitSpec {
         key: "image_mib",
@@ -320,7 +321,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单张图片允许的最大体积",
+        hint: None,
     },
     LimitSpec {
         key: "video_mib",
@@ -328,7 +329,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单个视频允许的最大体积",
+        hint: None,
     },
     LimitSpec {
         key: "relay_mib",
@@ -336,7 +337,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单文件经服务器中转的最大体积",
+        hint: Some("单文件经服务器中转的最大体积"),
     },
     LimitSpec {
         key: "direct_mib",
@@ -344,7 +345,7 @@ const SIZE_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单文件点对点直连的最大体积",
+        hint: Some("单文件点对点直连的最大体积"),
     },
 ];
 
@@ -355,7 +356,7 @@ const QUOTA_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "服务器磁盘上可留存文件的总上限",
+        hint: None,
     },
     LimitSpec {
         key: "user_mib",
@@ -363,7 +364,7 @@ const QUOTA_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单个成员在服务器上可占用的总空间",
+        hint: None,
     },
     LimitSpec {
         key: "channel_mib",
@@ -371,7 +372,7 @@ const QUOTA_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "单个文字频道可留存文件的总空间",
+        hint: None,
     },
     LimitSpec {
         key: "count",
@@ -379,7 +380,7 @@ const QUOTA_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 10_000,
-        hint: "服务器留存文件总条数上限",
+        hint: None,
     },
     LimitSpec {
         key: "user_count",
@@ -387,7 +388,7 @@ const QUOTA_SPECS: &[LimitSpec] = &[
         unit: "个",
         min: 1,
         max: 10_000,
-        hint: "单个成员可留存的文件条数上限",
+        hint: None,
     },
 ];
 
@@ -398,7 +399,7 @@ const RETENTION_SPECS: &[LimitSpec] = &[
         unit: "小时",
         min: 1,
         max: 168,
-        hint: "留存文件到期后自动清理",
+        hint: Some("留存文件到期后自动清理"),
     },
     LimitSpec {
         key: "partial_hours",
@@ -406,7 +407,7 @@ const RETENTION_SPECS: &[LimitSpec] = &[
         unit: "小时",
         min: 1,
         max: 24,
-        hint: "中断上传的临时分片最长保留时间",
+        hint: Some("中断上传的临时分片最长保留时间"),
     },
     LimitSpec {
         key: "free_mib",
@@ -414,7 +415,7 @@ const RETENTION_SPECS: &[LimitSpec] = &[
         unit: "MiB",
         min: 1,
         max: 16_777_216,
-        hint: "剩余磁盘低于此值时拒绝新留存",
+        hint: Some("剩余磁盘低于此值时拒绝新留存"),
     },
     LimitSpec {
         key: "high",
@@ -422,7 +423,7 @@ const RETENTION_SPECS: &[LimitSpec] = &[
         unit: "%",
         min: 2,
         max: 100,
-        hint: "容量占比达到此值时触发自动回收",
+        hint: Some("容量占比达到此值时触发自动回收"),
     },
     LimitSpec {
         key: "low",
@@ -430,7 +431,7 @@ const RETENTION_SPECS: &[LimitSpec] = &[
         unit: "%",
         min: 1,
         max: 99,
-        hint: "回收旧文件直至占比低于此值（须小于触发水位）",
+        hint: Some("回收旧文件直至占比低于此值（须小于触发水位）"),
     },
 ];
 
@@ -1002,12 +1003,6 @@ impl SubWindow {
                                 .text_size(px(16.))
                                 .child(crate::i18n::tr("当前未连接服务器")),
                         )
-                        .child(
-                            secondary(crate::i18n::tr(
-                                "连接到服务器后，可在此查看服务器信息、领取服主权限、设置服务器密码及管理消息与文件传输策略。",
-                            ))
-                            .text_center(),
-                        )
                         .child(win_action(
                             "server-win-close-offline",
                             crate::i18n::tr("关闭窗口"),
@@ -1424,24 +1419,17 @@ impl SubWindow {
             .gap_3()
             .child(section_title(IconName::Shield, crate::i18n::tr("服主权限")));
         if owner {
-            perm_card = perm_card.child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(badge(crate::i18n::tr("已领取服主权限"), GREEN, GREEN_BG))
-                    .child(secondary(crate::i18n::tr(
-                        "你可以管理频道、成员角色、服务器密码、消息策略与文件传输策略。",
-                    ))),
-            );
+            perm_card = perm_card.child(row().gap_2().flex_wrap().child(badge(
+                crate::i18n::tr("已领取服主权限"),
+                GREEN,
+                GREEN_BG,
+            )));
         } else {
             perm_card = perm_card
-                .child(field_view(
-                    crate::i18n::tr("服主令牌"),
+                .child(labeled_field(
+                    help_label("claim-owner", tr("服主令牌"), tr("首次启动自托管服务端时会在控制台生成服主令牌，领取后即可获得管理权限。")),
                     Input::new(self.inputs.owner.as_ref().expect("owner input")),
                 ))
-                .child(secondary(crate::i18n::tr(
-                    "首次启动自托管服务端时会在控制台生成服主令牌，领取后即可获得管理权限。",
-                )))
                 .child(row().child(win_action(
                     "owner-claim",
                     crate::i18n::tr("领取服主权限"),
@@ -1466,10 +1454,7 @@ impl SubWindow {
 
         let mut page = column()
             .gap_4()
-            .child(page_heading(
-                crate::i18n::tr("概览与访问"),
-                crate::i18n::tr("查看服务器基本信息、证书指纹、服主权限和连接密码。"),
-            ))
+            .child(page_heading(crate::i18n::tr("概览与访问")))
             .child(overview)
             .child(perm_card);
 
@@ -1514,13 +1499,10 @@ impl SubWindow {
                             } else {
                                 badge(crate::i18n::tr("本机未保存密码"), MUTED, CLOUD)
                             })
-                            .child(secondary(if has_local_saved {
-                                crate::i18n::tr("下次连接此服务器时将自动使用已保存的密码。")
-                            } else if can_remember {
-                                crate::i18n::tr("可一键记住本次连接使用的密码。")
-                            } else {
-                                crate::i18n::tr("可在连接页输入密码后保存。")
-                            })),
+                            .children(
+                                (!has_local_saved && !can_remember)
+                                    .then(|| secondary(tr("可在连接页输入密码后保存。"))),
+                            ),
                     );
                 if has_local_saved {
                     local_row = local_row.child(
@@ -1606,13 +1588,14 @@ impl SubWindow {
 
             if state.management && owner {
                 pw_card = pw_card
-                    .child(field_view(
-                        crate::i18n::tr("新服务器密码"),
+                    .child(labeled_field(
+                        help_label(
+                            "new-password",
+                            tr("新服务器密码"),
+                            tr("密码仅适用于后续新连接。当前在线成员可以继续使用服务器。"),
+                        ),
                         Input::new(self.inputs.new_server_password.as_ref().expect("pw input")),
                     ))
-                    .child(secondary(crate::i18n::tr(
-                        "密码仅适用于后续新连接。当前在线成员可以继续使用服务器。",
-                    )))
                     .child(
                         row()
                             .gap_2()
@@ -1692,10 +1675,8 @@ impl SubWindow {
         if owner && let Some((_, input)) = &self.numeric.session_limit {
             let edit = input.clone();
             page = page.child(card().gap_3()
-                .child(section_title(IconName::UsersRound, crate::i18n::tr("服务器在线人数上限")))
-                .child(secondary(crate::i18n::tr(
-                    "默认 64 人，可设为 1–2147483647。调低后不会断开现有连接，实际容量取决于带宽和硬件。"
-                )))
+                .child(section_title(IconName::UsersRound, tr("服务器在线人数上限"))
+                    .child(help_icon("server-max-sessions", tr("默认 64 人，可设为 1–2147483647。调低后不会断开现有连接，实际容量取决于带宽和硬件。"))))
                 .child(row().gap_2()
                     .child(div().flex_1().child(Input::new(input).aria_label(tr("服务器人数上限")).id("server-max-sessions")))
                     .child(win_action("save-max-sessions", crate::i18n::tr("保存人数上限"),
@@ -1769,34 +1750,33 @@ impl SubWindow {
         let switches_data = [
             (
                 0usize,
-                crate::i18n::tr("文字频道"),
-                crate::i18n::tr("持久保存消息记录与频道文件分享（服务器默认入口）。"),
+                "chat-text",
+                tr("文字频道"),
+                Some(tr("持久保存消息记录与频道文件分享（服务器默认入口）。")),
                 policy.text,
             ),
             (
                 1,
-                crate::i18n::tr("语音频道文字"),
-                crate::i18n::tr("仅在当前语音频道在线转发临时文本，不落盘留存。"),
+                "chat-voice",
+                tr("语音频道文字"),
+                Some(tr(
+                    "服务器只向当前语音频道转发文字。成员的设备可能保留本地缓存。",
+                )),
                 policy.voice,
             ),
-            (
-                2,
-                crate::i18n::tr("私聊消息"),
-                crate::i18n::tr("允许在线成员之间发起一对一实时私聊。"),
-                policy.direct,
-            ),
+            (2, "chat-direct", tr("私聊消息"), None, policy.direct),
             (
                 3,
-                crate::i18n::tr("历史消息搜索"),
-                crate::i18n::tr("允许在文字频道中按关键词检索保留期内的历史消息。"),
+                "chat-search",
+                tr("历史消息搜索"),
+                Some(tr("仅搜索文字频道保留期内的消息。")),
                 policy.search,
             ),
             (
                 4,
-                crate::i18n::tr("私聊离线留言"),
-                crate::i18n::tr(
-                    "对方离线时，允许成员在私聊中发送暂存服务器的离线消息（最多保留 7 天）。",
-                ),
+                "chat-mail",
+                tr("私聊离线留言"),
+                Some(tr("对方离线时，服务器最多保留留言 7 天。")),
                 policy.mail,
             ),
         ];
@@ -1807,13 +1787,12 @@ impl SubWindow {
                 IconName::MessagesSquare,
                 crate::i18n::tr("功能开关"),
             ))
-            .child(secondary(localized!(
-                "服务器硬性历史保留上限为 {} 天。",
-                "Server retention cap · {} days.",
-                state.history_days
-            )));
+            .children(
+                (state.history_days == 0)
+                    .then(|| secondary(tr("服务器未启用历史留存，文字频道和离线留言不可用。"))),
+            );
 
-        for (i, title, desc, checked) in switches_data {
+        for (i, id, title, desc, checked) in switches_data {
             let ws_ent = self.workspace.clone();
             switches_card = switches_card.child(
                 row()
@@ -1823,12 +1802,8 @@ impl SubWindow {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(secondary(desc)),
+                        crate::view::optional_help_label(id, title, desc)
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     .child(
                         Switch::new(("chat-toggle", i))
@@ -1906,18 +1881,18 @@ impl SubWindow {
                             .justify_between()
                             .gap_3()
                             .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                                    .child(secondary(localized!(
+                                help_label(
+                                    spec.key,
+                                    label,
+                                    localized!(
                                         "可设范围 {}–{} {}",
                                         "Range {}–{} {}",
                                         spec.min,
                                         spec.max,
                                         unit
-                                    ))),
+                                    ),
+                                )
+                                .font_weight(FontWeight::MEDIUM),
                             )
                             .child(control),
                     )
@@ -1933,10 +1908,7 @@ impl SubWindow {
 
         let mut page = column()
             .gap_4()
-            .child(page_heading(
-                crate::i18n::tr("消息与频道"),
-                crate::i18n::tr("控制服务器文字聊天能力、消息历史留存与防刷屏速率。"),
-            ))
+            .child(page_heading(crate::i18n::tr("消息与频道")))
             .child(switches_card)
             .child(limits_card);
 
@@ -2033,10 +2005,7 @@ impl SubWindow {
         let Some(live_policy) = ws.files.policy.as_ref() else {
             return column()
                 .gap_4()
-                .child(page_heading(
-                    crate::i18n::tr("文件传输"),
-                    crate::i18n::tr("管理服务器文件能力、本机接收隐私与实时流量监控。"),
-                ))
+                .child(page_heading(crate::i18n::tr("文件传输")))
                 .child(card().child(secondary(crate::i18n::tr(
                     "当前服务器未协商文件能力，或文件服务暂不可用。",
                 ))));
@@ -2168,18 +2137,7 @@ impl SubWindow {
         }
         let mut page = column()
             .gap_3()
-            .child(page_heading(
-                crate::i18n::tr("文件传输"),
-                if !admin {
-                    crate::i18n::tr("管理本机文件接收隐私设置。")
-                } else if simple {
-                    crate::i18n::tr("设置文字频道允许的附件类型和单文件上限。")
-                } else {
-                    crate::i18n::tr(
-                        "按功能分区配置传输途径、带宽配额、存储留存、权限限制与实时监控。",
-                    )
-                },
-            ))
+            .child(page_heading(crate::i18n::tr("文件传输")))
             .child(header_bar);
 
         if owner {
@@ -2349,8 +2307,8 @@ impl SubWindow {
                 crate::i18n::tr("文字频道附件"),
             ))
             .child(secondary(localized!(
-                "最多保留 {} 小时。图片、视频和通用文件均支持手动输入 1–4096 MiB；开启通用文件时，其上限不得小于已启用的图片或视频上限。",
-                "Stored for up to {} hours. Images, videos and general files accept 1–4096 MiB; when enabled, general file limit must be ≥ image and video limits.",
+                "最多保留 {} 小时",
+                "Stored for up to {} hours",
                 p.hours
             )));
         if p.channel_media.is_none() && p.enabled && p.channel {
@@ -2393,7 +2351,7 @@ impl SubWindow {
                 ROOM_FILE_SPEC,
             ),
         ] {
-            panel = panel.child(self.file_switch_row(id, key, title, hint, enabled));
+            panel = panel.child(self.file_switch_row(id, key, title, Some(hint), enabled));
             if enabled {
                 panel = panel.child(self.file_limit_row(p, &spec));
             }
@@ -2570,14 +2528,26 @@ impl SubWindow {
                 "file-sw-enabled",
                 "enabled",
                 crate::i18n::tr("启用文件总开关"),
-                crate::i18n::tr("关闭后立即取消进行中的传输，已留存文件按原周期过期回收。"),
+                None,
                 policy.enabled,
             ))
+            .children(
+                (!policy.enabled && ws.files.policy.as_ref().is_some_and(|p| p.enabled)).then(
+                    || {
+                        secondary(tr(
+                            "关闭后立即取消进行中的传输，已留存文件按原周期过期回收。",
+                        ))
+                        .text_color(rgb(RED))
+                    },
+                ),
+            )
             .child(self.file_switch_row(
                 "file-sw-paused",
                 "paused",
                 crate::i18n::tr("暂停服务器文件流量"),
-                crate::i18n::tr("临时冻结服务器中转和留存读写，不影响已配置参数。"),
+                Some(crate::i18n::tr(
+                    "临时冻结服务器中转和留存读写，不影响已配置参数。",
+                )),
                 policy.paused,
             ));
 
@@ -2591,42 +2561,52 @@ impl SubWindow {
                 "file-sw-lan",
                 "lan",
                 crate::i18n::tr("局域网直连"),
-                crate::i18n::tr("同一局域网成员之间点对点传输，不占用服务器出口。"),
+                Some(crate::i18n::tr(
+                    "同一局域网成员之间点对点传输，不占用服务器出口。",
+                )),
                 policy.lan,
             ))
             .child(self.file_switch_row(
                 "file-sw-public",
                 "public",
                 crate::i18n::tr("公网直连"),
-                crate::i18n::tr("允许公网成员点对点直连传输大文件。"),
+                None,
                 policy.public,
             ))
             .child(self.file_switch_row(
                 "file-sw-relay",
                 "relay",
                 crate::i18n::tr("在线中转"),
-                crate::i18n::tr("一对一经服务器流式转发，不写入服务器磁盘。"),
+                Some(crate::i18n::tr(
+                    "一对一经服务器流式转发，不写入服务器磁盘。",
+                )),
                 policy.relay,
             ))
             .child(self.file_switch_row(
                 "file-sw-store",
                 "store",
                 crate::i18n::tr("新增服务器留存"),
-                crate::i18n::tr("允许将附件上传到服务器暂存，供频道或离线下载。"),
+                Some(crate::i18n::tr(
+                    "允许将附件上传到服务器暂存，供频道或离线下载。",
+                )),
                 policy.store,
             ))
             .child(self.file_switch_row(
                 "file-sw-downloads",
                 "downloads",
                 crate::i18n::tr("已有留存下载"),
-                crate::i18n::tr("允许成员下载服务器上已存的附件（可独立于新增留存关闭）。"),
+                Some(crate::i18n::tr(
+                    "允许成员下载服务器上已存的附件（可独立于新增留存关闭）。",
+                )),
                 policy.downloads,
             ))
             .child(self.file_switch_row(
                 "file-sw-offline",
                 "offline",
                 crate::i18n::tr("离线投递"),
-                crate::i18n::tr("对方离线时先暂存到服务器，上线后自动可见。"),
+                Some(crate::i18n::tr(
+                    "对方离线时先暂存到服务器，上线后自动可见。",
+                )),
                 policy.offline,
             ));
 
@@ -2640,49 +2620,53 @@ impl SubWindow {
                 "file-sw-channel",
                 "channel",
                 crate::i18n::tr("文字频道分享"),
-                crate::i18n::tr("允许在文字频道中发送与共享附件。"),
+                None,
                 policy.channel,
             ))
             .child(self.file_switch_row(
                 "file-sw-private",
                 "private",
                 crate::i18n::tr("私聊文件"),
-                crate::i18n::tr("允许在一对一私聊中发送附件。"),
+                None,
                 policy.private,
             ))
             .child(self.file_switch_row(
                 "file-sw-images",
                 "images",
                 crate::i18n::tr("图片"),
-                crate::i18n::tr("允许发送常见图片格式。"),
+                None,
                 policy.images,
             ))
             .child(self.file_switch_row(
                 "file-sw-videos",
                 "videos",
                 crate::i18n::tr("视频"),
-                crate::i18n::tr("允许发送视频文件。"),
+                None,
                 policy.videos,
             ))
             .child(self.file_switch_row(
                 "file-sw-documents",
                 "documents",
                 crate::i18n::tr("其他文件"),
-                crate::i18n::tr("允许发送文档、压缩包等其他类型文件。"),
+                Some(crate::i18n::tr("允许发送文档、压缩包等其他类型文件。")),
                 policy.documents,
             ))
             .child(self.file_switch_row(
                 "file-sw-large",
                 "large",
                 crate::i18n::tr("大文件传输"),
-                crate::i18n::tr("允许发送超过大文件分界线的附件（需在线点对点或中转）。"),
+                Some(crate::i18n::tr(
+                    "允许发送超过大文件分界线的附件（需在线点对点或中转）。",
+                )),
                 policy.large,
             ))
             .child(self.file_switch_row(
                 "file-sw-previews",
                 "previews",
                 crate::i18n::tr("本机媒体预览"),
-                crate::i18n::tr("允许客户端下载安全尺寸内的图片/视频缩略图和本地预览。"),
+                Some(crate::i18n::tr(
+                    "允许客户端下载安全尺寸内的图片/视频缩略图和本地预览。",
+                )),
                 policy.previews,
             ));
 
@@ -2704,7 +2688,9 @@ impl SubWindow {
                 "file-sw-protect-voice",
                 "protect_voice",
                 crate::i18n::tr("语音优先保护"),
-                crate::i18n::tr("按通话负载限制文件传输。通话中使用 QUIC 回退时始终保护语音。"),
+                Some(crate::i18n::tr(
+                    "按通话负载限制文件传输。通话中使用 QUIC 回退时始终保护语音。",
+                )),
                 policy.protect_voice,
             ));
         for spec in GLOBAL_BW_SPECS {
@@ -2810,7 +2796,7 @@ impl SubWindow {
                 "file-sw-auto-clean",
                 "auto_clean",
                 crate::i18n::tr("容量高水位自动清理"),
-                crate::i18n::tr("关闭后仍会执行硬容量上限和文件到期清理。"),
+                Some(crate::i18n::tr("关闭后仍会执行硬容量上限和文件到期清理。")),
                 policy.auto_clean,
             ));
         for spec in RETENTION_SPECS {
@@ -3099,15 +3085,16 @@ impl SubWindow {
                 ],
             ));
 
-        let mut tasks_card = card()
-            .gap_2()
-            .child(section_title(
+        let mut tasks_card = card().gap_2().child(
+            section_title(
                 IconName::ArrowRightLeft,
                 crate::i18n::tr("进行中的传输任务"),
-            ))
-            .child(secondary(crate::i18n::tr(
-                "直连进度由客户端上报。撤销授权后官方客户端会立即停传。",
-            )));
+            )
+            .child(help_icon(
+                "active-transfers",
+                tr("直连进度由客户端上报。撤销授权后官方客户端会立即停传。"),
+            )),
+        );
         if a.tasks.is_empty() {
             tasks_card =
                 tasks_card.child(secondary(crate::i18n::tr("当前没有活跃的文件传输任务。")));
@@ -3253,27 +3240,23 @@ impl SubWindow {
                     ),
             );
         } else {
-            clean_card = clean_card
-                .child(secondary(crate::i18n::tr(
-                    "降低总容量上限或需要回收旧留存文件时，可先预览待清理清单再确认执行。",
-                )))
-                .child(
-                    row().child(
-                        win_action(
-                            "preview-clean",
-                            crate::i18n::tr("预览可清理文件"),
-                            Look::Outline,
-                            cx,
-                            |this, _, cx| {
-                                this.update_ws(cx, |ws, _| {
-                                    ws.files.clean =
-                                        ws.files.activity.as_ref().map(|a| a.cleanup.clone());
-                                });
-                            },
-                        )
-                        .small(),
-                    ),
-                );
+            clean_card = clean_card.child(
+                row().child(
+                    win_action(
+                        "preview-clean",
+                        crate::i18n::tr("预览可清理文件"),
+                        Look::Outline,
+                        cx,
+                        |this, _, cx| {
+                            this.update_ws(cx, |ws, _| {
+                                ws.files.clean =
+                                    ws.files.activity.as_ref().map(|a| a.cleanup.clone());
+                            });
+                        },
+                    )
+                    .small(),
+                ),
+            );
         }
 
         column()
@@ -3365,7 +3348,7 @@ impl SubWindow {
         id: &'static str,
         key: &'static str,
         title: &'static str,
-        desc: &'static str,
+        desc: Option<&'static str>,
         checked: bool,
     ) -> Div {
         let ws = self.workspace.clone();
@@ -3376,12 +3359,7 @@ impl SubWindow {
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(secondary(desc)),
+                crate::view::optional_help_label(id, title, desc).font_weight(FontWeight::MEDIUM),
             )
             .child(
                 Switch::new(id)
@@ -3400,7 +3378,7 @@ impl SubWindow {
         let key = spec.key;
         let val = read_policy_u32(policy, key);
         let label = crate::i18n::tr(spec.label);
-        let hint = crate::i18n::tr(spec.hint);
+        let hint = spec.hint.map(tr);
         let unit = display_unit(spec.unit);
         let err = self.file_limit_error(policy, key);
         let conv = err
@@ -3440,12 +3418,8 @@ impl SubWindow {
                     .justify_between()
                     .gap_3()
                     .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                            .child(secondary(hint)),
+                        crate::view::optional_help_label(key, label, hint)
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     .child(control),
             )
@@ -3459,16 +3433,11 @@ impl SubWindow {
     }
 }
 
-fn page_heading(title: &'static str, subtitle: &'static str) -> Div {
-    column()
-        .gap_0p5()
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(19.))
-                .child(title),
-        )
-        .child(secondary(subtitle))
+fn page_heading(title: &'static str) -> Div {
+    div()
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(19.))
+        .child(title)
 }
 
 fn stat_tile(label: &'static str, value: String) -> Div {

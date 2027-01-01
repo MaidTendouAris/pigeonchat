@@ -24,7 +24,10 @@ fn directory(path: &Path) -> Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
-    ensure!(path.symlink_metadata()?.is_dir(), "附件目录异常");
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "Invalid attachment directory"
+    );
     Ok(())
 }
 impl Vault {
@@ -58,7 +61,9 @@ impl Vault {
             .map(|s| serde_json::from_str::<Policy>(&s))
             .transpose()?
             .unwrap_or_default();
-        policy.validate()?;
+        policy
+            .validate()
+            .map_err(|_| anyhow::anyhow!("Invalid file policy in the server database"))?;
         let mut cloud_only = HashSet::new();
         {
             let mut query = db.prepare("SELECT blob FROM file_cloud_only")?;
@@ -444,11 +449,15 @@ impl Vault {
 
 impl crate::Server {
     pub(crate) fn verify_storage(root: &Path) -> Result<()> {
+        use crate::console::regular;
         use std::io::Read;
         let settings = crate::Settings::load(root)?;
         let (v, _) = Vault::load(root, settings.history_days, false)?;
         let check: String = v.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(check == "ok" && !v.fault, "备份数据库异常");
+        ensure!(
+            check == "ok" && !v.fault,
+            "Backup database or attachment directory failed validation"
+        );
         let mut buf = [0; 65536];
         for r in v.records.values().filter(|r| {
             r.ready && r.card.unavailable.is_none() && !v.pending.contains(&r.card.file.id)
@@ -457,12 +466,15 @@ impl crate::Server {
                 let path = v.checksum(r.blob);
                 ensure!(
                     regular(&path)? == 64 && fs::read_to_string(path)? == r.card.file.sha256,
-                    "R2 备份校验文件异常"
+                    "Invalid R2 checksum file in backup"
                 );
                 continue;
             }
             let path = v.path(r.blob, true);
-            ensure!(regular(&path)? == r.card.file.size, "备份附件长度异常");
+            ensure!(
+                regular(&path)? == r.card.file.size,
+                "Incorrect attachment size in backup"
+            );
             let mut file = fs::File::open(path)?;
             let mut hash = hasher();
             loop {
@@ -472,18 +484,26 @@ impl crate::Server {
                 }
                 hash.update(&buf[..n]);
             }
-            ensure!(matches_hash(hash, &r.card.file.sha256), "备份附件校验失败");
+            ensure!(
+                matches_hash(hash, &r.card.file.sha256),
+                "Attachment checksum mismatch in backup"
+            );
         }
         Ok(())
     }
 
     pub fn backup_full(root: &Path, destination: &Path) -> Result<()> {
-        ensure!(root.join("community.sqlite3").is_file(), "没有服务器数据库");
+        use crate::console::regular;
+        ensure!(
+            root.join("community.sqlite3").is_file(),
+            "Server database not found"
+        );
         let _lock = crate::lock_data_directory(root)?;
         let settings = crate::Settings::load(root)?;
         let (v, _) = Vault::load(root, settings.history_days, false)?;
-        ensure!(!v.fault, "附件目录异常");
-        fs::create_dir(destination).context("请使用全新的备份目录")?;
+        ensure!(!v.fault, "Invalid attachment directory");
+        fs::create_dir(destination)
+            .context("Could not create the backup directory. Choose a new directory.")?;
         let db = destination.join("community.sqlite3");
         crate::Store::backup(&root.join("community.sqlite3"), &db)?;
         let copy = Connection::open(db)?;
@@ -500,7 +520,7 @@ impl crate::Server {
                 let path = v.checksum(r.blob);
                 ensure!(
                     regular(&path)? == 64 && fs::read_to_string(&path)? == r.card.file.sha256,
-                    "R2 备份校验文件异常"
+                    "Invalid R2 checksum file in backup"
                 );
                 let checksums = destination.join("attachments").join("checksums");
                 fs::create_dir_all(&checksums)?;
@@ -508,7 +528,10 @@ impl crate::Server {
                 continue;
             }
             let src = v.path(r.blob, true);
-            ensure!(regular(&src)? == r.card.file.size, "备份源缺少附件");
+            ensure!(
+                regular(&src)? == r.card.file.size,
+                "An attachment is missing or incomplete in the backup source"
+            );
             fs::copy(src, folder.join(r.blob.to_string()))?;
         }
         fs::write(destination.join("backup.complete"), b"1")?;

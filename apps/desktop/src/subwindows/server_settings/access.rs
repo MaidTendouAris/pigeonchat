@@ -89,14 +89,18 @@ impl SubWindow {
         let voice = policy.voice_enabled;
         let only = policy.invite_only;
         let active = state.active_transport;
-        let mut page = column().gap_4().child(page_heading(
-            tr("传输与邀请"),
-            tr("传输方式重启后切换，语音和加入限制即时生效。"),
-        ));
+        let mut page = column()
+            .gap_4()
+            .child(page_heading(tr("传输与邀请")))
+            .children(
+                owner
+                    .then(|| secondary(tr("传输协议在服务端重启后切换，语音和邀请限制立即生效。"))),
+            );
         let mut transport = card().gap_3().child(
             row()
                 .justify_between()
-                .child(section_title(IconName::Network, tr("服务器传输协议")))
+                .child(section_title(IconName::Network, tr("服务器传输协议"))
+                    .child(help_icon("transport", tr("QUIC 使用 UDP，适合实时语音。WSS 仅用 TCP，文件直连关闭，语音可能受网络阻塞影响。"))))
                 .child(badge(transport_name(active), GREEN, GREEN_BG)),
         );
         if owner {
@@ -128,9 +132,10 @@ impl SubWindow {
                     .disabled(selected),
                 );
             }
-            transport=transport.child(choices)
-                .child(secondary(tr("QUIC 使用 UDP，适合实时语音。WSS 仅用 TCP，文件直连关闭，语音可能受网络阻塞影响。")))
-                .child(secondary(tr("WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使用启动参数指定的端口。")));
+            transport = transport.child(choices);
+            if policy.text_transport == TextTransport::Wss {
+                transport = transport.child(secondary(tr("WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使用启动参数指定的端口。")));
+            }
             if active != policy.text_transport {
                 let next = transport_name(policy.text_transport);
                 transport = transport.child(
@@ -146,10 +151,12 @@ impl SubWindow {
             .justify_between()
             .gap_2()
             .child(section_title(IconName::UsersRound, tr("语音服务")));
-        let mut access_row = row()
-            .justify_between()
-            .gap_2()
-            .child(section_title(IconName::KeyRound, tr("仅限邀请码加入")));
+        let mut access_row = row().justify_between().gap_2().child(
+            section_title(IconName::KeyRound, tr("仅限邀请码加入")).child(help_icon(
+                "invite-only",
+                tr("只对首次加入的新身份生效。原有成员可直接回访，服务器密码仍需单独验证。"),
+            )),
+        );
         if owner {
             voice_row = voice_row
                 .child(badge(
@@ -240,9 +247,7 @@ impl SubWindow {
             .child(card().gap_2().child(voice_row).child(secondary(tr(
                 "关闭会让所有成员退出语音频道，空置的临时频道会按原规则清理。文字聊天保持连接。",
             ))))
-            .child(card().gap_2().child(access_row).child(secondary(tr(
-                "只对首次加入的新身份生效。原有成员可直接回访，服务器密码仍需单独验证。",
-            ))));
+            .child(card().child(access_row));
         if ws.me().is_none_or(|me| me.role < Role::Admin) {
             return page;
         }
@@ -254,7 +259,7 @@ impl SubWindow {
             .gap_3()
             .child(section_title(IconName::KeyRound, tr("一次性邀请码")))
             .child(secondary(tr(
-                "每个码含 16 位大小写字母和数字。请在断开连接前复制或导出，服务端无法找回原码。",
+                "断开连接前请复制或导出邀请码，服务端无法找回原码。",
             )))
             .child(
                 row()

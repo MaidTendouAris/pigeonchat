@@ -9,7 +9,8 @@ use crate::{
     menus,
     view::{
         BLUE, BLUE_BG, CLOUD, DIM, GREEN, GREEN_BG, INK, LINE, Look, MUTED, RED, RED_BG, WASH,
-        action, badge, card, column, field_view, fingerprint, icon, info_box, row, secondary,
+        action, badge, card, column, field_view, fingerprint, help_icon, help_label, icon,
+        info_box, row, secondary,
     },
     workspace::{FollowUp, Panel, Workspace, field, key_name, set},
 };
@@ -91,28 +92,6 @@ impl SettingsPage {
             Self::Identity => crate::i18n::tr("本机身份"),
             Self::Diagnostics => crate::i18n::tr("通话诊断"),
             Self::Updates => crate::i18n::tr("软件更新"),
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Input => crate::i18n::tr("配置发言模式、麦克风测试、降噪处理与输入设备。"),
-            Self::Output => crate::i18n::tr("选择播放设备、调整输出音量并播放测试音。"),
-            Self::Notifications => crate::i18n::tr("控制各类通话和消息事件的提示音开关与音量。"),
-            Self::Hotkeys => crate::i18n::tr("自定义按键说话快捷键，并查看常用窗口操作。"),
-            #[cfg(windows)]
-            Self::Overlay => crate::i18n::tr("设置窗口化与全屏游戏中的性能监视、语音和消息。"),
-            Self::Appearance => crate::i18n::tr("调整界面密度、动效和侧边栏宽度。"),
-            Self::Connections => {
-                crate::i18n::tr("管理服务器书签、自动重连与密码保存偏好，以及已信任证书。")
-            }
-            Self::Bots => crate::i18n::tr("管理机器人、设备配对与本机 Agent 授权。"),
-            Self::Server => {
-                crate::i18n::tr("查看当前服务器证书、领取服主权限，管理密码与文件传输。")
-            }
-            Self::Identity => crate::i18n::tr("查看设备身份指纹，导出或导入加密身份备份。"),
-            Self::Diagnostics => crate::i18n::tr("实时查看网络连接质量与本地音频缓冲统计。"),
-            Self::Updates => crate::i18n::tr("检查 GitHub 上的正式版，选择何时更新桌面端。"),
         }
     }
 
@@ -521,17 +500,11 @@ impl Workspace {
                                     .child(icon(page.symbol(), BLUE, 18.)),
                             )
                             .child(
-                                column()
-                                    .flex_1()
+                                div()
                                     .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_size(px(20.))
-                                            .child(page.title()),
-                                    )
-                                    .child(secondary(page.subtitle())),
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(20.))
+                                    .child(page.title()),
                             ),
                     )
                     .child(contents),
@@ -541,19 +514,14 @@ impl Workspace {
     fn input_settings(&self, cx: &Context<Self>) -> Div {
         let prefs = &self.profile.preferences;
         let mode = prefs.voice_mode;
-        let mode_hint = match mode {
-            VoiceMode::PushToTalk => crate::i18n::tr("按住绑定的按键开始发言，松开即停止。"),
-            VoiceMode::VoiceActivation => {
-                crate::i18n::tr("麦克风电平达到阈值时发言，低于阈值约 280 毫秒后停止。")
-            }
-            VoiceMode::Continuous => {
-                crate::i18n::tr("进入可发言的频道后，麦克风会持续发送声音。可在左下角关闭麦克风。")
-            }
-        };
         column()
             .gap_3()
             .child(
-                group(crate::i18n::tr("发言模式"))
+                group(help_label(
+                    "voice-mode",
+                    crate::i18n::tr("发言模式"),
+                    crate::i18n::tr("按键说话需按住快捷键。语音激活会在音量达到阈值时开始发言。持续传输会一直发送声音，直到关闭麦克风。"),
+                ))
                     .child(
                         row().gap_2().flex_wrap().children(
                             [
@@ -584,7 +552,6 @@ impl Workspace {
                             }),
                         ),
                     )
-                    .child(secondary(mode_hint))
                     .children({
                         #[cfg(windows)]
                         let note = self.sharing_mode_overridden().then(|| {
@@ -636,13 +603,7 @@ impl Workspace {
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .justify_between()
-                .child(
-                    column()
-                        .min_w_0()
-                        .gap_1()
-                        .child(label)
-                        .child(secondary(hint)),
-                )
+                .child(help_label(id, label, hint))
                 .child(
                     Switch::new(id)
                         .accessibility_label(label)
@@ -655,19 +616,31 @@ impl Workspace {
                         })),
                 )
         };
-        let hint = match prefs.noise_reduction {
-            NoiseReduction::Off => crate::i18n::tr("保留环境声。下方两项可单独开启。"),
-            NoiseReduction::Low => crate::i18n::tr("轻微降低底噪，适合安静的房间。"),
-            NoiseReduction::Moderate => crate::i18n::tr("适合持续的风扇声、空调声。"),
-            NoiseReduction::High => crate::i18n::tr("适合较吵的环境，轻声说话时可能损失细节。"),
-            NoiseReduction::VeryHigh => crate::i18n::tr("尽量压低背景声，可能影响音色和轻声词尾。"),
+        let echo_status = if !prefs.echo_cancellation {
+            None
+        } else if self.status.output_error.is_some() {
+            Some(crate::i18n::tr(
+                "播放设备不可用。设备恢复后会自动启用回声消除。",
+            ))
+        } else if self.status.mic_test.active() {
+            Some(crate::i18n::tr("实时耳返期间暂停回声消除。"))
+        } else if cfg!(windows) && self.status.echo_reference == EchoReference::Playback {
+            Some(crate::i18n::tr(
+                "系统混音暂不可用，当前仅消除 PigeonChat 的回声。",
+            ))
+        } else {
+            None
         };
         group(crate::i18n::tr("通话降噪"))
             .child(
                 row()
                     .flex_wrap()
                     .gap_2()
-                    .child(crate::i18n::tr("背景降噪"))
+                    .child(help_label(
+                        "noise-reduction",
+                        crate::i18n::tr("背景降噪"),
+                        crate::i18n::tr("有风扇声或空调声时可先选「适中」。如果轻声说话时词尾被切掉，请降低降噪强度。"),
+                    ))
                     .children(
                         [
                             (NoiseReduction::Off, crate::i18n::tr("关闭")),
@@ -698,23 +671,11 @@ impl Workspace {
                         }),
                     ),
             )
-            .child(secondary(hint))
             .child(toggle(
                 "echo-cancellation",
                 crate::i18n::tr("回声消除"),
-                if prefs.echo_cancellation && self.status.output_error.is_some() {
-                    crate::i18n::tr("播放设备不可用。设备恢复后会自动启用回声消除。")
-                } else if prefs.echo_cancellation && self.status.mic_test.active() {
-                    crate::i18n::tr("实时耳返期间暂停回声消除。")
-                } else if prefs.echo_cancellation
-                    && self.status.echo_reference == EchoReference::System
-                {
+                if prefs.echo_cancellation && self.status.echo_reference == EchoReference::System {
                     crate::i18n::tr("正在使用所选输出设备的系统混音，仅用于本地消回声。")
-                } else if cfg!(windows)
-                    && prefs.echo_cancellation
-                    && self.status.echo_reference == EchoReference::Playback
-                {
-                    crate::i18n::tr("系统混音暂不可用，当前仅消除 PigeonChat 的回声。")
                 } else if cfg!(windows) {
                     crate::i18n::tr("减少同一输出设备上通话、游戏和音乐的外放回声。")
                 } else {
@@ -723,6 +684,7 @@ impl Workspace {
                 prefs.echo_cancellation,
                 |p| &mut p.echo_cancellation,
             ))
+            .children(echo_status.map(secondary))
             .child(toggle(
                 "keyboard-suppression",
                 crate::i18n::tr("键盘声抑制"),
@@ -779,26 +741,22 @@ impl Workspace {
                 };
                 div().flex_1().h_full().rounded_sm().bg(rgb(color))
             })))
-            .children(activation.then(|| {
-                crate::motion::fade_in(
-                    secondary(crate::i18n::tr(
-                        "蓝色刻度标出当前激活阈值，可拖动下方滑块微调",
-                    )),
-                    "activation-in",
-                )
-            }))
     }
 
     fn output_settings(&self, cx: &Context<Self>) -> Div {
         let volume = self.profile.preferences.output_volume;
         let test_hint = if self.status.output_error.is_some() {
-            crate::i18n::tr("播放设备当前不可用，请检查系统音频设置。")
+            Some(crate::i18n::tr("播放设备当前不可用，请检查系统音频设置。"))
         } else if volume == 0 {
-            crate::i18n::tr("当前输出音量为 0%，调高音量后可听见测试音。")
+            Some(crate::i18n::tr(
+                "当前输出音量为 0%，调高音量后可听见测试音。",
+            ))
         } else if self.deafened {
-            crate::i18n::tr("耳机当前已静音，测试音仍会在所选设备本地播放。")
+            Some(crate::i18n::tr(
+                "耳机当前已静音，测试音仍会在所选设备本地播放。",
+            ))
         } else {
-            crate::i18n::tr("测试音只在当前播放设备本地播放。")
+            None
         };
         column()
             .gap_4()
@@ -824,14 +782,18 @@ impl Workspace {
                                 .icon(IconName::Volume2)
                                 .disabled(self.status.output_error.is_some() || volume == 0),
                             )
-                            .child(secondary(test_hint)),
+                            .children(test_hint.map(secondary)),
                     ),
             )
-            .child(group(crate::i18n::tr("接收端自动增益")).child(
+            .child(card().child(
                 row()
                     .gap_3()
                     .justify_between()
-                    .child(secondary(crate::i18n::tr("分别平衡其他成员的声音，再应用你为每个人设置的音量。不会改变你的麦克风音量。")))
+                    .child(help_label(
+                        "receive-agc",
+                        crate::i18n::tr("接收端自动增益"),
+                        crate::i18n::tr("先平衡各成员的人声，再应用你为每个人设置的音量。你的麦克风音量不受影响。"),
+                    ))
                     .child(
                         Switch::new("receive-agc")
                             .accessibility_label(crate::i18n::tr("接收端自动增益"))
@@ -849,31 +811,7 @@ impl Workspace {
 
     fn notification_settings(&self, cx: &Context<Self>) -> Div {
         let prefs = &self.profile.preferences.notifications;
-        let status_badge = if !prefs.enabled {
-            badge(crate::i18n::tr("已关闭"), MUTED, CLOUD)
-        } else if prefs.volume == 0 {
-            badge(crate::i18n::tr("已静音"), MUTED, CLOUD)
-        } else {
-            badge(
-                localized!("音量 {}%", "Volume {}%", prefs.volume),
-                GREEN,
-                GREEN_BG,
-            )
-        };
-        let settings = card()
-            .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.))
-                            .child(crate::i18n::tr("播放设置")),
-                    )
-                    .child(status_badge),
-            )
+        let settings = group(crate::i18n::tr("播放设置"))
             .child(notification_switch(
                 "sounds-enabled",
                 crate::i18n::tr("播放事件提示音"),
@@ -886,10 +824,7 @@ impl Workspace {
                 crate::i18n::tr("提示音音量"),
                 format!("{}%", prefs.volume),
                 &self.settings.notification_volume,
-            ))
-            .child(secondary(crate::i18n::tr(
-                "提示音使用当前播放设备，并受输出音量控制。耳机静音时仍可手动试听。",
-            )));
+            ));
 
         let can_preview = prefs.volume > 0 && self.status.output_error.is_none();
         let enabled_events = Sound::ALL
@@ -1239,8 +1174,11 @@ impl Workspace {
     fn hotkey_settings(&self, cx: &Context<Self>) -> Div {
         use crate::i18n::tr;
         let keys = self.bindings();
-        let mut voice=group(tr("语音快捷键"))
-            .child(secondary(tr("点击录入后按键，可组合 Ctrl、Shift、Alt。单独使用修饰键或鼠标侧键时，可直接点选下方按键。")));
+        let mut voice = group(help_label(
+            "voice-keys",
+            tr("语音快捷键"),
+            tr("录入时可组合 Ctrl、Shift、Alt。单独绑定修饰键或鼠标侧键时，请从录入区直接选择。"),
+        ));
         let titles = [
             tr("按键说话"),
             tr("定向喊话"),
@@ -1330,20 +1268,14 @@ impl Workspace {
         let prefs = self.profile.preferences.overlay;
         let toggle = |id: &'static str,
                       label: &'static str,
-                      hint: &'static str,
+                      hint: Option<&'static str>,
                       enabled: bool,
                       field: fn(&mut OverlayPreferences) -> &mut bool| {
             let mut current = prefs;
             row()
                 .justify_between()
                 .gap_3()
-                .child(
-                    column()
-                        .min_w_0()
-                        .gap_1()
-                        .child(label)
-                        .child(secondary(hint)),
-                )
+                .child(crate::view::optional_help_label(id, label, hint))
                 .child(
                     Switch::new(id)
                         .accessibility_label(label)
@@ -1368,9 +1300,7 @@ impl Workspace {
                     .child(toggle(
                         "overlay-enabled",
                         crate::i18n::tr("启用游戏内覆盖"),
-                        crate::i18n::tr(
-                            "跟随前台游戏，鼠标可穿透。语音和消息需要连接服务器。",
-                        ),
+                        Some(crate::i18n::tr("覆盖层跟随前台游戏，不拦截鼠标。独占全屏下可能无法显示，建议使用无边框全屏。")),
                         true,
                         |p| &mut p.enabled,
                     ))
@@ -1380,7 +1310,9 @@ impl Workspace {
                         &self.settings.transparency,
                     ).id("overlay-transparency"))
                     .child(level_control(crate::i18n::tr("覆盖大小"), format!("{}%", options.scale), &self.settings.overlay_size).id("overlay-size"))
-                    .child(row().gap_2().flex_wrap().children([
+                    .child(row().gap_2().flex_wrap()
+                        .child(help_label("overlay-detection", crate::i18n::tr("识别方式"), crate::i18n::tr("自动识别全屏应用和常见窗口化游戏。若识别不到，请添加游戏主程序。「仅全屏」也会匹配全屏浏览器和视频。")))
+                        .children([
                         (Detection::Automatic, crate::i18n::tr("自动识别")),
                         (Detection::Fullscreen, crate::i18n::tr("仅全屏")),
                         (Detection::Registered, crate::i18n::tr("仅指定程序")),
@@ -1390,11 +1322,6 @@ impl Workspace {
                             this.save_overlay_options();
                         }).small()
                     })))
-                    .child(secondary(match options.detection {
-                        Detection::Automatic => crate::i18n::tr("识别全屏应用和常见窗口化游戏。漏识别时可添加游戏主程序。"),
-                        Detection::Fullscreen => crate::i18n::tr("仅跟随铺满显示器的前台应用，包括视频和浏览器。"),
-                        Detection::Registered => crate::i18n::tr("只在下方程序位于前台时显示，包括窗口和全屏模式。"),
-                    }))
                     .when(options.detection != Detection::Fullscreen, |group| group
                         .child(row().gap_2().child(action("overlay-add-game", crate::i18n::tr("添加游戏程序"), Look::Outline, cx, |this, _, cx| this.add_overlay_game(cx)).small()))
                         .children(options.games.iter().enumerate().map(|(index, path)| {
@@ -1424,10 +1351,7 @@ impl Workspace {
                                 .disabled(
                                     !prefs.voice && !prefs.messages && !options.extra.enabled(prefs),
                                 ),
-                            )
-                            .child(secondary(crate::i18n::tr(
-                                "预览使用示例数据。小窗口会自动缩小覆盖层。",
-                            ))),
+                            ),
                     ),
             )
             .child(
@@ -1435,7 +1359,7 @@ impl Workspace {
                     .child(toggle(
                         "overlay-performance",
                         crate::i18n::tr("显示性能面板"),
-                        crate::i18n::tr("可离线使用。缺少帧数据时保留图表和数值位置。"),
+                        None,
                         prefs.enabled,
                         |p| &mut p.performance,
                     ))
@@ -1453,8 +1377,10 @@ impl Workspace {
                         if crate::overlay::permissions::elevated() {
                             secondary(crate::i18n::tr("当前以管理员身份运行。")).into_any_element()
                         } else {
-                            column().gap_2().child(secondary(crate::i18n::tr("当前使用普通权限。若帧率提示无权限或无法读取部分传感器，可按需申请管理员权限。")))
-                                .child(row().child(action("overlay-elevate", crate::i18n::tr("以管理员身份重启"), Look::Outline, cx, |this, w, cx| this.confirm_overlay_restart(w, cx)).small())).into_any_element()
+                            row().gap_1p5()
+                                .child(action("overlay-elevate", crate::i18n::tr("以管理员身份重启"), Look::Outline, cx, |this, w, cx| this.confirm_overlay_restart(w, cx)).small())
+                                .child(help_icon("overlay-elevate", crate::i18n::tr("仅当帧率或传感器提示权限不足时，才需要尝试以管理员身份重启。")))
+                                .into_any_element()
                         }
                     })),
             )
@@ -1463,37 +1389,32 @@ impl Workspace {
                     .child(toggle(
                         "overlay-voice",
                         crate::i18n::tr("左侧中上方 · 语音状态"),
-                        crate::i18n::tr("显示通话频道、麦克风状态和正在发言或喊话的成员。"),
+                        None,
                         prefs.enabled,
                         |p| &mut p.voice,
                     ))
                     .child(toggle(
                         "overlay-hide-idle",
                         crate::i18n::tr("无人发言时自动收起"),
-                        crate::i18n::tr("有人说话时淡入，安静片刻后淡出。关闭后语音栏常驻。"),
+                        None,
                         prefs.enabled && prefs.voice,
                         |p| &mut p.auto_hide_voice,
                     ))
                     .child(toggle(
                         "overlay-messages",
                         crate::i18n::tr("右下角 · 新消息"),
-                        crate::i18n::tr(
-                            "显示当前语音频道的文字消息与频道通知，保留 6 秒，最多 3 条。",
-                        ),
+                        Some(crate::i18n::tr("显示当前语音频道的文字消息与频道通知，保留 6 秒，最多 3 条。")),
                         prefs.enabled,
                         |p| &mut p.messages,
                     ))
                     .child(toggle(
                         "overlay-text",
                         crate::i18n::tr("显示消息正文"),
-                        crate::i18n::tr("关闭后只显示来源和发件人。直播或共享屏幕时建议关闭。"),
+                        Some(crate::i18n::tr("关闭后只显示来源和发件人。直播或共享屏幕时建议关闭。")),
                         prefs.enabled && prefs.messages,
                         |p| &mut p.show_text,
                     )),
             )
-            .child(secondary(crate::i18n::tr(
-                "建议使用无边框全屏。独占全屏游戏可能无法显示覆盖层。",
-            )))
     }
 
     #[cfg(windows)]
@@ -1579,7 +1500,9 @@ impl Workspace {
                 (prefs.position == BottomRight && prefs.messages)
                     .then(|| secondary(crate::i18n::tr("新消息会显示在性能面板上方。"))),
             )
-            .child(secondary(crate::i18n::tr("帧率与帧时间")))
+            .child(row().gap_1p5()
+                .child(secondary(crate::i18n::tr("帧率与帧时间")))
+                .child(help_icon("overlay-frames", crate::i18n::tr("DirectX 帧率需要 Windows 性能日志权限。取消所有帧率与帧时间项可停止跟踪。"))))
             .child(
                 options()
                     .child(item("overlay-fps", crate::i18n::tr("提交 FPS"), |m| {
@@ -1621,7 +1544,9 @@ impl Workspace {
                         &mut m.loss
                     })),
             )
-            .child(secondary(crate::i18n::tr("温度、频率与功耗")))
+            .child(row().gap_1p5()
+                .child(secondary(crate::i18n::tr("温度、频率与功耗")))
+                .child(help_icon("overlay-sensors", crate::i18n::tr("CPU 温度与功耗支持 HWiNFO 共享内存、LibreHardwareMonitor 和 OpenHardwareMonitor。部分华硕电脑还支持直接读取 CPU 温度。缺少读数时显示 —。"))))
             .child(options()
                 .child(extra("overlay-cpu-temp", crate::i18n::tr("CPU 温度"), |m| &mut m.cpu_temp))
                 .child(extra("overlay-gpu-temp", crate::i18n::tr("GPU 温度"), |m| &mut m.gpu_temp))
@@ -1639,16 +1564,10 @@ impl Workspace {
                 .child(extra("overlay-game-ram", crate::i18n::tr("游戏内存"), |m| &mut m.game_ram))
                 .child(extra("overlay-game-vram", crate::i18n::tr("游戏显存"), |m| &mut m.game_vram))
             )
-            .child(secondary(crate::i18n::tr("CPU 温度与功耗支持 HWiNFO 共享内存、LibreHardwareMonitor 和 OpenHardwareMonitor。部分华硕电脑还支持直接读取 CPU 温度。缺少读数时显示 —。")))
             .children(
                 (!self.overlay.options.extra.enabled(prefs))
                     .then(|| secondary(crate::i18n::tr("未选择指标，性能面板已隐藏。"))),
             )
-            .children(prefs.metrics.frames().then(|| {
-                secondary(crate::i18n::tr(
-                    "DirectX 帧率需要 Windows 性能日志权限。取消所有帧率与帧时间项可停止跟踪。",
-                ))
-            }))
     }
 
     fn appearance_settings(&self, cx: &Context<Self>) -> Div {
@@ -1753,13 +1672,7 @@ impl Workspace {
                 row()
                     .justify_between()
                     .gap_3()
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(crate::i18n::tr("紧凑显示"))
-                            .child(secondary(crate::i18n::tr("缩小频道树行距、个人区和消息间距。"))),
-                    )
+                    .child(tr("紧凑显示"))
                     .child(
                         Switch::new("compact-layout")
                             .accessibility_label(crate::i18n::tr("紧凑显示"))
@@ -1778,15 +1691,7 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(crate::i18n::tr("界面过渡与交互动效"))
-                            .child(secondary(
-                                crate::i18n::tr("平滑滚动消息和列表，切换页面、收发消息和操作语音控件时显示动效。关闭后立即切换。"),
-                            )),
-                    )
+                    .child(help_label("page-animations", tr("界面过渡与交互动效"), tr("同时控制平滑滚动、页面切换和收发消息时的动画。")))
                     .child(
                         Switch::new("page-animations")
                             .accessibility_label(crate::i18n::tr("界面过渡与交互动效"))
@@ -1806,15 +1711,7 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(crate::i18n::tr("关闭窗口时最小化到系统托盘"))
-                            .child(secondary(crate::i18n::tr(
-                                "开启后点击关闭按钮将最小化到系统托盘并保持后台运行，右键托盘图标选择「退出」才会彻底关闭。",
-                            ))),
-                    )
+                    .child(help_label("close-to-tray", tr("关闭窗口时最小化到系统托盘"), tr("要完全退出，请右键单击托盘图标，选择「退出」。")))
                     .child(
                         Switch::new("close-to-tray")
                             .accessibility_label(crate::i18n::tr("关闭窗口时最小化到系统托盘"))
@@ -1834,14 +1731,11 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(localized!("频道栏宽度 · {} px","Channel width · {} px", prefs.sidebar_width))
-                            .child(secondary(localized!("默认 {default_width} px，可在主窗口拖动频道栏右侧分隔线调整。","Default {default_width} px. Drag the sidebar divider to resize."
-                            ))),
-                    )
+                    .child(help_label(
+                        "sidebar-width",
+                        localized!("频道栏宽度 · {} px","Channel width · {} px", prefs.sidebar_width),
+                        localized!("默认 {default_width} px，可在主窗口拖动频道栏右侧分隔线调整。","Default {default_width} px. Drag the sidebar divider to resize."),
+                    ))
                     .child(
                         action(
                             "reset-sidebar",
@@ -1867,18 +1761,16 @@ impl Workspace {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap_1()
-                            .child(window_label)
-                            .child(secondary(localized!(
-                                "默认 {} × {}，关闭或调整主窗口与子窗口后自动记忆尺寸。",
-                                "Default {} × {}. Main and sub-window sizes are saved automatically.",
-                                default_window.width,
-                                default_window.height
-                            ))),
-                    )
+                    .child(help_label(
+                        "window-size",
+                        window_label,
+                        localized!(
+                            "默认 {} × {}，主窗口和子窗口的尺寸都会自动保存。恢复默认会重置所有窗口。",
+                            "Default {} × {}. Window sizes are saved automatically. Reset applies to all windows.",
+                            default_window.width,
+                            default_window.height
+                        ),
+                    ))
                     .child(
                         action(
                             "reset-window-size",
@@ -1921,16 +1813,11 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::tr("本地聊天缓存")),
+                            .child(help_label("chat-cache", crate::i18n::tr("本地聊天缓存"), crate::i18n::tr("缓存频道文字、进出记录和已加载的媒体，不含普通私聊。默认 2 GiB，达到上限后先清理最旧的内容。"))),
                     )
                     .child(secondary(status)),
             )
-            .child(secondary(crate::i18n::tr(
-                "本机未加密缓存文字和语音频道消息、进出记录及已加载媒体，不含普通私聊。默认 2 GiB，空间不足时清理最旧内容。",
-            )))
-            .child(secondary(crate::i18n::tr(
-                "大小可设为 64–32768 MiB。填 0 关闭并清空缓存，另存的文件不受影响。",
-            )))
+            .child(secondary(crate::i18n::tr("缓存未加密。可设为 64–32768 MiB，填 0 会关闭并清空缓存。")))
             .child(
                 row()
                     .gap_2()
@@ -2143,15 +2030,18 @@ impl Workspace {
         column()
             .gap_4()
             .child(
-                group(crate::i18n::tr("设备身份"))
-                    .child(secondary(crate::i18n::tr(
+                group(help_label(
+                    "device-identity",
+                    crate::i18n::tr("设备身份"),
+                    crate::i18n::tr(
                         "服务器通过身份指纹识别你的角色与权限。换电脑时可用加密备份完整迁移。",
-                    )))
-                    .child(fingerprint(
-                        crate::i18n::tr("身份指纹"),
-                        &self.identity.fingerprint(),
-                        cx,
-                    )),
+                    ),
+                ))
+                .child(fingerprint(
+                    crate::i18n::tr("身份指纹"),
+                    &self.identity.fingerprint(),
+                    cx,
+                )),
             )
             .child(backup_card)
     }
@@ -2278,7 +2168,11 @@ impl Workspace {
                     ),
             )
             .child(
-                group(crate::i18n::tr("本地音频"))
+                group(help_label(
+                    "local-audio",
+                    crate::i18n::tr("本地音频"),
+                    crate::i18n::tr("排队深度是等待播放的语音帧数。丢帧补偿表示解码器尝试补齐缺失的语音。播放欠载表示设备没有及时收到足够的音频。"),
+                ))
                     .child(
                         row()
                             .gap_2()
@@ -2464,7 +2358,7 @@ pub(crate) fn list_choice(
     nav_choice(id, label, symbol, selected, false, cx, handler)
 }
 
-fn group(title: &'static str) -> Div {
+fn group(title: impl IntoElement) -> Div {
     card().gap_3().child(
         div()
             .font_weight(FontWeight::SEMIBOLD)
@@ -2480,13 +2374,22 @@ fn keycap(label: impl Into<SharedString>) -> Div {
 }
 
 fn level_control(title: &'static str, value: String, state: &Entity<SliderState>) -> Div {
+    labeled_slider(title, title, value, state)
+}
+
+fn labeled_slider(
+    label: impl IntoElement,
+    title: &'static str,
+    value: String,
+    state: &Entity<SliderState>,
+) -> Div {
     column()
         .gap_2()
         .pt_2()
         .child(
             row()
                 .justify_between()
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child(secondary(value)),
         )
         .child(Slider::new(state).accessibility_label(title))

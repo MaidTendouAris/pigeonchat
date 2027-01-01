@@ -1353,7 +1353,10 @@ impl Workspace {
             };
             card()
                 .gap_3()
-                .child(section_title(IconName::LogIn, crate::i18n::tr("连接服务器")))
+                .child(section_title(
+                    IconName::LogIn,
+                    crate::i18n::tr("连接服务器"),
+                ))
                 .child(
                     column()
                         .gap_1()
@@ -1363,14 +1366,24 @@ impl Workspace {
                                 .gap_2()
                                 .flex_wrap()
                                 .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(crate::i18n::tr("服务器密码（可选）")),
+                                    div().font_weight(FontWeight::SEMIBOLD).child(
+                                        optional_help_label(
+                                            "preview-password",
+                                            crate::i18n::tr("服务器密码（可选）"),
+                                            has_saved_pw.then(|| {
+                                                crate::i18n::tr("留空自动使用已保存的密码。")
+                                            }),
+                                        ),
+                                    ),
                                 )
                                 .child(if has_saved_pw {
                                     row()
                                         .gap_1p5()
-                                        .child(badge(crate::i18n::tr("已保存密码"), GREEN, GREEN_BG))
+                                        .child(badge(
+                                            crate::i18n::tr("已保存密码"),
+                                            GREEN,
+                                            GREEN_BG,
+                                        ))
                                         .child(
                                             action(
                                                 "clear-preview-saved-password",
@@ -1380,7 +1393,10 @@ impl Workspace {
                                                 move |this, _, _| {
                                                     if this.remove_saved_password(&clear_pw_addr) {
                                                         this.inform(
-                                                            crate::i18n::tr("已清除该服务器的已保存密码").into(),
+                                                            crate::i18n::tr(
+                                                                "已清除该服务器的已保存密码",
+                                                            )
+                                                            .into(),
                                                         );
                                                     }
                                                 },
@@ -1398,16 +1414,16 @@ impl Workspace {
                                     ))
                                 }),
                         )
-                        .child(Input::new(&self.fields.preview_password).mask_toggle().disabled(self.backup_busy))
+                        .child(
+                            Input::new(&self.fields.preview_password)
+                                .mask_toggle()
+                                .disabled(self.backup_busy),
+                        )
                         .child(field_view(
                             self.invite_label(),
-                            self.invite_input(true,self.backup_busy||attempting_this,cx),
-                        )).children(self.connect_error.clone().map(form_error))
-                    .children(has_saved_pw.then(|| {
-                            secondary(
-                                crate::i18n::tr("留空将自动使用已保存密码；若服务器已更换密码，直接输入新密码连接即可更新。"),
-                            )
-                        })),
+                            self.invite_input(true, self.backup_busy || attempting_this, cx),
+                        ))
+                        .children(self.connect_error.clone().map(form_error)),
                 )
                 .children(switch_hint.map(secondary))
                 .child(
@@ -1494,10 +1510,14 @@ impl Workspace {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(section_title(
-                        IconName::Bookmark,
-                        crate::i18n::tr("服务器信息"),
-                    ))
+                    .child(
+                        section_title(IconName::Bookmark, crate::i18n::tr("服务器信息")).child(
+                            help_icon(
+                                "server-preview",
+                                crate::i18n::tr("单击左侧服务器图标查看信息，双击即可连接或进入。"),
+                            ),
+                        ),
+                    )
                     .child(
                         action(
                             "preview-edit-bookmark",
@@ -1596,10 +1616,7 @@ impl Workspace {
                             "尚未信任此服务器的证书指纹，首次连接时会展示 SHA-256 指纹供核对。",
                         )),
                     }),
-            )
-            .child(secondary(crate::i18n::tr(
-                "提示：单击左侧服务器图标查看信息，双击图标可直接连接或进入。",
-            )));
+            );
 
         column()
             .id("server-preview")
@@ -5397,6 +5414,74 @@ pub(crate) fn secondary(text: impl Into<SharedString>) -> Div {
         .text_color(rgb(MUTED))
         .child(text.into())
 }
+
+/// Keep the hover target separate from the control so reading help never changes a value.
+pub(crate) fn help_icon(id: &'static str, hint: impl Into<SharedString>) -> impl IntoElement {
+    let hint = hint.into();
+    row()
+        .id((ElementId::from("help"), id))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(hint.clone())
+        .flex_shrink_0()
+        .justify_center()
+        .size(px(18.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(LINE))
+        .text_color(rgb(MUTED))
+        .text_size(px(12.))
+        .line_height(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(|style| {
+            style
+                .bg(rgb(BLUE_BG))
+                .text_color(rgb(BLUE))
+                .border_color(rgb(BLUE))
+        })
+        .child("?")
+        .tooltip(move |w, cx| {
+            let text = hint.clone();
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                div()
+                    .id("help-tooltip")
+                    .test_support()
+                    .max_w(px(280.))
+                    .whitespace_normal()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .font_weight(FontWeight::NORMAL)
+                    .child(text.clone())
+            })
+            .max_w(px(304.))
+            .py_1()
+            .build(w, cx)
+        })
+}
+
+pub(crate) fn help_label(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+) -> Div {
+    row()
+        .min_w_0()
+        .gap_1p5()
+        .child(div().min_w_0().child(label.into()))
+        .child(help_icon(id, hint))
+}
+
+pub(crate) fn optional_help_label(
+    id: &'static str,
+    label: &'static str,
+    hint: Option<&'static str>,
+) -> Div {
+    match hint {
+        Some(text) => help_label(id, label, text),
+        None => div().min_w_0().child(label),
+    }
+}
+
 pub(crate) fn icon(name: IconName, color: u32, size: f32) -> Icon {
     Icon::new(name).with_size(px(size)).text_color(rgb(color))
 }
@@ -5443,13 +5528,13 @@ fn unread_pill(count: usize) -> Div {
         .child(corner_badge_text(count))
 }
 pub(crate) fn field_view(label: &str, input: impl IntoElement) -> Div {
+    labeled_field(label.to_owned(), input)
+}
+
+pub(crate) fn labeled_field(label: impl IntoElement, input: impl IntoElement) -> Div {
     column()
         .gap_1()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(label.to_owned()),
-        )
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
         .child(input)
 }
 pub(crate) fn avatar(text: &str, bg: u32, fg: u32, size: f32) -> Div {
@@ -5684,7 +5769,7 @@ pub(crate) fn card() -> Div {
 pub(crate) fn panel_scroll(
     ws: &Workspace,
     id: &'static str,
-    label: &'static str,
+    label: impl IntoElement,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     main_panel()

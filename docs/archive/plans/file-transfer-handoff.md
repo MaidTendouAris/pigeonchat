@@ -1,5 +1,7 @@
 # PigeonChat 通用文件传输｜实现交接提示词
 
+> 本文已归档，保留当时的设计、行为或测试结果。请从[当前文档](../../README.md)查阅现行用法。另见[归档目录](../README.md)。
+
 > 给新会话的启动指令
 >
 > 请先完整阅读 `docs/file-transfer-handoff.md`，按文中要求正式实现 PigeonChat 的通用文件传输功能。你可以修改本项目的客户端、服务端、协议、测试和文档。请核对当前源码，分阶段实现并验证，持续推进到端到端可用。优先遵守第 1 节的用户要求，数值采用第 4 节的低配预设作为起点。请用中文报告实际完成情况、验证结果和剩余风险。
@@ -20,18 +22,18 @@
 
 ## 2. 先核对项目现状
 
-先看 [架构与协议](architecture.md)、[服务端手册](server.md)、[客户端手册](client.md)、[开发与验收](development.md) 和 [路线图](roadmap.md)。以下入口是交接时的源码位置。
+先看 [架构与协议](../../architecture.md)、[服务端手册](../../server.md)、[客户端手册](../../client.md)、[开发与验收](../../development.md) 和 [路线图](roadmap.md)。以下入口是交接时的源码位置。
 
 | 入口 | 现有行为与实现切入点 |
 | --- | --- |
-| [协议](../crates/protocol/src/lib.rs) | Quinn、UDP 49000、TLS、Hello 能力协商、快照和 JSON 控制帧。当前 `transport()` 只允许对端开 1 条双向流、0 条单向流，控制帧上限 1 MiB。 |
-| [服务端连接](../apps/server/src/lib.rs) | `session()` 接收首条双向流、完成认证、并行处理控制消息和语音数据报。文件流必须在认证和授权后单独处理。 |
-| [社区权限](../apps/server/src/community.rs) | `permitted`、`is_owner_session`、`Command::Say`、`Whisper`、`SendMail` 和 `relay` 可供参照。在线会话、频道与语音共用社区状态锁。 |
-| [服务端存储](../apps/server/src/store.rs) | `Settings` 从 `server.json` 加载，配置拒绝未知字段。SQLite 保存频道历史与显式留言，普通在线私聊正文不入库。`prune()` 清理历史，`backup()` 现只备份数据库。 |
-| [客户端连接](../crates/client-core/src/peer.rs) 与 [重连](../crates/client-core/src/link.rs) | 已有服务端证书指纹、身份认证、重连和频道待确认消息重发。文件任务需要自己的生命周期与续传状态。 |
-| [桌面会话](../apps/desktop/src/workspace.rs)、[聊天界面](../apps/desktop/src/view.rs)、[服主设置](../apps/desktop/src/settings.rs) | 从 `update_snapshot`、`control`、`send_text`、`composer` 和现有「当前服务器」服主入口接入。已有选择文件与另存为交互可复用。 |
-| [音频](../crates/audio/src/lib.rs) 与 [播放缓冲](../crates/audio/src/playout.rs) | 48 kHz 单声道、20 ms 一帧、Opus 目标 28 kbps。尽量保持现有语音链路和音频线程不变。 |
-| [服务端集成测试](../apps/server/tests/flows.rs) 与 [桌面测试](../apps/desktop/src/ui_tests.rs) | 已有多身份、重连、频道隔离、留言、模拟语音和 GPUI 交互用例，可在此扩展。 |
+| [协议](../../../crates/protocol/src/lib.rs) | Quinn、UDP 49000、TLS、Hello 能力协商、快照和 JSON 控制帧。当前 `transport()` 只允许对端开 1 条双向流、0 条单向流，控制帧上限 1 MiB。 |
+| [服务端连接](../../../apps/server/src/lib.rs) | `session()` 接收首条双向流、完成认证、并行处理控制消息和语音数据报。文件流必须在认证和授权后单独处理。 |
+| [社区权限](../../../apps/server/src/community.rs) | `permitted`、`is_owner_session`、`Command::Say`、`Whisper`、`SendMail` 和 `relay` 可供参照。在线会话、频道与语音共用社区状态锁。 |
+| [服务端存储](../../../apps/server/src/store.rs) | `Settings` 从 `server.json` 加载，配置拒绝未知字段。SQLite 保存频道历史与显式留言，普通在线私聊正文不入库。`prune()` 清理历史，`backup()` 现只备份数据库。 |
+| [客户端连接](../../../crates/client-core/src/peer.rs) 与 [重连](../../../crates/client-core/src/link.rs) | 已有服务端证书指纹、身份认证、重连和频道待确认消息重发。文件任务需要自己的生命周期与续传状态。 |
+| [桌面会话](../../../apps/desktop/src/workspace.rs)、[聊天界面](../../../apps/desktop/src/view.rs)、[服主设置](../../../apps/desktop/src/settings.rs) | 从 `update_snapshot`、`control`、`send_text`、`composer` 和现有「当前服务器」服主入口接入。已有选择文件与另存为交互可复用。 |
+| [音频](../../../crates/audio/src/lib.rs) 与 [播放缓冲](../../../crates/audio/src/playout.rs) | 48 kHz 单声道、20 ms 一帧、Opus 目标 28 kbps。尽量保持现有语音链路和音频线程不变。 |
+| [服务端集成测试](../../../apps/server/tests/flows.rs) 与 [桌面测试](../../../apps/desktop/src/ui_tests.rs) | 已有多身份、重连、频道隔离、留言、模拟语音和 GPUI 交互用例，可在此扩展。 |
 
 两处容易误判的行为需要优先核对。
 
@@ -200,7 +202,7 @@ cargo build --locked --release -p pigeon-server
 cargo build --locked --release -p pigeon-desktop
 ```
 
-新增的文件端到端测试、弱网和限速测试命令补入 [开发与验收](development.md)。如缺少公网 NAT、真实双机、低配云主机或音频设备，完成能执行的部分，写出可复现的未验证步骤和预期结果。
+新增的文件端到端测试、弱网和限速测试命令补入 [开发与验收](../../development.md)。如缺少公网 NAT、真实双机、低配云主机或音频设备，完成能执行的部分，写出可复现的未验证步骤和预期结果。
 
 ## 9. 交付要求
 

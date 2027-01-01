@@ -1,9 +1,6 @@
-use super::{Trust, build_info, local_asset, new_directory};
+use super::{Trust, build_info, console::regular, free_space, local_asset, new_directory};
 use anyhow::{Result, anyhow, ensure};
-use pigeon_protocol::{
-    ServerBuild, ServerTarget,
-    files::{free_space, hasher, regular},
-};
+use pigeon_protocol::{ServerBuild, ServerTarget, files::hasher};
 use pigeon_releases::Release;
 use ring::{
     rand::SystemRandom,
@@ -38,7 +35,7 @@ impl Manifest {
     pub fn verify_file(&self, path: &Path) -> Result<()> {
         ensure!(
             regular(path)? == self.bytes && hash(path)? == self.sha256,
-            "服务端长度或 SHA-256 不符"
+            "Server binary size or SHA-256 mismatch"
         );
         Ok(())
     }
@@ -59,11 +56,11 @@ pub(super) fn hash(path: &Path) -> Result<String> {
 }
 
 fn keypair(pkcs8: &[u8]) -> Result<Ed25519KeyPair> {
-    Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_| anyhow!("签名密钥无效"))
+    Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_| anyhow!("Invalid signing key"))
 }
 pub(super) fn keygen(path: &Path) -> Result<()> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| anyhow!("无法创建签名密钥"))?;
+        .map_err(|_| anyhow!("Could not generate the signing key"))?;
     let public = hex::encode(keypair(pkcs8.as_ref())?.public_key());
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -91,28 +88,31 @@ pub(super) fn sign(
         let target = [ServerTarget::WindowsX64, ServerTarget::LinuxX64]
             .into_iter()
             .find(|t| t.asset() == name)
-            .ok_or_else(|| anyhow!("无法识别 Actions 服务端资产名"))?;
+            .ok_or_else(|| anyhow!("Unrecognized GitHub Actions server asset name"))?;
         ServerBuild { target, ..local }
     } else {
         let actual = build_info(server)?;
-        ensure!(actual == local, "请使用同版本的维护工具签名正式构建");
+        ensure!(
+            actual == local,
+            "Use the maintenance tool from the same release to sign this build"
+        );
         actual
     };
     ensure!(
         pigeon_releases::version(&build.release).is_some(),
-        "仅支持正式版"
+        "Only stable releases are supported"
     );
     let name = build
         .target
         .asset()
-        .ok_or_else(|| anyhow!("不支持的平台"))?;
+        .ok_or_else(|| anyhow!("Unsupported platform"))?;
     let pair = keypair(&fs::read(key)?)?;
     new_directory(out)?;
     let file = out.join(name);
     let bytes = fs::copy(server, &file)?;
     ensure!(
         (1..=128 * 1024 * 1024).contains(&bytes),
-        "服务端文件大小异常"
+        "Invalid server binary size"
     );
     let mut manifest = Manifest {
         build,
@@ -122,14 +122,17 @@ pub(super) fn sign(
     };
     ensure!(
         actions_sha256.is_none_or(|digest| digest == manifest.sha256),
-        "与 Actions 构建摘要不符"
+        "SHA-256 does not match the GitHub Actions build"
     );
     manifest.signature = hex::encode(pair.sign(&manifest.message()?).as_ref());
     fs::write(
         out.join(format!("{name}.update.json")),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
-    println!("发布文件已生成，公钥 {}", hex::encode(pair.public_key()));
+    println!(
+        "Release files created. Public key {}",
+        hex::encode(pair.public_key())
+    );
     Ok(())
 }
 
@@ -140,9 +143,12 @@ fn newer(trust: &Trust, current: &ServerBuild) -> Result<()> {
     };
     ensure!(
         target.is_newer_than(&current.release),
-        "必须指定比当前版本高的正式版"
+        "Select a stable release newer than the installed version"
     );
-    ensure!(hex::decode(&trust.public_key)?.len() == 32, "公钥长度不符");
+    ensure!(
+        hex::decode(&trust.public_key)?.len() == 32,
+        "Invalid public key length"
+    );
     Ok(())
 }
 
@@ -153,22 +159,22 @@ pub(super) fn verify(
     metadata: &Path,
 ) -> Result<Manifest> {
     newer(trust, current)?;
-    ensure!(regular(metadata)? <= 8192, "清单过大");
+    ensure!(regular(metadata)? <= 8192, "Manifest exceeds 8192 bytes");
     let manifest: Manifest = serde_json::from_slice(&fs::read(metadata)?)?;
     signature::UnparsedPublicKey::new(&signature::ED25519, hex::decode(&trust.public_key)?)
         .verify(&manifest.message()?, &hex::decode(&manifest.signature)?)
-        .map_err(|_| anyhow!("发布签名无效"))?;
+        .map_err(|_| anyhow!("Invalid release signature"))?;
     ensure!(
         manifest.build.release == trust.version && manifest.build.target == current.target,
-        "目标版本或平台不符"
+        "Target version or platform mismatch"
     );
     ensure!(
         manifest.build.protocol == current.protocol,
-        "跨协议升级请使用手动维护流程"
+        "Use the manual upgrade procedure to change protocol versions"
     );
     ensure!(
         (1..=128 * 1024 * 1024).contains(&manifest.bytes),
-        "文件大小异常"
+        "Invalid file size"
     );
     manifest.verify_file(exe)?;
     Ok(manifest)
@@ -182,12 +188,12 @@ pub(super) async fn stage(trust: &Trust, current: &ServerBuild, out: &Path) -> R
         .map_err(super::release_error)?;
     ensure!(
         latest.tag.trim_start_matches('v') == trust.version,
-        "指定版本不是最新正式版，请重新检查"
+        "The requested version is not the latest stable release. Check again."
     );
     new_directory(out)?;
     ensure!(
         free_space(out)? > latest.package.as_ref().unwrap().size + 8192,
-        "暂存空间不足"
+        "Insufficient disk space for staging"
     );
     let (exe, metadata) = pigeon_releases::download_server(&latest, current.target, out)
         .await
@@ -195,7 +201,7 @@ pub(super) async fn stage(trust: &Trust, current: &ServerBuild, out: &Path) -> R
     verify(trust, current, &exe, &metadata)?;
     exe.persist_noclobber(out.join(name))?;
     metadata.persist_noclobber(out.join(format!("{name}.update.json")))?;
-    println!("已验证并暂存 {}", latest.tag);
+    println!("Verified and staged {}", latest.tag);
     Ok(())
 }
 

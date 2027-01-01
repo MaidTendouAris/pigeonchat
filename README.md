@@ -34,7 +34,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 > [!NOTE]
 > **[v0.7.0](docs/releases/v0.7.0.md) 起按协议号判断兼容性，当前仍为 v3。** 双方采用新规则后，应用版本的前两位可以不同。
 >
-> **从 0.6.x 升级需协调更新服务端和客户端。** 已发布的旧版仍检查应用版本，单独升级一端会导致无法连接。请先阅读[过渡说明](docs/versioning.md#从旧版过渡)，并在停服前准备好新版程序及备份。
+> **从 0.6.x 升级需协调更新服务端和客户端。** 已发布的旧版仍检查应用版本，单独升级一端会导致无法连接。请先阅读[过渡说明](docs/versioning.md#从旧版过渡)，提前准备好新版程序，停服后做完整备份。
 
 ## 快速开始
 
@@ -71,7 +71,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 - **开启聊天与文件**。新服务器启用文字频道「大厅」和语音频道。语音频道文字、私聊、历史搜索、留言和文件传输默认关闭。在「消息与频道」启用需要的功能，再到「文件传输」选择允许的附件类型、大小和带宽。
 - **让队友接入**。上面的命令只监听本机。跨设备访问时，把 `--bind` 改为可达的网卡地址或 `0.0.0.0:32579`，按需配置防火墙及端口转发。默认 QUIC 模式使用 **UDP 32579** 承载语音与控制，**TCP 32579** 优先传文件。服主也可切换为仅使用 TCP 的 WSS，单独关闭语音或要求新身份凭一次性邀请码加入。详见[传输与邀请](docs/server.md#传输与邀请)。
 
-桌面端、Linux CLI 和服务端都采用[新版本约定](docs/versioning.md)后，只要协议号相同，就可跨应用版本通过握手。具体功能还需双方支持。详见 [0.6.0 服务端接口交接](docs/server-0.6.0-handoff.md)和 [0.4.0 传输约定](docs/server-0.4.0-handoff.md)。桌面端在「设置 → 软件更新」检查更新。服务器升级前请[备份数据与附件](docs/server.md#留存目录和备份)，再按[服务端升级与回退](docs/server-updates.md)操作。
+桌面端在「设置 → 软件更新」检查更新。服务器升级前请[备份数据与附件](docs/server.md#留存目录和备份)，再按[服务端升级与回退](docs/server-updates.md)操作。运行 Bot 的社区还应核对[设备配对与恢复](docs/bot-mcp.md#升级与恢复)。
 
 <details>
 <summary>查看常用服务端维护命令</summary>
@@ -108,6 +108,11 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 - **控制流量**。服主可分别允许双方确认的直连、一对一内存中转和服务器留存。服务器按配额和带宽限制传输，通话负载高时可暂停文件流量。留存附件可选用[私有 Cloudflare R2 存储](docs/r2.md)。
 - **本地缓存**。默认上限 2 GiB，缓存文件未单独加密。可在「设置 → 界面」调整容量、清空或设为 0 关闭。[缓存范围与清理](docs/chat-media.md#本地缓存)
 - **桌面交互**。收发消息时平滑跟随最新内容，向上翻阅记录时，收到新消息会保留阅读位置。切换频道、私聊和设置时显示过渡。偏好即时切换时，可在「设置 → 界面」关闭「界面过渡与交互动效」。
+- **个性化**。用[主题色与高级配色](docs/client.md#主题色与高级配色)调整明暗模式下的界面。导入[音效包](docs/sound-packs.md)后可分别试听、启用或回退到内置音效。
+
+### Bot 与 Agent
+
+服主开启机器人功能后，获准成员可以在桌面端运行 Bot，或配对一台 Linux 设备常驻。Codex、Claude Code 等 Agent 通过运行设备提供的本机 MCP 服务使用授权工具。Bot 使用独立设备密钥，操作权限受绑定成员当前权限约束。接入前请阅读[授权、事件与语音实验说明](docs/bot-mcp.md)。
 
 ## 游戏内覆盖
 
@@ -154,7 +159,10 @@ Windows 下发言键和喊话键可在游戏获得焦点时使用。在「设置
 cargo build --release --locked -p pigeon-desktop
 
 # Windows 或 Linux 服务端
-cargo build --release --locked -p pigeon-server
+cargo build --release --locked -p pigeon-server -p pigeon-update
+
+# Linux 无界面客户端，生成 pigeonchat
+cargo build --release --locked -p pigeon-bot
 ```
 
 产物位于 `target/release/`。本机双客户端联调见[快速开始](docs/quickstart.md#同时运行两个本机客户端)，回归测试和覆盖层开销测量见[开发与验收](docs/development.md)。
@@ -164,9 +172,14 @@ cargo build --release --locked -p pigeon-server
 ```mermaid
 flowchart LR
     UI["GPUI 桌面端"] <--> CORE["客户端核心"]
+    UI --> BOT["Bot 运行时"]
+    CLI["Linux CLI"] --> BOT
+    AGENT["本机 Agent"] <-->|MCP| BOT
+    BOT <--> CORE
     CORE <--> AUDIO["音频处理 · Opus"]
     CORE <-->|"QUIC 可靠流与语音数据报"| SERVER["自托管服务端"]
     CORE <-->|"文件 · TLS/TCP 或独立 QUIC"| SERVER
+    CORE <-->|"可选 WSS · 控制、语音与独立文件连接"| SERVER
     CORE -.->|"双方确认直连"| PEER["另一客户端"]
     SERVER <--> DB[("SQLite 与附件目录")]
     CORE -.->|"授权上传与下载"| R2["可选 R2 私有桶"]
@@ -175,6 +188,7 @@ flowchart LR
 | 目录 | 职责 |
 | --- | --- |
 | [桌面端](apps/desktop) · [客户端核心](crates/client-core) · [音频](crates/audio) | GPUI 工作区与游戏覆盖、本机身份与连接、文件传输、设备与音频处理 |
+| [Bot 与无界面客户端](crates/bot) | 设备配对、本机 MCP、授权工具、事件和语音流 |
 | [服务端](apps/server) · [协议](crates/protocol) | 频道、权限、消息、语音转发、流量调度、持久化和协议定义 |
 | [发布组件](crates/releases) · [维护工具](apps/updater) | 版本查询、下载校验、服务端升级与回退 |
 
@@ -182,7 +196,8 @@ flowchart LR
 
 - **日常使用** · [客户端手册](docs/client.md) · [频道与消息](docs/messaging.md) · [媒体与离线成员](docs/chat-media.md) · [桌面端更新](docs/updates.md)
 - **开服与维护** · [服务端手册](docs/server.md) · [R2 存储](docs/r2.md) · [版本兼容](docs/versioning.md) · [升级与回退](docs/server-updates.md)
-- **原理与验证** · [架构与协议](docs/architecture.md) · [语音与文件回退](docs/voice-transport.md) · [语音实测](docs/voice-audit.md) · [文件传输验收](docs/file-transfer-verification.md) · [路线图](docs/roadmap.md)
+- **扩展与开发** · [Bot 与 Linux CLI](docs/bot-mcp.md) · [架构](docs/architecture.md) · [客户端接入](docs/protocol.md) · [语音与文件传输](docs/voice-transport.md) · [开发与验收](docs/development.md)
+- [全部文档](docs/README.md) · [历史交接、测试记录与旧版发布说明](docs/archive/README.md)
 
 ## 许可与第三方声明
 

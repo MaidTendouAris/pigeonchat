@@ -81,7 +81,6 @@
 话题	Topic
 人数上限	Capacity
 接收端自动增益	Automatic gain control for incoming voice
-分别平衡其他成员的声音，再应用你为每个人设置的音量。不会改变你的麦克风音量。	Balance each speaker before applying your individual volume settings. Your microphone level stays the same.
 语音码率	Voice bitrate
 编码目标码率	Encoder target
 每位发言者的 Opus 目标码率。小队可选 40，带宽紧张时可选 16 或 28。	Opus target per speaker. Try 40 for small groups or 16–28 when bandwidth is limited.
@@ -125,7 +124,6 @@
 本机播放音量	Local volume
 更改昵称	Change nickname
 昵称	Nickname
-保存后，在线成员会看到新昵称。	Online members will see your new name.
 修改简介	Edit bio
 简介	Bio
 同一服务器上能看到你的成员可以查看简介，留空可清除。	Visible to people who can see you on this server. Leave blank to clear.
@@ -298,7 +296,6 @@
 清空记录	Clear history
 查看公告	View announcement
 暂无系统消息	No notifications yet
-选择在线成员发送私聊消息或一对一文件。	Choose an online member to send messages or files privately.
 服主未开启私聊消息	Direct messages are disabled by the owner
 暂无其他在线成员	Nobody else online
 发送文件	Send file
@@ -346,22 +343,15 @@
 离线	Offline
 检测本机传感器	Check local sensors
 正在读取…	Reading…
-设置窗口化与全屏游戏中的性能监视、语音和消息。	Configure performance, voice and messages in windowed and full-screen games.
 游戏识别与外观	Game detection and appearance
-跟随前台游戏，鼠标可穿透。语音和消息需要连接服务器。	Follows the active game and lets clicks pass through. Connect for voice and messages.
 覆盖大小	Overlay size
 自动识别	Automatic
 仅全屏	Full screen only
 仅指定程序	Selected apps only
-识别全屏应用和常见窗口化游戏。漏识别时可添加游戏主程序。	Detect full-screen apps and common windowed games. Add a game's executable if it isn't detected.
-仅跟随铺满显示器的前台应用，包括视频和浏览器。	Follow apps covering the entire monitor, including videos and browsers.
-只在下方程序位于前台时显示，包括窗口和全屏模式。	Show only over the apps below when active, in a window or full screen.
 添加游戏程序	Add executable
 选择游戏主程序 (.exe)	Choose a game executable (.exe)
 已跳过非 .exe 文件。	Skipped files without an .exe extension.
-预览使用示例数据。小窗口会自动缩小覆盖层。	Preview uses sample data. The overlay scales down to fit small windows.
 当前以管理员身份运行。	Running as administrator.
-当前使用普通权限。若帧率提示无权限或无法读取部分传感器，可按需申请管理员权限。	Running with standard access. If frame tracing is denied or a sensor is unavailable, you can request administrator access.
 以管理员身份重启	Restart as administrator
 以管理员身份重启 PigeonChat？	Restart PigeonChat as administrator?
 Windows 将请求授权。允许后会断开当前通话，整个桌面客户端将以管理员权限运行至退出。管理员权限可用于帧率跟踪和部分传感器，不能保证所有硬件都有读数。取消将继续普通运行。	Windows will ask for permission. Approving disconnects the call and runs the entire desktop app as administrator until you exit. This can enable frame tracing and some sensors. Hardware support varies. Cancel to keep the current session.
@@ -390,17 +380,8 @@ GPU 风扇	GPU fan
 书签与连接	Connections
 当前服务器	Current server
 本机身份	Local identity
-配置发言模式、麦克风测试、降噪处理与输入设备。	Speaking mode, mic test, noise processing and input devices.
-选择播放设备、调整输出音量并播放测试音。	Choose a device, adjust volume and play a test sound.
 将指定应用的声音与麦克风混合发送到当前语音频道。	Mix one app with your microphone in the current voice channel.
-控制各类通话和消息事件的提示音开关与音量。	Set sounds and volume for calls and messages.
-自定义按键说话快捷键，并查看常用窗口操作。	Set a push-to-talk key and review window shortcuts.
 配置全屏应用中的性能监视、语音状态与消息提醒。	Show performance, voice status and messages in full-screen apps.
-调整界面密度、动效和侧边栏宽度。	Choose language, spacing, animations and sidebar width.
-管理服务器书签、自动重连与密码保存偏好，以及已信任证书。	Manage bookmarks, reconnect, passwords and trusted certificates.
-查看当前服务器证书、领取服主权限，管理密码与文件传输。	Manage certificates, ownership, passwords, messages and transfers.
-查看设备身份指纹，导出或导入加密身份备份。	View your fingerprint or transfer an encrypted identity backup.
-实时查看网络连接质量与本地音频缓冲统计。	View network quality and audio buffering in real time.
 例如 周末小队	Weekend squad
 域名或 IP:端口	Host or IP:port
 留空时使用默认昵称	Blank uses your default nickname
@@ -408,9 +389,6 @@ GPU 风扇	GPU fan
 留空默认进入服务器大厅	Blank opens the lobby
 用户设置	User settings
 返回工作区	Back to workspace
-按住绑定的按键开始发言，松开即停止。	Hold the assigned key to talk and release it to stop.
-麦克风电平达到阈值时发言，低于阈值约 280 毫秒后停止。	Speak above the threshold. Transmission stops about 280 ms after you fall below it.
-进入可发言的频道后，麦克风会持续发送声音。可在左下角关闭麦克风。	Always send in channels where you can speak. Mute at the bottom left.
 发言模式	Voice mode
 按键说话	Push to talk
 语音激活	Voice activity
@@ -418,11 +396,6 @@ GPU 风扇	GPU fan
 设置按键	Set key
 麦克风	Microphone
 输入增益	Input gain
-保留环境声。下方两项可单独开启。	Keep ambient noise. The options below work independently.
-轻微降低底噪，适合安静的房间。	Gentle reduction for quiet rooms.
-适合持续的风扇声、空调声。	For steady fan or AC noise.
-适合较吵的环境，轻声说话时可能损失细节。	For louder rooms. Soft speech may lose detail.
-尽量压低背景声，可能影响音色和轻声词尾。	Maximum suppression may affect tone and quiet endings.
 通话降噪	Voice processing
 背景降噪	Noise suppression
 关闭	Off
@@ -443,11 +416,9 @@ GPU 风扇	GPU fan
 当前输入电平	Input level
 处理前  {}	Before  {}
 处理后  {}	After  {}
-蓝色刻度标出当前激活阈值，可拖动下方滑块微调	Blue marks the threshold. Drag the slider to adjust.
 播放设备当前不可用，请检查系统音频设置。	Output device unavailable. Check system settings.
 当前输出音量为 0%，调高音量后可听见测试音。	Output volume is 0%. Turn it up to hear the test.
 耳机当前已静音，测试音仍会在所选设备本地播放。	Deafened. The test still plays locally.
-测试音只在当前播放设备本地播放。	Only your selected output plays this sound.
 输出音量与测试	Volume and test
 输出音量	Output volume
 播放测试音	Play test sound
@@ -457,7 +428,6 @@ GPU 风扇	GPU fan
 播放设置	Playback
 播放事件提示音	Play event sounds
 提示音音量	Sound volume
-提示音使用当前播放设备，并受输出音量控制。耳机静音时仍可手动试听。	Uses your output device and volume. You can preview while deafened.
 播放事件	Events
 服务器与频道动态	Server and channel
 自己进入或退出服务器	I join or leave the server
@@ -512,17 +482,13 @@ GPU 风扇	GPU fan
 预览使用示例数据。背景调到 100% 时全透明。	Preview uses sample data. 100% hides the background.
 性能监视	Performance
 显示性能面板	Show performance panel
-可离线使用。缺少帧数据时保留图表和数值位置。	Works offline. Missing frame data leaves blank values.
 语音与消息	Voice and chat
 左侧中上方 · 语音状态	Upper left · Voice status
-显示通话频道、麦克风状态和正在发言或喊话的成员。	Show channel, microphone and active speakers or whispers.
 无人发言时自动收起	Hide when silent
-有人说话时淡入，安静片刻后淡出。关闭后语音栏常驻。	Fade in for speech and out after a pause. Turn off to keep visible.
 右下角 · 新消息	Bottom right · Messages
 显示当前语音频道的文字消息与频道通知，保留 6 秒，最多 3 条。	Shows text messages and channel notices in your current voice channel. Up to 3 items for 6 seconds.
 显示消息正文	Show message text
 关闭后只显示来源和发件人。直播或共享屏幕时建议关闭。	Turn off for sender only when streaming or sharing your screen.
-建议使用无边框全屏。独占全屏游戏可能无法显示覆盖层。	Borderless full screen recommended. Exclusive mode may hide the overlay.
 显示位置	Position
 左上角	Top left
 右上角	Top right
@@ -543,9 +509,7 @@ GPU 风扇	GPU fan
 DirectX 帧率需要 Windows 性能日志权限。取消所有帧率与帧时间项可停止跟踪。	DirectX metrics require Windows performance logging access. Deselect all frame metrics to stop tracing.
 窗口布局	Layout
 紧凑显示	Compact mode
-缩小频道树行距、个人区和消息间距。	Reduce channel, profile and message spacing.
 界面过渡与交互动效	Animations
-平滑滚动消息和列表，切换页面、收发消息和操作语音控件时显示动效。关闭后立即切换。	Smoothly scroll messages and lists, and animate navigation, new messages and voice controls. Turn off for instant changes.
 频道栏宽度 · {} px	Channel width · {} px
 默认 {default_width} px，可在主窗口拖动频道栏右侧分隔线调整。	Default {default_width} px. Drag the sidebar divider to resize.
 恢复默认宽度	Reset width
@@ -630,7 +594,6 @@ QUIC 出站丢包估计	Estimated QUIC outgoing loss
 已清除该服务器的已保存密码	Saved password removed
 连接成功后自动保存	Save after connecting
 自动保存已关闭	Autosave off
-留空将自动使用已保存密码；若服务器已更换密码，直接输入新密码连接即可更新。	Blank uses your saved password. Enter a new one to update it after connecting.
 取消连接	Cancel connection
 已取消连接	Connection canceled
 返回当前服务器	Return to server
@@ -650,11 +613,9 @@ QUIC 出站丢包估计	Estimated QUIC outgoing loss
 连接密码	Server password
 已信任的服务器证书指纹	Trusted certificate fingerprint
 尚未信任此服务器的证书指纹，首次连接时会展示 SHA-256 指纹供核对。	First connection will show the SHA-256 fingerprint for verification.
-提示：单击左侧服务器图标查看信息，双击图标可直接连接或进入。	Click a server icon for details. Double-click to connect or enter.
 已信任证书	Trusted certificate
 首次连接需核对指纹	Verify fingerprint on first connection
 通话进行中	Call in progress
-返回当前服务器，或断开后切换到另一个服务器。	Return to your server or disconnect to switch.
 正在尝试重新连接	Reconnecting
 连接恢复后会尝试回到之前的频道。直接连接其他服务器会立即打断本次重试。	We will try to restore your voice channel. Switching servers ends retries.
 正在与服务器建立加密连接。也可直接连接其他服务器以打断当前尝试。	Opening an encrypted connection. Choose another server to switch.
@@ -987,15 +948,10 @@ PigeonChat 首页	PigeonChat home
 声音较轻，可靠近麦克风或提高输入增益	Quiet. Move closer or increase gain
 声音较响，建议降低输入增益以减少失真	Loud. Reduce gain to avoid clipping
 已检测到声音，可按听感微调输入增益与降噪	Signal detected. Adjust gain and suppression by ear
-上次测试最高帧电平 {peak} dBFS · {}。开启后将实时回放处理后的声音（建议佩戴耳机）。	Last peak {peak} dBFS · {}. Listen live with headphones.
-开启后实时回放处理后的麦克风声音（类似耳返），可边说话边调节降噪与增益。建议佩戴耳机，测试期间暂停对外发言与应用共享。	Hear your processed mic live while adjusting gain and suppression. Use headphones. Voice transmission and app sharing pause during testing.
-请对着麦克风说话 · 实时耳返中（仅本机，已暂停发言与应用共享）· 最高帧电平 {peak} dBFS · {}	Speak now · Local monitoring, transmission and sharing paused · Peak {peak} dBFS · {}
-请对着麦克风说话 · 实时耳返中（仅本机，已暂停发言与应用共享）	Speak now · Local monitoring, transmission and sharing paused
 语音测试	Mic test
 激活阈值	Activation threshold
 停止耳返	Stop monitoring
 测试麦克风（实时耳返）	Test microphone live
-实时耳返中 · 仅本机	Monitoring locally
 前往语音输出	Voice output settings
 加入语音频道后可开始共享。	Join a voice channel to start sharing.
 当前没有发言权限。	You cannot speak here.
@@ -1030,15 +986,10 @@ PigeonChat 首页	PigeonChat home
 收藏当前服务器	Bookmark current server
 收起表单	Hide form
 新增书签	Add bookmark
-尚未保存服务器书签。保存常用服务器后，可从左侧栏和连接页一键连接，并自动应用专用昵称与默认频道。	Save a server for quick access, with a custom nickname and default channel.
-连接加密服务器成功后，使用当前 Windows 账户 DPAPI 加密保存在本机，下次连接自动填充。	After connecting, save the password locally with Windows DPAPI for this account and autofill next time.
-连接加密服务器成功后，保存在本机受限权限文件中，下次连接自动填充。	After connecting, store locally with restricted permissions and autofill next time.
 连接偏好	Connection preferences
 断线后自动重连	Auto-reconnect
-网络意外中断时自动尝试重连，恢复后会尽量回到原频道。	Retry after connection loss and try to restore your voice channel.
 自动保存服务器密码	Save server passwords
 当前已连接 · {}	Connected · {}
-证书指纹、服主权限、服务器密码和文件传输策略位于「当前服务器」。	See Current server for certificates, ownership, passwords and file policy.
 确认切换	Confirm switch
 切换	Switch
 再次点击「确认切换」将断开当前服务器并连接到「{}」。	Confirm again to disconnect and connect to {}.
@@ -1072,11 +1023,7 @@ PigeonChat 首页	PigeonChat home
 恢复大厅	Reset to lobby
 默认进入频道 ID（可选）	Default channel ID (optional)
 频道 ID 须为正整数，或留空使用服务器大厅。	Enter a positive channel ID or leave blank for lobby.
-留空默认进入服务器大厅。连接该服务器后可直接从频道列表选择；离线时可在「频道信息」查看频道 ID。	Blank joins the lobby. Select from connected channels or enter an ID from channel info.
 服务器密码须为 1–{MAX_SERVER_PASSWORD} 字，且不能包含控制字符或全为空白	Use 1–{MAX_SERVER_PASSWORD} characters without controls or only whitespace
-点击下方保存后将清除此服务器的本机密码。	Save to delete this local password.
-留空将保留当前已保存的密码；输入新密码可替换。	Leave blank to keep the password or type a replacement.
-可选。填写后连接此服务器时将自动使用，本地加密保存。	Optional. Saved locally for automatic login.
 保存时将清除密码	Clear on save
 撤销清除	Undo clear
 清除已保存密码	Clear saved password
@@ -1089,7 +1036,6 @@ PigeonChat 首页	PigeonChat home
 展开管理	Manage
 {address} · 已加密保存	{address} · Encrypted
 已信任的服务器证书	Trusted certificates
-首次连接核对证书指纹后会自动记住，用于防止后续连接被替换。需要更换服务器证书时可在此移除记录。	Verified fingerprints are pinned to detect changes. Remove a record here to replace the certificate.
 复制指纹	Copy fingerprint
 已复制服务器证书指纹	Certificate fingerprint copied
 移除信任	Remove trust
@@ -1108,7 +1054,6 @@ PigeonChat 首页	PigeonChat home
 领取服主权限	Claim ownership
 本机已保存密码	Password saved locally
 本机未保存密码	No local password
-下次连接此服务器时将自动使用已保存的密码。	Next connection will use the saved password.
 当前未在本机保存该服务器密码，可一键记住本次连接使用的密码。	Save the password used for this connection.
 可在「书签与连接」开启自动保存，或在连接页输入密码后保存。	Enable autosave in Connections or save a password when connecting.
 确认清除	Confirm clear
@@ -1531,24 +1476,15 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 主文字频道（默认）	Main text channel (default)
 仅与收藏联系人建立直连，其余成员无法与你直连。	Allow direct connections only with starred contacts.
 仅向名单中的在线成员发送语音。需要当前语音频道的发言权限，重新连接后请重新选择。	Send voice only to online targets. You must have permission to speak here. Select your targets again after reconnecting.
-仅在当前语音频道在线转发临时文本，不落盘留存。	Forward live text only to members currently in the voice channel. No history is saved.
 仅收藏联系人直连	Direct connections with starred contacts only
 仅直连模式	Direct only
 会清除频道历史，频道内的语音成员将退出语音。	Channel history will be deleted and everyone in the voice channel will be disconnected from voice.
 传输失败	Transfer failed
 传输途径	Transfer methods
-你可以管理频道、成员角色、服务器密码、消息策略与文件传输策略。	You can manage channels, member roles, server passwords, messaging and file transfer policies.
 保留类型	Lifetime
 停止全部任务	Stop all transfers
-允许公网成员点对点直连传输大文件。	Allow members to send large files directly over the internet.
-允许发送常见图片格式。	Allow common image formats.
 允许发送文档、压缩包等其他类型文件。	Allow documents, archives and other file types.
-允许发送视频文件。	Allow video files.
 允许发送超过大文件分界线的附件（需在线点对点或中转）。	Allow files above the large file threshold via direct or relay transfer while online.
-允许在一对一私聊中发送附件。	Allow attachments in direct messages.
-允许在文字频道中发送与共享附件。	Allow file sharing in text channels.
-允许在文字频道中按关键词检索保留期内的历史消息。	Allow keyword searches of retained text channel history.
-允许在线成员之间发起一对一实时私聊。	Allow live direct messages between online members.
 允许客户端下载安全尺寸内的图片/视频缩略图和本地预览。	Allow thumbnails and local previews for images and videos within size limits.
 允许将附件上传到服务器暂存，供频道或离线下载。	Allow temporary uploads for channel sharing or offline downloads.
 允许成员下载服务器上已存的附件（可独立于新增留存关闭）。	Allow downloads of stored files even when new uploads are disabled.
@@ -1592,7 +1528,6 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 带宽与并发	Bandwidth and concurrency
 常规与途径	General and routes
 并发与调度时长	Concurrency and timeouts
-当前服务器设置（概览与访问、消息与频道、文件传输）已在独立子窗口中打开，方便与主聊天窗口并行操作。	Server access, messaging and file settings are open in a separate window. You can keep chatting here.
 当前没有其他支持定向喊话的在线成员。	No other online members support whispers.
 当前没有活跃的文件传输任务。	No active file transfers.
 当前没有额外的禁止规则。	No additional restrictions.
@@ -1605,11 +1540,9 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 拒收私聊文件附件，频道内文件按常规确认。	Decline private attachments. Channel files still require confirmation.
 持久保存消息记录与频道文件分享（服务器默认入口）。	Save message history and shared files in the default text channel.
 持续传输已开启，加入后将立即发送麦克风声音	Continuous transmission is on. Your microphone will broadcast as soon as you join.
-按功能分区配置传输途径、带宽配额、存储留存、权限限制与实时监控。	Configure transfer methods, bandwidth, storage, permissions and monitoring.
 按发送者筛选	Filter by sender
 按文件名筛选	Filter by filename
 接收文件最低角色	Minimum role to receive files
-控制服务器文字聊天能力、消息历史留存与防刷屏速率。	Manage chat features, message retention and rate limits.
 收起上级列表	Hide parent channels
 放入子级	Move inside
 放弃修改	Discard changes
@@ -1623,7 +1556,6 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 未加入语音	Not in voice
 未收到频道记录，请重试	Channel history was not received. Try again.
 权限与限制	Permissions and limits
-查看服务器基本信息、证书指纹、服主权限和连接密码。	View server details, certificate fingerprint, owner access and password settings.
 概览与访问	Overview and access
 正在切换…	Switching…
 每次直连前由你确认；直连会让对方看到连接 IP。	You will be asked before each direct connection. The other person will see your IP address.
@@ -1643,7 +1575,6 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 空间与数量配额	Storage and file count limits
 等待传输	Waiting for transfer
 管理他人文件最低角色	Minimum role to manage others’ files
-管理服务器文件能力、本机接收隐私与实时流量监控。	Manage server file features, local privacy and live traffic.
 粘贴服务端生成的服主令牌	Paste the owner token generated by the server
 精细禁止规则	Custom restrictions
 紧急关闭	Emergency stop
@@ -1676,15 +1607,12 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 输入留言正文	Enter your message
 这是服务器上最后一个文字频道，作为默认入口不可删除。	The last text channel is the default entry point and cannot be deleted.
 进行中的传输任务	Active transfers
-连接到服务器后，可在此查看服务器信息、领取服主权限、设置服务器密码及管理消息与文件传输策略。	Connect to view server details, claim ownership, set a password and manage messaging and file policies.
-连接到服务器后，可在独立窗口中查看服务器证书指纹、领取服主权限、设置服务器密码及配置文件传输策略。	Connect to view the certificate fingerprint, claim ownership, set a password and manage file policies in a separate window.
 连接支持定向喊话的服务器后可使用	Connect to a server that supports whispers
 退出语音	Leave voice
 退出语音频道	Leave voice channel
 选择每项操作所需的最低角色，子频道可继承父频道的设置。	Set the minimum role for each action. Subchannels can inherit the parent channel's settings.
 释放以移到顶级末尾	Drop to move to the end of the top level
 降低保留上限会立即清理超限历史，无法恢复。	Lowering retention limits immediately deletes excess history. This cannot be undone.
-降低总容量上限或需要回收旧留存文件时，可先预览待清理清单再确认执行。	Preview the files to remove before lowering the storage limit or clearing old uploads.
 预览可清理文件	Preview files to remove
 预选频道不可用，已进入主文字频道。	The selected channel is unavailable. You are now in the main text channel.
 频道保留类型	Channel lifetime
@@ -1693,7 +1621,6 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 连接中断，操作未发送，请重试	Connection lost. Action was not sent. Try again.
 控制请求超时，连接已失去响应	Control request timed out. Connection unresponsive.
 取消静音	Unmute
-可一键记住本次连接使用的密码。	Save the password used for this connection.
 已结束	Ended
 服主权限	Owner access
 文字频道附件	Channel attachments
@@ -1729,14 +1656,12 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 随消息发送 · 附件将由服务器留存	Send with message · Attachments are stored on the server
 正在上传…	Uploading…
 已校验缓存	Verified and cached
-设置文字频道允许的附件类型和单文件上限。	Choose allowed types and per-file limits for text channels.
 返回最新附件	Back to latest attachments
 本地聊天缓存	Local chat cache
 本地聊天缓存已清空	Local chat cache cleared
 本地缓存不可用，已改为从服务器加载	Cache unavailable. Loading from the server.
 缓存已关闭	Caching is off
 仅缓存文字频道的消息和已加载媒体。默认 2 GiB，空间不足时先清理最久未使用的内容。	Only text channel posts and loaded media are cached. The default is 2 GiB. Least recently used items are removed first.
-大小可设为 64–32768 MiB。填 0 关闭并清空缓存，另存的文件不受影响。	Set 64–32768 MiB or enter 0 to turn off and clear the cache. Saved copies are unaffected.
 缓存大小	Cache size
 应用	Apply
 清空缓存	Clear cache
@@ -1784,7 +1709,6 @@ SHA-256 校验失败，请重新发送	SHA-256 failed. Send again.
 无权撤回此消息	No permission to recall this message
 恢复默认大小	Reset size
 软件更新	Software updates
-检查 GitHub 上的正式版，选择何时更新桌面端。	Check GitHub for stable releases and choose when to update the desktop app.
 无法连接 GitHub，请稍后重试。	Could not reach GitHub. Try again later.
 GitHub 暂时限制了访问，请稍后重试。	GitHub has temporarily restricted access. Try again later.
 找不到公开正式版，请确认仓库和发布版本已公开。	No public stable release found. Check that the repository and release are public.
@@ -1803,7 +1727,6 @@ GitHub 暂时限制了访问，请稍后重试。	GitHub has temporarily restric
 检查更新	Check for updates
 GitHub 发布页	GitHub releases
 每 24 小时自动检查	Check automatically every 24 hours
-仅检查正式版。下载和重启都由你确认，不会替换服务端或修改社区数据。	Stable releases only. You choose when to download and restart. The server and community data stay untouched.
 正在安装并重启…	Installing and restarting…
 已通过 SHA-256 校验。请先保存草稿，再安装更新。	SHA-256 verified. Save your drafts before installing the update.
 此正式版没有适用于当前服务器的可校验程序。	No verifiable server package for this platform in this release.
@@ -1823,7 +1746,6 @@ GitHub 发布页	GitHub releases
 放弃本次下载	Discard download
 正在同步频道消息…	Syncing channel messages…
 收到未读私聊消息	Unread direct messages
-选择成员发起私聊或一对一文件；对方离线时自动转为离线留言。	Choose a member to send direct messages or files; messages to offline members are delivered as offline notes.
 离线会话	Offline conversations
 离线留言 · 已存服务器	Offline · Stored on server
 对方离线 · 服务器未开启离线留言	Offline · Offline messaging disabled
@@ -1834,7 +1756,6 @@ GitHub 发布页	GitHub releases
 删除离线留言	Delete offline message
 私聊消息	Direct messages
 私聊离线留言	Offline direct messages
-对方离线时，允许成员在私聊中发送暂存服务器的离线消息（最多保留 7 天）。	Allow members to send server-stored offline messages in direct chat when a peer is offline (up to 7 days).
 媒体尺寸无效	Invalid media dimensions
 R2 对象存储	R2 storage
 请刷新监控，或升级服务端以使用 R2。	Refresh activity or update the server to use R2.
@@ -1894,7 +1815,6 @@ R2 总容量上限 (MiB，必填)	Total R2 capacity (MiB, required)
 R2 分流下限 (KiB)	R2 minimum (KiB)
 R2 分流上限 (MiB)	R2 maximum (MiB)
 分流范围只决定存放位置。范围外的合规文件使用本地留存。	The range only selects the storage location. Allowed files outside this range are stored locally.
-管理本机文件接收隐私设置。	Manage local file transfer privacy settings.
 即将完成	Finishing up
 准备中	Preparing
 正在发送…	Sending…
@@ -1949,7 +1869,6 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 文字频道新消息	New text channel messages
 文字频道消息	Text channel message
 关闭窗口时最小化到系统托盘	Minimize to system tray on close
-开启后点击关闭按钮将最小化到系统托盘并保持后台运行，右键托盘图标选择「退出」才会彻底关闭。	When enabled, closing the window hides PigeonChat to the system tray and keeps calls active. Right-click the tray icon and choose Quit to exit.
 通知	Notice
 进入了频道	joined the channel
 离开了频道	left the channel
@@ -1958,7 +1877,6 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 应用声音 · 窗口已打开	App audio · Window open
 应用声音共享	App audio sharing
 开启应用声音共享	Enable app audio sharing
-共享的应用声音独立混音发送，开启时自动切换为持续传输模式以避免阈值限制，关闭后自动恢复原发言模式。	Shared app audio is mixed independently and switches to Continuous transmission while active to avoid threshold gating, restoring your previous voice mode when stopped.
 应用声音共享已临时切换为持续传输，停止共享后将自动恢复原发言模式。	App audio sharing temporarily switched to Continuous mode and will restore your previous voice mode when stopped.
 在语音频道间切换不会停止共享；关闭此窗口、退出语音频道、断线、锁屏或应用退出时自动停止。	Switching voice channels keeps sharing active. Closing this window, leaving voice, disconnecting, locking the screen, or closing the app stops sharing.
 请先在下方选择一个播放应用。	Choose a playing application below first.
@@ -1974,7 +1892,6 @@ R2 分流上限 (MiB)	R2 maximum (MiB)
 语音服务已关闭	Voice service is disabled
 QUIC 使用域名或 IP 加端口，WSS 使用 wss://域名:端口。	Use a hostname or IP and port for QUIC, or wss://host:port for WSS.
 传输与邀请	Transport & invites
-传输方式重启后切换，语音和加入限制即时生效。	Restart to switch transports. Voice and access changes take effect immediately.
 文字传输	Text transport
 QUIC 使用 UDP，适合实时语音。WSS 仅用 TCP，文件直连关闭，语音可能受网络阻塞影响。	QUIC uses UDP for real-time audio. WSS uses TCP only and disables direct files. Congestion may delay audio.
 WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使用启动参数指定的端口。	Use wss://host:port. The client defaults to 443. The server keeps its configured port.
@@ -1987,7 +1904,6 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 关闭会让所有成员退出语音频道，空置的临时频道会按原规则清理。文字聊天保持连接。	Disabling voice removes everyone from voice channels and cleans up empty temporary channels. Text chat stays connected.
 只对首次加入的新身份生效。原有成员可直接回访，服务器密码仍需单独验证。	Only new identities need an invitation. Returning members can sign in as usual. A server password still applies.
 一次性邀请码	Single-use invitations
-每个码含 16 位大小写字母和数字。请在断开连接前复制或导出，服务端无法找回原码。	Codes have 16 case-sensitive letters and digits. Copy or export them before disconnecting. The server cannot recover them.
 生成数量（1–500）	Quantity (1–500)
 有效分钟数（最长 365 天）	Valid for minutes (up to 365 days)
 仅预览前 4 个，复制和导出包含整批。	Previewing four codes. Copy and export include the entire batch.
@@ -2022,7 +1938,6 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 已禁用	Disabled
 已最小化到托盘。点击托盘图标恢复窗口，右键选择「退出」关闭应用。	Running in the system tray. Click the icon to reopen, or right-click and select Quit to exit.
 语音快捷键	Voice shortcuts
-点击录入后按键，可组合 Ctrl、Shift、Alt。单独使用修饰键或鼠标侧键时，可直接点选下方按键。	Record a key with optional Ctrl, Shift and Alt. Pick a standalone modifier or mouse button below.
 禁用	Disable
 恢复默认快捷键	Reset shortcuts
 搜索文字频道记录	Search text channel history
@@ -2033,7 +1948,6 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 显示窗口	Show window
 静默到托盘	Start in tray
 无法更新当前用户的自启动设置	Could not update your Windows startup preference.
-本机未加密缓存文字和语音频道消息、进出记录及已加载媒体，不含普通私聊。默认 2 GiB，空间不足时清理最旧内容。	Text and voice channel messages, join and leave events and loaded media are cached unencrypted. Direct chats are excluded. The default 2 GiB cache evicts the oldest items first.
 导出	Export
 导入	Import
 确认备份口令	Confirm passphrase
@@ -2059,7 +1973,6 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 0 表示使用服务器上限	0 uses the server limit
 @我的消息	Mentions
 服主未开启搜索	Search disabled by owner
-关闭此窗口后继续共享，可在主窗口停止。退出语音频道、断线、锁屏或应用退出时自动停止。	Sharing continues when this window closes. Stop it in the main window. Leaving voice, disconnecting, locking the screen or quitting stops sharing.
 服务器人数上限	Server member limit
 服务器资料	Server profile
 人数上限已保存	Member limit saved
@@ -2078,7 +1991,6 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 已复制色号	Hex code copied
 # 聊天频道	# general
 请输入 3 位或 6 位十六进制色号，如 #5865F2。	Enter a 3- or 6-digit hex code, such as #5865F2.
-输入色号或拖动滑块即可更改主题色。文字颜色会自动调整。	Type a hex code or drag the sliders. Text colors adjust automatically.
 高级配色	Advanced colors
 控件	Controls
 导航	Navigation
@@ -2112,13 +2024,10 @@ WSS 地址用 wss://域名:端口，省略端口时使用 443。服务端仍使�
 确认清除本模式配色	Confirm reset for this mode
 按回车键或移开焦点应用三位色号。	Press Enter or leave the field to apply a three-digit code.
 文字与背景对比度偏低，可调整明度或恢复自动配色。	Low text contrast. Adjust lightness or use automatic colors.
-已单独设置，切换主题色时保留此颜色。	This color stays the same when the accent changes.
-当前为自动配色，输入色号或拖动滑块即可单独设置。	Automatic color. Type a hex code or drag a slider to override it.
 你好！	Hello!
 晚上好！	Good evening!
 恢复内置主题色，保留高级配色。	Restore the built-in accent and keep advanced colors.
 MCP 与机器人	MCP & bots
-管理机器人、设备配对与本机 Agent 授权。	Manage bots, paired devices and local agent access.
 BOT 请求收听	BOT listening requested
 机器人	Bots
 保留当前名称，默认「助手」	Leave blank to keep the name (default Helper)
@@ -2141,7 +2050,6 @@ BOT 请求收听	BOT listening requested
 拒绝	Deny
 可用频道	Allowed channels
 聊天助手	Chat assistant
-聊天助手只接收明确提及它的新消息，可引用回复。自定义权限请逐项选择。	The chat assistant receives new mentions and can quote them in replies. Choose individual permissions below.
 没有本机设备	No local device
 每个 Agent 使用独立名称	Unique name for each agent
 默认不转发你的声音。允许后，语音可能会交给外部服务。离开频道后自动失效。	Your audio is private by default. If you allow access, external services may process it. Access ends when you leave.
@@ -2197,7 +2105,6 @@ Linux 显示的八位配对码	Eight-digit pairing code from Linux
 正在读取音效包…	Loading sound pack…
 内置音效	Built-in sounds
 自定义音效包	Sound pack
-导入 .pcsound 或 ZIP 音效包。已替换项目可单独切换回退至内置音效，其余沿用内置音效。	Import a .pcsound or ZIP sound pack. Replaced sounds can fall back to defaults individually; others use built-in cues.
 导入音效包	Import sound pack
 恢复内置音效	Restore built-in sounds
 全部使用音效包	Use all pack sounds
@@ -2219,3 +2126,40 @@ Linux 显示的八位配对码	Eight-digit pairing code from Linux
 已回退默认	Default
 回退默认	Use default
 手动播放	Manual
+仅当帧率或传感器提示权限不足时，才需要尝试以管理员身份重启。	Try restarting as administrator only if FPS or sensor readings are blocked by permissions.
+仅搜索文字频道保留期内的消息。	Search covers messages within the retention period in text channels.
+仅本机耳返 · 发言与共享已暂停	Local monitoring · Voice and sharing paused
+先平衡各成员的人声，再应用你为每个人设置的音量。你的麦克风音量不受影响。	Balances voices before applying each member’s volume. Your microphone level stays the same.
+共享时临时切换为持续传输，停止后恢复原发言模式。离开语音频道、断线、锁屏或退出应用会自动停止共享。	Sharing temporarily switches to Continuous mode. Your previous mode returns when sharing stops. Leaving voice, disconnecting, locking your screen or quitting stops sharing.
+关闭此窗口后仍在共享，可在主窗口停止。	Sharing continues when you close this window. Stop it from the main window.
+单击左侧服务器图标查看信息，双击即可连接或进入。	Click a server icon to see its details. Double-click to connect or open it.
+单独设置的颜色会保留。选择「恢复自动」后，这一项会重新跟随主题色。	Custom colors stay in place when the accent changes. Select “Use automatic” to follow the accent again.
+只检查正式版。下载和重启前都会请你确认。	Checks stable releases only. You’ll be asked before downloading or restarting.
+同时控制平滑滚动、页面切换和收发消息时的动画。	Also controls smooth scrolling, page transitions and message animations.
+密码保存在本机，连接时自动使用。留空会保留已保存的密码。	The password is stored on this device and used when connecting. Leave blank to keep the saved password.
+对方离线时，发送的消息会自动转为离线留言。	Messages sent to offline members are delivered as offline mail.
+对方离线时，服务器最多保留留言 7 天。	The server keeps offline messages for up to 7 days.
+尚未保存服务器书签。	No server bookmarks yet.
+建议戴上耳机，边说话边调节降噪和增益。测试期间会暂停对外发言和应用声音共享。	Use headphones to hear how noise suppression and gain sound as you speak. Testing pauses outgoing voice and app audio sharing.
+录入时可组合 Ctrl、Shift、Alt。单独绑定修饰键或鼠标侧键时，请从录入区直接选择。	Combine Ctrl, Shift and Alt while recording. To use a modifier or mouse side button on its own, select it in the recording area.
+按键说话需按住快捷键。语音激活会在音量达到阈值时开始发言。持续传输会一直发送声音，直到关闭麦克风。	Push to talk sends audio while you hold the key. Voice activity starts at the threshold. Continuous sends until you mute.
+支持 .pcsound 和 ZIP 文件。音效包未包含的事件仍使用内置音效，也可以单独恢复某一项。	Import a .pcsound or ZIP file. Missing sounds use the built-in defaults. You can also restore individual sounds.
+断开连接前请复制或导出邀请码，服务端无法找回原码。	Copy or export the codes before disconnecting. The server cannot recover them.
+有风扇声或空调声时可先选「适中」。如果轻声说话时词尾被切掉，请降低降噪强度。	Try Moderate for fan or air conditioner noise. Lower the setting if quiet words get cut off.
+服务器只向当前语音频道转发文字。成员的设备可能保留本地缓存。	The server only forwards text to the current voice channel. Members’ devices may cache it locally.
+服务器未启用历史留存，文字频道和离线留言不可用。	History retention is off. Text channels and offline mail are unavailable.
+留空自动使用已保存的密码。	Leave blank to use the saved password.
+留空进入主文字频道。连接服务器后可从频道列表选择，也可以在「频道信息」中查找 ID。	Leave blank for the main text channel. Once connected, select a channel or find its ID in Channel info.
+缓存未加密。可设为 64–32768 MiB，填 0 会关闭并清空缓存。	The cache is unencrypted. Use 64–32768 MiB. Entering 0 disables and clears it.
+缓存频道文字、进出记录和已加载的媒体，不含普通私聊。默认 2 GiB，达到上限后先清理最旧的内容。	Caches channel messages, join and leave events and loaded media. Excludes regular direct messages. The default is 2 GiB. The oldest items are removed first.
+聊天助手只接收明确提及它的新消息，可引用回复。	The chat assistant only receives new messages that mention it directly and can quote them in replies.
+自动识别全屏应用和常见窗口化游戏。若识别不到，请添加游戏主程序。「仅全屏」也会匹配全屏浏览器和视频。	Automatic detects full-screen apps and common windowed games. Add the executable if a game is missed. Full screen only also covers browsers and videos.
+蓝色刻度表示开始发言的音量。环境声也会触发时调高阈值，轻声说话没反应时调低。	The blue mark shows when voice transmission starts. Raise it if background noise triggers it. Lower it if quiet speech is missed.
+要完全退出，请右键单击托盘图标，选择「退出」。	To quit, right-click the tray icon and select Exit.
+覆盖层跟随前台游戏，不拦截鼠标。独占全屏下可能无法显示，建议使用无边框全屏。	The overlay follows the foreground game and lets clicks pass through. Try borderless mode if exclusive full screen hides it.
+证书指纹会在首次确认后保存。如果服主更换了证书，移除旧记录后需重新核对指纹。	The fingerprint is saved when you first confirm it. If the owner replaces the certificate, remove the old entry and verify the new fingerprint.
+识别方式	Detection mode
+排队深度是等待播放的语音帧数。丢帧补偿表示解码器尝试补齐缺失的语音。播放欠载表示设备没有及时收到足够的音频。	Queue depth counts voice frames waiting to play. Concealment fills gaps in speech. An underrun occurs when the device runs short of audio.
+传输协议在服务端重启后切换，语音和邀请限制立即生效。	The transport changes after a server restart. Voice and invite settings take effect immediately.
+连接成功后，密码会保存在本机受限权限文件中，下次连接自动填充。	After a successful connection, the password is saved in a restricted local file and filled in next time.
+连接成功后，密码会用当前 Windows 账户加密保存在本机，下次连接自动填充。	After a successful connection, your Windows account encrypts the saved password for automatic use next time.

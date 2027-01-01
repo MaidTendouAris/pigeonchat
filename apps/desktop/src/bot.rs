@@ -1,7 +1,10 @@
 //! Controller runs inside the human workspace. Device sessions never borrow its identity.
 use crate::i18n::tr;
 use crate::{
-    view::{Look, action, card, column, field_view, info_box, row, secondary},
+    view::{
+        Look, action, card, column, field_view, help_icon, help_label, info_box, labeled_field,
+        row, secondary,
+    },
     workspace::{FollowUp, Workspace, field},
 };
 use gpui_kit::{
@@ -570,13 +573,21 @@ impl Workspace {
             .enumerate()
         {
             if policy.capabilities & mask != 0 {
-                presets = presets.child(action(
+                let preset = action(
                     ("bot-presets", i),
                     title,
                     toggle(b.grant.capabilities == mask),
                     cx,
                     move |t, _, _| t.bot.grant.capabilities = mask,
-                ));
+                );
+                presets = if mask == bot::CHAT {
+                    presets.child(row().gap_1p5().child(preset).child(help_icon(
+                        "chat-assistant",
+                        tr("聊天助手只接收明确提及它的新消息，可引用回复。"),
+                    )))
+                } else {
+                    presets.child(preset)
+                };
             }
         }
         let mut caps = row().flex_wrap().gap_2();
@@ -642,9 +653,6 @@ impl Workspace {
                     )),
             )
             .child(presets)
-            .child(secondary(tr(
-                "聊天助手只接收明确提及它的新消息，可引用回复。自定义权限请逐项选择。",
-            )))
             .child(caps)
             .child(tr("可用频道"))
             .child(channels);
@@ -695,10 +703,14 @@ impl Workspace {
                 ));
         }
         devices = devices
-            .child(secondary(tr(
-                "在 Linux 上执行 pigeonchat -nogui --pair，确认同一社区后输入配对码。",
-            )))
-            .child(field_view(tr("添加 Linux 设备"), Input::new(&b.code)))
+            .child(labeled_field(
+                help_label(
+                    "bot-pair",
+                    tr("添加 Linux 设备"),
+                    tr("在 Linux 上执行 pigeonchat -nogui --pair，确认同一社区后输入配对码。"),
+                ),
+                Input::new(&b.code),
+            ))
             .child(action(
                 "bot-pair",
                 tr("核对设备"),
