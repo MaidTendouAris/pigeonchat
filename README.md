@@ -1,8 +1,8 @@
 <div align="center">
   <img src="apps/desktop/assets/pigeonchat.svg" width="88" height="88" alt="PigeonChat" />
   <h1>PigeonChat</h1>
-  <p><strong>给游戏小队和小型社区的自托管语音与文字聊天</strong></p>
-  <p>自己开服，队友用地址和昵称加入。语音优先，聊天历史、附件和离线留言按需开启。</p>
+  <p><strong>低资源占用的自托管语音与文字聊天工具</strong></p>
+  <p>Windows 桌面端 · Windows / Linux 服务端 · Linux 无界面 Bot 客户端</p>
   <p>
     <a href="https://github.com/MaidTendouAris/pigeonchat/releases/latest"><img src="https://img.shields.io/github/v/release/MaidTendouAris/pigeonchat?label=Release&amp;color=235FCE" alt="最新正式版" /></a>
     <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.100.1-orange?logo=rust" alt="Rust 1.100.1" /></a>
@@ -12,31 +12,85 @@
   <p>
     <a href="https://github.com/MaidTendouAris/pigeonchat/releases/latest"><strong>下载正式版</strong></a> ·
     <a href="#应用截图">应用截图</a> ·
+    <a href="#系统占用">系统占用</a> ·
     <a href="#快速开始">快速开始</a> ·
+    <a href="#核心特性">核心特性</a> ·
     <a href="#游戏内覆盖">游戏内覆盖</a> ·
     <a href="#从源码构建">从源码构建</a> ·
     <a href="docs/README.md">文档中心</a>
   </p>
 </div>
 
-PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使用本机身份连接，无需注册中心账号。桌面端支持简体中文和英语，可以收藏多个服务器，同一时间连接一个。在语音频道里看文字、发文件或打开私聊，通话会继续。
+在自己的电脑或服务器上运行 PigeonChat，成员用地址和昵称加入，无需注册中心账号。你可以在语音通话中切换文字频道、搜索记录或发送文件，也可以把客户端最小化，通过[游戏内覆盖](#游戏内覆盖)查看谁在发言。服主可按需开启聊天历史、附件、离线留言和 [Bot 接入](#bot-与-agent)。
 
 ## 应用截图
 
-[![PigeonChat 桌面工作区，左侧是一号小队语音通话，中间是周末联机文字频道，右侧是六位在线成员](docs/assets/workspace.jpg)](docs/assets/workspace.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workspace-dark.png">
+  <img src="docs/assets/workspace.png" alt="PigeonChat 工作区。左侧保持三人语音通话，中间展示文字频道和 @ 成员候选列表，右侧为在线成员。">
+</picture>
 
-| 语音输入、实时耳返和降噪 | 游戏识别、覆盖大小和性能监视 |
-| :---: | :---: |
-| [![语音输入设置](docs/assets/voice-input.jpg)](docs/assets/voice-input.jpg) | [![游戏内覆盖设置](docs/assets/overlay-settings.jpg)](docs/assets/overlay-settings.jpg) |
+Windows 桌面端 v0.7.1 · [浅色原图](docs/assets/workspace.png) · [深色原图](docs/assets/workspace-dark.png)
 
-以上截图来自 Windows 桌面端，使用本机示例服务器和虚构成员。点击图片可查看原图。
+所有截图仅用于展示功能。图中的服务器、成员、消息和授权设置均为示例。
 
-> [!NOTE]
-> **[v0.7.0](docs/releases/v0.7.0.md) 起按协议号判断兼容性，当前仍为 v3。** 双方采用新规则后，应用版本的前两位可以不同。
->
-> **从 0.6.x 升级需协调更新服务端和客户端。** 已发布的旧版仍检查应用版本，单独升级一端会导致无法连接。请先阅读[过渡说明](docs/versioning.md#从旧版过渡)，提前准备好新版程序，停服后做完整备份。
+<details>
+<summary>加入服务器与语音输入</summary>
+
+普通地址默认使用端口 `32579`。有邀请码时可在加入页直接填写。
+
+[![加入服务器，显示示例地址、昵称、可选邀请码和收起的高级设置](docs/assets/join.png)](docs/assets/join.png)
+
+在「语音输入」中选择发言方式，比较降噪前后的电平。将鼠标停在问号上可查看选项说明。
+
+[![按键说话、语音测试、背景降噪悬浮说明和键盘声抑制](docs/assets/voice-input.png)](docs/assets/voice-input.png)
+
+</details>
+
+<details>
+<summary>自定义主题色与事件提示音</summary>
+
+拖动滑块或输入色号，实时预览按钮、链接和选中状态。浅色和深色模式可分别设置高级配色。
+
+[![深色模式下的主题色预览、十六进制色号和三个颜色滑块](docs/assets/theme.png)](docs/assets/theme.png)
+
+导入 [Soft Click 示例包](docs/examples/SoftClick.pcsound) 后，提及和关闭麦克风的提示音会改变，其余事件继续使用内置音效。
+
+[![事件提示音设置，Soft Click 音效包替换了两项声音，可逐项试听或回退](docs/assets/sound-pack.png)](docs/assets/sound-pack.png)
+
+</details>
+
+<details>
+<summary>游戏内覆盖与性能监视</summary>
+
+选择游戏识别方式、覆盖大小、显示位置和需要的指标。[查看覆盖效果](#游戏内覆盖)
+
+[![游戏内覆盖设置，包含透明度、缩放、识别方式和各项性能指标](docs/assets/overlay-settings.png)](docs/assets/overlay-settings.png)
+
+</details>
+
+<details>
+<summary>MCP 与机器人权限</summary>
+
+服主设定社区允许的功能，成员再为自己的 Bot 选择权限和可用频道。
+
+[![示例机器人仅获准在两个频道引用回复和读取历史](docs/assets/bot-settings.png)](docs/assets/bot-settings.png)
+
+</details>
+
+## 系统占用
+
+| Windows 桌面端状态 | 平均 CPU 占用 | 平均内存工作集 |
+| --- | ---: | ---: |
+| 打开文字频道，静置 | 0.14% | 95 MiB |
+| 最小化，保持三人语音连接，无人发言 | 0.24% | 95 MiB |
+
+Windows 11、Core i7-12700H，v0.7.1 连接本机示例服务器，关闭游戏内覆盖。每种状态采样约 30 秒，仅统计客户端进程，CPU 按整机计算。实际占用因设备、发言人数和音频设置而异。
 
 ## 快速开始
+
+> [!NOTE]
+> 从 v0.7.0 起，客户端和服务端按协议号判断连接兼容性。**0.7.0 和 0.7.1 均使用协议 v3，可以分开升级。** 从 0.6.x 升级仍需协调更新两端，请先阅读[过渡说明](docs/versioning.md#从旧版过渡)。
 
 在 [GitHub Releases](https://github.com/MaidTendouAris/pigeonchat/releases/latest) 展开 **Assets**，按用途选择压缩包。
 
@@ -55,7 +109,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 
 ### 在本机试开服务器
 
-在解压目录打开终端，按系统选择一条命令。保留终端窗口，以便查看指纹和服主令牌。Windows 上可以直接用同机客户端连接 `127.0.0.1:32579`。在另一台机器上开服时，请参考下方的跨设备配置。
+在解压目录打开终端，按系统选择一条命令。保留终端窗口，Windows 上可用同机客户端连接 `127.0.0.1:32579`。
 
 ```powershell
 # Windows PowerShell
@@ -67,7 +121,7 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 ./pigeon-server --data ./data --bind 127.0.0.1:32579
 ```
 
-- **领取服主权限**。在「设置 → 当前服务器 → 概览与访问」输入控制台首次启动时给出的一次性服主令牌。权限绑定到领取者的本机身份，请妥善[备份身份](docs/client.md#书签与身份迁移)。
+- **核对指纹并领取服主权限**。服务端和维护工具使用英文输出。`TLS SHA-256 fingerprint` 是供成员核对的证书指纹。仅服主应在「设置 → 当前服务器 → 概览与访问」输入 `One-time owner token` 后的一次性令牌。请勿分享令牌，并妥善[备份身份](docs/client.md#书签与身份迁移)。
 - **开启聊天与文件**。新服务器启用文字频道「大厅」和语音频道。语音频道文字、私聊、历史搜索、留言和文件传输默认关闭。在「消息与频道」启用需要的功能，再到「文件传输」选择允许的附件类型、大小和带宽。
 - **让队友接入**。上面的命令只监听本机。跨设备访问时，把 `--bind` 改为可达的网卡地址或 `0.0.0.0:32579`，按需配置防火墙及端口转发。默认 QUIC 模式使用 **UDP 32579** 承载语音与控制，**TCP 32579** 优先传文件。服主也可切换为仅使用 TCP 的 WSS，单独关闭语音或要求新身份凭一次性邀请码加入。详见[传输与邀请](docs/server.md#传输与邀请)。
 
@@ -98,6 +152,10 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 
 ### 聊天、附件与本地记录
 
+- **提及与链接**。在文字频道输入 `@`，在线成员优先，同组内最近提及的成员靠前。继续输入昵称即可筛选。文字和语音频道里的网址可直接用系统默认浏览器打开。[操作说明](docs/client.md#提及成员与打开链接)
+- **消息与历史**。文字频道支持引用回复、编辑、撤回、表情回应和置顶。按 **Ctrl + F** 检索记录，向上滚动或拖动右侧滚动条接近顶部时自动加载更早的消息。
+- **文本格式**。文字和语音频道支持粗体、行内代码、可复制的代码块和点击展开的剧透内容。
+
 | 会话 | 消息保存在哪里 |
 | --- | --- |
 | 语音频道 | 服务端只实时转发。在本机开启缓存时，桌面端可保留自己收到和发出的文字及成员进出记录 |
@@ -107,16 +165,23 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
 - **发送附件**。可拖放文件或用 **Ctrl + V** 粘贴截图，每批最多 9 项。支持图片预览、Windows 本地音视频播放、传输进度和断点续传。
 - **控制流量**。服主可分别允许双方确认的直连、一对一内存中转和服务器留存。服务器按配额和带宽限制传输，通话负载高时可暂停文件流量。留存附件可选用[私有 Cloudflare R2 存储](docs/r2.md)。
 - **本地缓存**。默认上限 2 GiB，缓存文件未单独加密。可在「设置 → 界面」调整容量、清空或设为 0 关闭。[缓存范围与清理](docs/chat-media.md#本地缓存)
-- **桌面交互**。收发消息时平滑跟随最新内容，向上翻阅记录时，收到新消息会保留阅读位置。切换频道、私聊和设置时显示过渡。偏好即时切换时，可在「设置 → 界面」关闭「界面过渡与交互动效」。
-- **个性化**。用[主题色与高级配色](docs/client.md#主题色与高级配色)调整明暗模式下的界面。导入[音效包](docs/sound-packs.md)后可分别试听、启用或回退到内置音效。
+
+### 桌面体验
+
+- **工作区**。支持简体中文和英语，可为不同服务器保存昵称和默认频道。切换频道、私聊和设置时有过渡动画。新消息平滑滚入，翻阅历史时保留阅读位置。可在「设置 → 界面」关闭动效。
+- **主题色**。选择预设、拖动滑块或输入十六进制色号。可在[高级配色](docs/client.md#主题色与高级配色)中单独调整界面元素，分别保存浅色和深色方案。
+- **事件提示音**。为进入、切换、离开语音频道等事件单独设置提示音。支持导入 `.pcsound` 或 ZIP 音效包，缺少的项目自动使用内置音效。[制作音效包](docs/sound-packs.md)
 
 ### Bot 与 Agent
 
-服主开启机器人功能后，获准成员可以在桌面端运行 Bot，或配对一台 Linux 设备常驻。Codex、Claude Code 等 Agent 通过运行设备提供的本机 MCP 服务使用授权工具。Bot 使用独立设备密钥，操作权限受绑定成员当前权限约束。接入前请阅读[授权、事件与语音实验说明](docs/bot-mcp.md)。
+桌面端内置 MCP 服务，可让 Codex、Claude Code 等 Agent 以带有 **BOT** 标识的身份参与频道。服主开启机器人功能后，获准成员可以在本机运行 Bot，或[配对 Linux 设备](docs/bot-mcp.md#linux-配对与常驻)，让 Bot 在桌面端退出后继续在线。
+
+- **按需授权**。可只允许 Bot 在指定频道被提及时回复，也可授权检索历史、接收事件、主动发言或处理附件。Bot 使用独立设备密钥，权限受社区策略和绑定成员当前权限限制。
+- **语音接口（实验性）**。Bot 可在授权后加入语音频道并播放音频。接收成员语音还需本人同意，语音识别、对话和合成由外部程序处理。[MCP 工具与语音接口](docs/bot-mcp.md)
 
 ## 游戏内覆盖
 
-在 Windows 客户端打开「设置 → 游戏内覆盖」，点「预览 5 秒」即可试调大小和透明度。下图由桌面端渲染，使用示例数据。
+在 Windows 客户端打开「设置 → 游戏内覆盖」，点「预览 5 秒」即可试调大小和透明度。下图由覆盖层渲染器生成，**性能读数、发言状态和消息均为示例**。客户端实测数据见[系统占用](#系统占用)。
 
 <table align="center">
   <tr>
@@ -124,10 +189,10 @@ PigeonChat 在一台 Windows 或 Linux 主机上运行一个社区。成员使�
     <th>语音与频道消息</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/assets/overlay-performance.png" width="300" alt="性能面板显示帧时间曲线、低帧统计、温度、资源占用和通话质量" /></td>
+    <td align="center"><a href="docs/assets/overlay-performance.png"><img src="docs/assets/overlay-performance.png" width="288" alt="性能面板示例，显示帧时间曲线、低帧统计、温度、资源占用和通话质量" /></a></td>
     <td align="center">
-      <p><img src="docs/assets/overlay-voice.png" width="240" alt="语音栏区分正在发言和定向喊话的成员" /></p>
-      <img src="docs/assets/overlay-messages.png" width="300" alt="当前语音频道的两条新消息" />
+      <p><a href="docs/assets/overlay-voice.png"><img src="docs/assets/overlay-voice.png" width="246" alt="语音栏示例，区分普通发言与定向喊话" /></a></p>
+      <a href="docs/assets/overlay-messages.png"><img src="docs/assets/overlay-messages.png" width="312" alt="语音频道的文字消息和通知示例" /></a>
     </td>
   </tr>
 </table>
